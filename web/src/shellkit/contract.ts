@@ -153,6 +153,8 @@ export interface LayoutRequest {
   rows?: number;
   w?: number;
   h?: number;
+  smallWindow?: boolean;
+  aspect?: string;
 }
 export interface LayoutPlan {
   ok: boolean;
@@ -167,6 +169,12 @@ export interface LayoutPlan {
   workArea: LayoutRect;
   minW: number;
   minH: number;
+  cols?: number;
+  rows?: number;
+  recommendedW?: number;
+  recommendedH?: number;
+  smallWindow?: boolean;
+  aspect?: string;
   minSource: string;
   rects: LayoutRect[];
   options: {
@@ -227,11 +235,13 @@ export interface LaunchGroup {
   layout: LayoutMode | "cascade" | `cascade:${string}`;
   cols: number;
   rows: number;
+  aspect?: string;
   defMode: string;
   defFps: number;
   defDisplay: string;
   stopFirst: boolean;
   autoWall: boolean;
+  smallWindow?: boolean;
   gapSec: number;
   screenW: number;
   screenH: number;
@@ -381,6 +391,10 @@ export interface CapturedRect {
 
   /** 打开设置面板（由实现方决定弹什么） */
   openSettings(): void;
+  /** 导出账号、启动组与配置为跨设备 .zip 备份 */
+  exportData?(): Promise<void>;
+  /** 从 .zip 备份恢复账号、设备ID、渠道Cookie与配置 */
+  importData?(): Promise<void>;
   /** 开/关监控墙（运行中客户端的实时缩略图，点格子切到前台） */
   toggleWall(): void;
   /** 打开运行聚合页（规划中，demo 里只 toast） */

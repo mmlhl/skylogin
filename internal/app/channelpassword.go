@@ -91,6 +91,11 @@ func runChannelMethod(key string, tr *loginTracker, m channel.Method) {
 		tr.set("failed", "保存账号失败: "+err.Error(), "", "")
 		return
 	}
+	if cred.Extra["savedUser"] != "" && cred.Extra["savedPass"] != "" {
+		if serr := saveAccountPassword(acc.PlayerID, cred.Extra["savedUser"], cred.Extra["savedPass"]); serr != nil {
+			logf("%s 保存自动重登密码失败: %v", channel.LabelOf(key), serr)
+		}
+	}
 	tr.set("done", channel.LabelOf(key)+"账号登录成功，已保存", acc.Name, acc.PlayerID)
 	logf("%s账号登录成功并已保存: %s (playerId=%s)", channel.LabelOf(key), acc.Name, acc.PlayerID)
 }

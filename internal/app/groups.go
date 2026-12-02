@@ -62,16 +62,18 @@ type GroupSlot struct {
 type LaunchGroup struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
-	Layout  string `json:"layout"` // tile / cascade:cols / cascade:rows / fullscreen
-	Cols    int    `json:"cols"`
-	Rows    int    `json:"rows"`
-	DefMode string `json:"def_mode,omitempty"`
+	Layout      string `json:"layout"` // tile / cascade:cols / cascade:rows / fullscreen
+	Cols        int    `json:"cols"`
+	Rows        int    `json:"rows"`
+	Aspect      string `json:"aspect,omitempty"`
+	DefMode     string `json:"def_mode,omitempty"`
 	DefFps  int    `json:"def_fps,omitempty"`
 	DefDisp string `json:"def_display,omitempty"`
 	// 启动行为
-	StopFirst  bool `json:"stop_first"`   // 启动前停掉正在跑的客户端（默认开）
-	NoAutoWall bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
-	GapSec     int  `json:"gap_sec,omitempty"`
+	StopFirst   bool `json:"stop_first"`   // 启动前停掉正在跑的客户端（默认开）
+	NoAutoWall  bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
+	SmallWindow bool `json:"small_window,omitempty"`
+	GapSec      int  `json:"gap_sec,omitempty"`
 	// 内存里的当前屏幕尺寸（保存时记下，启动时对一对就知道位置还作不作数）
 	ScreenW int         `json:"screen_w,omitempty"`
 	ScreenH int         `json:"screen_h,omitempty"`
@@ -102,11 +104,16 @@ func normalizeGroup(g LaunchGroup) LaunchGroup {
 	default:
 		g.Layout = "tile"
 	}
-	if g.Cols < 1 || g.Cols > 16 {
-		g.Cols = 2
+	if g.Cols < 0 || g.Cols > 16 {
+		g.Cols = 0
 	}
-	if g.Rows < 1 || g.Rows > 16 {
-		g.Rows = 2
+	if g.Rows < 0 || g.Rows > 16 {
+		g.Rows = 0
+	}
+	switch g.Aspect {
+	case "", "fill", "16:9", "16:10", "4:3":
+	default:
+		g.Aspect = ""
 	}
 	if !validQualityModes[g.DefMode] {
 		g.DefMode = ""
@@ -191,13 +198,15 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 		Layout:    p.Layout,
 		Cols:      p.Cols,
 		Rows:      p.Rows,
+		Aspect:    p.Aspect,
 		DefMode:   p.DefMode,
 		DefFps:    p.DefFps,
 		DefDisp:   p.DefDisplay,
 		StopFirst: p.StopFirst,
 		// 前端是"自动开监控墙"，磁盘上是反向字段
-		NoAutoWall: !p.AutoWall,
-		GapSec:     p.GapSec,
+		NoAutoWall:  !p.AutoWall,
+		SmallWindow: p.SmallWindow,
+		GapSec:      p.GapSec,
 		ScreenW:    p.ScreenW,
 		ScreenH:    p.ScreenH,
 	}
@@ -207,6 +216,7 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 			Mode:       s.Mode,
 			Fps:        s.Fps,
 			Display:    s.Display,
+			AutoEnter:  s.AutoEnter,
 			Disabled:   s.Disabled,
 			X:          s.X,
 			Y:          s.Y,
@@ -275,6 +285,7 @@ func groupsView() []map[string]any {
 				"mode":       s.Mode,
 				"fps":        s.Fps,
 				"display":    s.Display,
+				"autoEnter":  s.AutoEnter,
 				"disabled":   s.Disabled,
 				"x":          s.X, "y": s.Y, "w": s.W, "h": s.H,
 				"hasRect": s.HasRect,
@@ -284,15 +295,17 @@ func groupsView() []map[string]any {
 		out = append(out, map[string]any{
 			"id":         g.ID,
 			"name":       g.Name,
-			"layout":     g.Layout,
-			"cols":       g.Cols,
-			"rows":       g.Rows,
-			"defMode":    g.DefMode,
+			"layout":      g.Layout,
+			"cols":        g.Cols,
+			"rows":        g.Rows,
+			"aspect":      g.Aspect,
+			"defMode":     g.DefMode,
 			"defFps":     g.DefFps,
 			"defDisplay": g.DefDisp,
-			"stopFirst":  g.StopFirst,
-			"autoWall":   !g.NoAutoWall,
-			"gapSec":     g.GapSec,
+			"stopFirst":   g.StopFirst,
+			"autoWall":    !g.NoAutoWall,
+			"smallWindow": g.SmallWindow,
+			"gapSec":      g.GapSec,
 			"screenW":    g.ScreenW,
 			"screenH":    g.ScreenH,
 			"slots":      slots,

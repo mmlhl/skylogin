@@ -6,6 +6,8 @@ import (
 	"sync"
 	"time"
 
+	"skylogin/internal/win"
+
 	"skylogin/internal/secretfile"
 )
 
@@ -89,12 +91,34 @@ type Config struct {
 	AutoEnterPlay  *bool `json:"auto_enter_play,omitempty"`
 	MultiAutoEnter *bool `json:"multi_auto_enter,omitempty"`
 	// ReplyBurst / ReplyWindowMs 发票节流：每 window 最多回 burst 个，
-	// 其余排队。默认 4 个 / 200ms，现场要改直接改配置即可。
+	// 其余排队。默认 3 个 / 150ms，现场要改直接改配置即可。
 	TicketBurst    int `json:"ticket_burst,omitempty"`
 	TicketWindowMs int `json:"ticket_window_ms,omitempty"`
+	// 后台省资源：多开时只有前台客户端用满速，其余切到 Windows 后台模式
+	// （EcoQoS），并定期压缩工作集。默认关——未显式开启时不强限 CPU、
+	// 不换出内存，避免游戏卡顿和启动期掉号；开启后 IdleTrimSec > 0
+	// 才会按该间隔压缩工作集。
+	IdlePowerSave *bool `json:"idle_power_save,omitempty"`
+	IdleTrimSec   int   `json:"idle_trim_sec,omitempty"`
+	// IdleCPUPercent 后台客户端的 CPU 硬上限（占整机百分比）。
+	// 0（或负数）= 不设 CPU 硬上限（只降优先级）；正数才生效，
+	// 且最小钳到 15%、最大 100%。
+	IdleCPUCap int `json:"idle_cpu_percent,omitempty"`
 	// AutoEnterSlotMs 多开时每个账号的"点按钮"槽位（毫秒）。
 	// 0 = 默认 4000；开的号越多，整批耗时就是 数量 × 这个值。
 	AutoEnterSlotMs int `json:"auto_enter_slot_ms,omitempty"`
+
+	// 小窗口模式：突破引擎 1024×720 的窗口下限（摆放改走
+	// SetWindowPos + SWP_NOSENDCHANGING，引擎不再拦截尺寸）。默认关；
+	// 开启后平铺容量按 SmallWindowMinW/H 算（0 = 默认 640×360）。
+	SmallWindow     *bool `json:"small_window,omitempty"`
+	SmallWindowMinW int   `json:"small_window_min_w,omitempty"`
+	SmallWindowMinH int   `json:"small_window_min_h,omitempty"`
+
+	// 容器边框：给小窗口套上登录器自己的标题栏和外框（游戏窗去边框，
+	// 中间挖空可直接玩；拖标题条/边框由登录器接管，引擎收不到尺寸提议）。
+	// 依赖小窗口模式，默认关。
+	ContainerFrame *bool `json:"container_frame,omitempty"`
 
 	// a50（发烧平台）上下文的设备号：签票走 a50 优先时用它。
 	// MPay 的设备号按上下文发：本机指纹登记的号属于 ma75，a50 不认识，
@@ -136,10 +160,117 @@ func (c Config) MultiAutoEnterEnabled() bool {
 	return *c.MultiAutoEnter
 }
 
-// ReplyBurst / ReplyWindow 发票节流参数（默认 4 个 / 200ms）。
+// IdlePowerSaveEnabled 后台省资源开关。默认关：后台省资源会强限 CPU 并
+// 换出内存，未显式开启时容易导致游戏卡顿和启动期掉号，宁可多费电也要稳。
+func (c Config) IdlePowerSaveEnabled() bool {
+	if c.IdlePowerSave == nil {
+		return false
+	}
+	return *c.IdlePowerSave
+}
+
+// SmallWindowEnabled 小窗口模式开关，默认关（保持引擎 1024×720 下限）。
+func (c Config) SmallWindowEnabled() bool {
+	return c.SmallWindow != nil && *c.SmallWindow
+}
+
+// SmallWindowFloorW/H 小窗口模式的规划下限。0/越界 = 默认 640×360；
+// 硬下限 320×180（再小 UI 布局失效、鼠标点不中控件），上限取引擎
+// 下限（等于引擎下限就没有"小"的意义了）。
+func (c Config) SmallWindowFloorW() int {
+	w := c.SmallWindowMinW
+	if w < win.HardSmallFloorW || w >= win.EngineMinW {
+		w = win.DefaultSmallFloorW
+	}
+	return w
+}
+
+func (c Config) SmallWindowFloorH() int {
+	h := c.SmallWindowMinH
+	if h < win.HardSmallFloorH || h >= win.EngineMinH {
+		h = win.DefaultSmallFloorH
+	}
+	return h
+}
+
+// syncSmallWindowFloor 把配置里的小窗口下限推给 win 层（排列规划与
+// 摆放都从那里取生效值）。启动时和改设置后各调一次。
+func syncSmallWindowFloor() {
+	c := loadConfig()
+	w, h := 0, 0
+	if c.SmallWindowEnabled() {
+		w, h = c.SmallWindowFloorW(), c.SmallWindowFloorH()
+	}
+	win.SetSmallWindowFloor(c.SmallWindowEnabled(), w, h)
+}
+
+// ContainerFrameEnabled 容器边框开关，开启小窗口模式时默认开启（避免拖动回弹到 1024×720）。
+func (c Config) ContainerFrameEnabled() bool {
+	if !c.SmallWindowEnabled() {
+		return false
+	}
+	return c.ContainerFrame == nil || *c.ContainerFrame
+}
+
+// syncContainerFrames 把容器边框开关推给 win 层。启动时和改设置后各调一次。
+func syncContainerFrames() {
+	c := loadConfig()
+	win.SetContainerFrames(c.ContainerFrameEnabled())
+}
+
+// wrapFramesFor 给正在运行的客户端套上容器边框（排列完成后调用）。
+// 只要容器开关已激活（全局开启或启动组开启），就执行包裹。
+func wrapFramesFor(pids []uint32) {
+	if !win.FramesEnabledNow() || len(pids) == 0 {
+		return
+	}
+	labels := clientLabels()
+	for i, pid := range pids {
+		if h := win.MainWindowOfPID(pid); h != 0 {
+			win.WrapCell(h, labels[pid], i+1)
+		}
+	}
+}
+
+// unwrapAllFrames 解掉全部容器并恢复系统标题栏（关闭开关时用）。
+func unwrapAllFrames() {
+	win.UnwrapAll()
+}
+
+// IdleCPUPercent 后台客户端的 CPU 硬上限（占整机百分比）。
+//
+// 0（或负数）= 不设 CPU 硬上限，只靠后台优先级压；只有用户显式配置了
+// 正整数才限制，并保证最小不低于 15%、上限 100%（低于 15% 会把游戏
+// 压到掉线边缘，没有实际意义）。
+func (c Config) IdleCPUPercent() int {
+	v := c.IdleCPUCap
+	if v <= 0 {
+		return 0
+	}
+	if v > 100 {
+		return 100
+	}
+	if v < 15 {
+		return 15
+	}
+	return v
+}
+
+// IdleTrimInterval 后台客户端压缩工作集的间隔；只有显式配置了正的
+// IdleTrimSec 才返回对应时长，否则返回 0（默认不调用 EmptyWorkingSet
+// 强行换出工作集，避免启动期和前台游玩时内存被无谓换出）。
+func (c Config) IdleTrimInterval() time.Duration {
+	if c.IdleTrimSec <= 0 {
+		return 0
+	}
+	return time.Duration(c.IdleTrimSec) * time.Second
+}
+
+// ReplyBurst / ReplyWindow 发票节流参数（默认 3 个 / 150ms，
+// 与 clients.go 里的 defaultReplyBurst/defaultReplyWindow 保持一致）。
 func (c Config) ReplyBurst() int {
 	if c.TicketBurst <= 0 {
-		return 4
+		return 3
 	}
 	return c.TicketBurst
 }
@@ -147,7 +278,7 @@ func (c Config) ReplyBurst() int {
 func (c Config) ReplyWindow() time.Duration {
 	ms := c.TicketWindowMs
 	if ms <= 0 {
-		ms = 200
+		ms = 150
 	}
 	if ms < 20 {
 		ms = 20

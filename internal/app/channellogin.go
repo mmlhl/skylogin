@@ -186,6 +186,16 @@ func StartChannelWebLoginHidden(key, targetUserID string) error {
 	return startChannelWebLogin(key, targetUserID, true)
 }
 
+// StopChannelWebLogin 强制结束正在运行的渠道网页登录子进程（如超时或主程序退出时）。
+func StopChannelWebLogin(key string) {
+	loginTrackersMu.Lock()
+	proc := loginProcs[key]
+	loginTrackersMu.Unlock()
+	if proc != nil {
+		_ = proc.Kill()
+	}
+}
+
 func startChannelWebLogin(key, targetUserID string, hidden bool) error {
 	spec, ok := channelSpecs[key]
 	if !ok {
@@ -239,12 +249,20 @@ func startChannelWebLogin(key, targetUserID string, hidden bool) error {
 	loginProcs[key] = cmd.Process
 	loginTrackersMu.Unlock()
 
-	go watchChannelLogin(key, cmd, outPath, targetUserID, profileDir)
+	timeout := 10 * time.Minute
+	if hidden {
+		timeout = 15 * time.Second
+	}
+	go watchChannelLoginTimeout(key, cmd, outPath, targetUserID, profileDir, timeout)
 	return nil
 }
 
 // watchChannelLogin 等子进程写出结果，然后走渠道的 finalize 落库。
 func watchChannelLogin(key string, cmd *exec.Cmd, outPath, targetUserID, profileDir string) {
+	watchChannelLoginTimeout(key, cmd, outPath, targetUserID, profileDir, 10*time.Minute)
+}
+
+func watchChannelLoginTimeout(key string, cmd *exec.Cmd, outPath, targetUserID, profileDir string, timeout time.Duration) {
 	loginTrackersMu.Lock()
 	proc := loginProcs[key]
 	loginTrackersMu.Unlock()
@@ -272,8 +290,8 @@ func watchChannelLogin(key string, cmd *exec.Cmd, outPath, targetUserID, profile
 
 	spec := channelSpecs[key]
 
-	// 轮询结果文件；给足 10 分钟（短信 / 扫码可能要等很久）
-	deadline := time.Now().Add(10 * time.Minute)
+	// 轮询结果文件；隐藏静默续期通常几秒完成，交互登录给足 10 分钟
+	deadline := time.Now().Add(timeout)
 	var res CapturedLoginResult
 	for time.Now().Before(deadline) {
 		if b, err := os.ReadFile(outPath); err == nil && len(b) > 0 {
@@ -558,10 +576,13 @@ func ensureM4399Credential(acc *Account) error {
 		lastErr = err
 	}
 
-	// refresh_token 轮换。成功响应不含 refresh_token，保留旧值
+	// refresh_token 轮换。成功响应不含 refresh_token，保留旧值；
+	// 部分刷新响应可能省略 access_token，仅在非空时覆盖。
 	rotate := func(res channel.M4399Login) bool {
 		acc.GameAuthSign = res.State
-		acc.AccessToken = res.AccessToken
+		if res.AccessToken != "" {
+			acc.AccessToken = res.AccessToken
+		}
 		acc.CredState = "ok"
 		acc.LastCheck = time.Now().Unix()
 		acc.UpdatedAt = time.Now().Unix()
@@ -571,13 +592,13 @@ func ensureM4399Credential(acc *Account) error {
 		logf("4399账号 %s：凭证已静默续期", displayName(*acc))
 		return true
 	}
-	if res, err := channel.M4399RefreshByToken(dev, acc.UserID, acc.RefreshToken); err == nil && res.Complete() {
+	if res, err := channel.M4399RefreshByToken(dev, acc.UserID, acc.RefreshToken); err == nil && res.RefreshComplete() {
 		rotate(res)
 		return nil
 	} else if err != nil {
 		lastErr = err
 	}
-	if res, err := channel.M4399RefreshByState(dev, acc.GameAuthSign); err == nil && res.Complete() {
+	if res, err := channel.M4399RefreshByState(dev, acc.GameAuthSign); err == nil && res.RefreshComplete() {
 		rotate(res)
 		return nil
 	} else if err != nil {
@@ -600,7 +621,11 @@ func ensureM4399Credential(acc *Account) error {
 // 不必每次启动都续——九游是「以旧换新」，多换一次就多一次丢票的机会。
 const ucRefreshInterval = 12 * time.Hour
 
-// ensureUCCredential 九游的凭证保活：用 refreshToken 把 sid 滚着往前推。
+// ucReloginFn 方便单测替身注入；生产默认直连 channel.UCReloginByPassword。
+var ucReloginFn = channel.UCReloginByPassword
+
+// ensureUCCredential 九游的凭证保活：用 refreshToken 把 sid 滚着往前推；
+// 若已彻底失效且保存了手机号和密码，则无头重登一次恢复凭证。
 //
 // 两个必须记住的机制（都是实测出来的）：
 //
@@ -608,11 +633,11 @@ const ucRefreshInterval = 12 * time.Hour
 //     所以续完必须立刻落盘，中途任何一步失败都等于白丢一张票。
 //  2. sid 一旦真的失效就救不回来（拿假 sid 试永远回 code=11），
 //     所以只能趁它还有效的时候滚动续，间隔不能超过 24 小时。
-//
-// 注意只有手机号登录的账号带 refreshToken；扫码留下的整包账号没有，
-// 那条路走不到这里。
 func ensureUCCredential(acc *Account) error {
 	if acc.RefreshToken == "" || acc.GameAuthSign == "" {
+		if hasSavedPassword(*acc) {
+			return tryUCAutoRelogin(acc)
+		}
 		return nil
 	}
 	// 刚续过就别再换——每次换票都有成本，也没必要
@@ -631,6 +656,9 @@ func ensureUCCredential(acc *Account) error {
 			if channel.IsNetwork(verr) {
 				logf("九游账号 %s：网络不可达，无法验证凭证，保持原状态（%v）", displayName(*acc), verr)
 				return nil
+			}
+			if hasSavedPassword(*acc) {
+				return tryUCAutoRelogin(acc)
 			}
 			expireChannelCredential(acc, "九游登录已失效", "uc_expired", "九游登录已过期", "请重新登录该账号")
 			return fmt.Errorf("九游登录已失效，请重新登录该账号")
@@ -652,6 +680,58 @@ func ensureUCCredential(acc *Account) error {
 		return fmt.Errorf("九游账号续期后保存失败: %w", err)
 	}
 	logf("九游账号 %s：sid 已续期，有效期 %d 小时", displayName(*acc), s.Timeout/3600)
+	return nil
+}
+
+// tryUCAutoRelogin 在续期失败后尝试用保存的手机号和密码自动重登。
+func tryUCAutoRelogin(acc *Account) error {
+	if err := autoReloginUC(acc); err != nil {
+		if channel.IsNetwork(err) {
+			logf("九游账号 %s：网络不可达，无法自动重登，保持原状态（%v）", displayName(*acc), err)
+			return nil
+		}
+		expireChannelCredential(acc, "九游登录已失效", "uc_expired", "九游登录已过期", "请重新登录该账号")
+		return fmt.Errorf("九游自动重登失败: %w", err)
+	}
+	return nil
+}
+
+// autoReloginUC 用保存的手机号和密码无头重登九游账号，成功后写回新 sid 与 refreshToken。
+func autoReloginUC(acc *Account) error {
+	user, pass, err := accountPassword(*acc)
+	if err != nil {
+		return err
+	}
+	if !allowRelogin(accountKey(*acc)) {
+		return fmt.Errorf("刚自动重登过，本轮不再重试")
+	}
+	logf("九游账号 %s：凭证不可用，用保存的账号密码自动重登", displayName(*acc))
+	s, err := ucReloginFn(user, pass, acc.PlayerID)
+	if err != nil {
+		if looksLikeWrongPassword(err.Error()) {
+			if cerr := clearSavedPassword(acc.PlayerID); cerr == nil {
+				acc.SavedUser = ""
+				acc.SavedPass = ""
+				logf("九游账号 %s：保存的密码已失效，已清掉，请重新输入一次", displayName(*acc))
+			}
+		}
+		logf("九游账号 %s：自动重登失败（%v）", displayName(*acc), err)
+		return err
+	}
+	if s == nil || s.SID == "" {
+		return fmt.Errorf("九游自动重登成功但未返回 sid")
+	}
+	acc.GameAuthSign = s.SID
+	if s.RefreshToken != "" {
+		acc.RefreshToken = s.RefreshToken
+	}
+	acc.CredState = "ok"
+	acc.LastCheck = time.Now().Unix()
+	acc.UpdatedAt = time.Now().Unix()
+	if err := saveAccount(*acc); err != nil {
+		return fmt.Errorf("九游自动重登后保存失败: %w", err)
+	}
+	logf("九游账号 %s：自动重登成功，已刷新 sid", displayName(*acc))
 	return nil
 }
 

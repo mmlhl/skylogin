@@ -88,8 +88,9 @@ func TestNormalizeGroupFallsBack(t *testing.T) {
 	_, err := saveGroup(LaunchGroup{
 		Name:    "   ",
 		Layout:  "随便",
-		Cols:    9,
-		Rows:    0,
+		Cols:    99,
+		Rows:    -1,
+		Aspect:  "21:9",
 		DefMode: "Ultra",
 		DefFps:  15,
 		DefDisp: "picture-in-picture",
@@ -106,8 +107,8 @@ func TestNormalizeGroupFallsBack(t *testing.T) {
 	if got.Name != "未命名启动组" {
 		t.Fatalf("空名字应兜底，实际 %q", got.Name)
 	}
-	if got.Layout != "tile" || got.Cols < 1 || got.Cols > 16 || got.Rows < 1 || got.Rows > 16 {
-		t.Fatalf("排列名称应兜底，旧网格数据应保持在兼容范围，实际 %s %d×%d", got.Layout, got.Cols, got.Rows)
+	if got.Layout != "tile" || got.Cols != 0 || got.Rows != 0 || got.Aspect != "" {
+		t.Fatalf("排列名称、越界行列与未知比例应兜底为自动，实际 %s %d×%d aspect=%q", got.Layout, got.Cols, got.Rows, got.Aspect)
 	}
 	if got.DefMode != "" || got.DefFps != 0 || got.DefDisp != "" {
 		t.Fatalf("不认识的档位应清空，实际 %q/%d/%q", got.DefMode, got.DefFps, got.DefDisp)
@@ -264,5 +265,28 @@ func TestSaveGroupKeepsExistingIDs(t *testing.T) {
 	list, err := loadGroups()
 	if err != nil || id != "g旧格式123" || updated != id || len(list) != 1 || list[0].Name != "更新旧组" {
 		t.Fatalf("修改已有组必须保留其 ID：id=%s updated=%s list=%+v err=%v", id, updated, list, err)
+	}
+}
+
+func TestSaveGroupPayloadPersistsAspectAndAutoGrid(t *testing.T) {
+	setupStore(t, []Account{{PlayerID: "a", Name: "星野"}})
+	id, err := saveGroupFromPayload(web.GroupPayload{
+		Name:        "小窗自由铺满",
+		Layout:      "tile",
+		Cols:        0,
+		Rows:        0,
+		Aspect:      "4:3",
+		SmallWindow: true,
+		Slots:       []web.GroupSlotPayload{{AccountKey: "a"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	view := groupsView()
+	if len(view) != 1 || view[0]["id"] != id {
+		t.Fatalf("groupsView 异常：%+v", view)
+	}
+	if view[0]["cols"] != 0 || view[0]["rows"] != 0 || view[0]["aspect"] != "4:3" || view[0]["smallWindow"] != true {
+		t.Fatalf("应保留 cols=0 rows=0 aspect=4:3 smallWindow=true，实际=%+v", view[0])
 	}
 }

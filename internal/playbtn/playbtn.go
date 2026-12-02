@@ -103,11 +103,19 @@ func EnterOnce(pid uint32, budget, goneWindow time.Duration, logf Logf) (clicked
 // 计时预算（用户要求：等待的时间不算）。调用方拿到 waited 后把 deadline
 // 往后推同样多即可。
 func TryClick(pid uint32, goneWindow time.Duration, logf Logf) (found, clicked, gone bool, waited time.Duration) {
+	return TryClickFocus(pid, goneWindow, false, logf)
+}
+
+// TryClickFocus 与 TryClick 相同，但多一个 bounceFocus 开关：
+//
+// bounceFocus=true 时点击前做一次"焦点弹跳"（先激活中立窗口再切回目标窗口），
+// 解决部分游戏窗口不弹跳就拿不到前台输入焦点的问题（实机 2026-11-17）。
+func TryClickFocus(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Logf) (found, clicked, gone bool, waited time.Duration) {
 	start := time.Now()
 	enterMu.Lock()
 	waited = time.Since(start)
 	defer enterMu.Unlock()
-	found, clicked, gone = clickLocked(pid, goneWindow, logf)
+	found, clicked, gone = clickLocked(pid, goneWindow, bounceFocus, logf)
 	return found, clicked, gone, waited
 }
 
@@ -118,11 +126,16 @@ func TryClick(pid uint32, goneWindow time.Duration, logf Logf) (found, clicked, 
 func ClickOnce(pid uint32, goneWindow time.Duration, logf Logf) (found, clicked, gone bool) {
 	enterMu.Lock()
 	defer enterMu.Unlock()
-	return clickLocked(pid, goneWindow, logf)
+	return clickLocked(pid, goneWindow, false, logf)
 }
 
-// clickLocked 是"看一帧 → 有按钮就点一次"的实现，调用方必须持有 enterMu。
-func clickLocked(pid uint32, goneWindow time.Duration, logf Logf) (found, clicked, gone bool) {
+// clickLocked 是"看一帧 → 有按钮就点（最多 3 下）"的实现，调用方必须持有 enterMu。
+//
+// 每一下点击之后都以"整屏画面是否真实切换"（changed，>=changeRatio）作为
+// 成功判据，绝不用 locate 找不到按钮来判定已进游戏——因为点完后光标悬停
+// 在按钮上时游戏会画亮白悬停边框，把按钮四周变亮导致 locate 失败，
+// 那是误判不是"进游戏了"。
+func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Logf) (found, clicked, gone bool) {
 	hwnd := win.MainWindowOfPID(pid)
 	if hwnd == 0 {
 		// 窗口还没建出来（多开时常见）
@@ -139,78 +152,80 @@ func clickLocked(pid uint32, goneWindow time.Duration, logf Logf) (found, clicke
 	}
 	found = true
 
+	// 点击前先把窗口真正送到前台。并排展开互不遮挡时遮挡检查总是通过，
+	// 以前从不激活，后台窗口的第一下点击会被系统拿去激活窗口——
+	// 所以必须先激活（bounceFocus 时走焦点弹跳），再做遮挡检查。
+	activateWindowFocus(hwnd, bounceFocus)
+
 	// 点之前确认这一点真的落在游戏窗口上：监控墙（TOPMOST）或别的客户端
 	// 盖住这块画面时，点下去只会落到挡路的窗口上。
 	sx, sy := screenPointOf(hwnd, x, y)
 	if !pointHitsProcess(pid, sx, sy) {
-		activate(hwnd)
-		if !pointHitsProcess(pid, sx, sy) {
-			logf("自动进入：%s 的按钮被其它窗口挡住（可能是监控墙），本轮跳过", windowLabel(hwnd))
-			return true, false, false
-		}
+		logf("自动进入：%s 的按钮被其它窗口挡住（可能是监控墙），本轮跳过", windowLabel(hwnd))
+		return true, false, false
 	}
 
-	// 第一下：多半只是把窗口/按钮激活（边框转白），但也有直接就进去的。
+	// 第 1 下：激活窗口 + 触发进入。
 	click(hwnd, x, y)
 	time.Sleep(firstClickGap)
-
-	// 点完立刻看按钮还在不在：**已经进去了就绝不能再点第二下**。
-	// 第二下会落在游戏大厅/商城界面上（同一个屏幕位置），可能点到购买、
-	// 丢弃之类的按钮，给用户造成真实损失。这一条比"多点一下提高命中率"
-	// 重要得多——宁可这个号没点进去，也不能在游戏里乱点。
-	there, known := buttonStillThere(hwnd)
-	if !known {
-		logf("自动进入：%s 点完后看不清画面，为安全不再补点", windowLabel(hwnd))
+	cur, cerr := capture(hwnd)
+	if cerr != nil || cur == nil {
+		logf("自动进入：%s 第 1 下后抓图失败，为安全不再盲点", windowLabel(hwnd))
 		return true, true, false
 	}
-	if !there {
-		logf("自动进入：%s 第一下就进去了（按钮已消失），不再补第二下", windowLabel(hwnd))
+	if hasTransitioned(img, cur) {
+		logf("自动进入：%s 第 1 下点击后画面已切换，进入游戏", windowLabel(hwnd))
 		return true, true, true
 	}
 
-	// 第二下：只在按钮仍然可见（还在登录界面）时才点。
+	// 第 2 下：重新压住光标悬停一下再点。
 	moveCursor(hwnd, x, y)
 	time.Sleep(secondClickGap)
 	click(hwnd, x, y)
-
-	// 判定：按钮从画面上消失 = 已经进去了。这比"整屏像素变化"更贴用户
-	// 看到的东西，也不受加载动画影响。
-	gone = waitButtonGone(hwnd, goneWindow)
-	if gone {
-		logf("自动进入：%s 已进入游戏（按钮已消失）", windowLabel(hwnd))
+	time.Sleep(firstClickGap)
+	cur, cerr = capture(hwnd)
+	if cerr != nil || cur == nil {
+		logf("自动进入：%s 第 2 下后抓图失败，为安全不再盲点", windowLabel(hwnd))
+		return true, true, false
+	}
+	if hasTransitioned(img, cur) {
+		logf("自动进入：%s 第 2 下点击后画面已切换，进入游戏", windowLabel(hwnd))
 		return true, true, true
 	}
-	logf("自动进入：%s 点了但按钮还在，本轮不再重试", windowLabel(hwnd))
+
+	// 第 3 下：点完立刻把光标挪到安全角落——光标停在按钮上会触发游戏的
+	// 亮白悬停边框，污染后续的画面比对。
+	moveCursor(hwnd, x, y)
+	time.Sleep(secondClickGap)
+	click(hwnd, x, y)
+	moveCursorOff(hwnd)
+
+	// 在 goneWindow 内轮询画面：只有整屏真实切换（超过 changeRatio）才算
+	// 进入。仍停在准备界面（哪怕 locate 因悬停白框找不到按钮）一律返回
+	// gone=false，交由上层队列下一轮重试。
+	deadline := time.Now().Add(goneWindow)
+	for time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+		cur, err := capture(hwnd)
+		if err != nil || cur == nil {
+			continue
+		}
+		if hasTransitioned(img, cur) {
+			logf("自动进入：%s 第 3 下点击后画面已切换，进入游戏", windowLabel(hwnd))
+			return true, true, true
+		}
+	}
+	logf("自动进入：%s 连点 3 下画面仍未切换（仍在准备界面），下一轮重试", windowLabel(hwnd))
 	return true, true, false
 }
 
-// buttonStillThere 看一眼登录按钮还在不在。
+// hasTransitioned 判断点击前后画面是否发生了"真实切换"。
 //
-// known=false 表示画面没抓到、判断不了——调用方应当按"不再补点"处理：
-// 看不见画面时补点，等于闭着眼睛往游戏里点鼠标。
-func buttonStillThere(hwnd uintptr) (there, known bool) {
-	img, err := capture(hwnd)
-	if err != nil || img == nil {
-		return false, false
-	}
-	_, _, ok := locate(img)
-	return ok, true
-}
-
-// waitButtonGone 在 window 内反复看画面，按钮消失就返回 true。
-func waitButtonGone(hwnd uintptr, window time.Duration) bool {
-	deadline := time.Now().Add(window)
-	for time.Now().Before(deadline) {
-		time.Sleep(200 * time.Millisecond)
-		img, err := capture(hwnd)
-		if err != nil || img == nil {
-			continue
-		}
-		if _, _, ok := locate(img); !ok {
-			return true
-		}
-	}
-	return false
+// 只认整屏/预览区的大面积变化（>=changeRatio）；按钮四周因为悬停白框变亮
+// 属于小面积局部变化，达不到阈值，不会误判成已进入游戏。
+// 抽成独立函数是为了可以在单测里构造"只有白框变化"的画面来验证。
+func hasTransitioned(before, after *image) bool {
+	return changed(before, after)
 }
 
 // attempt 做一轮"看一眼 → 有按钮就点"。

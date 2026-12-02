@@ -12,6 +12,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 
 	"skylogin/internal/device"
 	"skylogin/internal/fever"
@@ -143,7 +146,71 @@ func stopAllClients() error {
 		ids[id] = pid
 	}
 	clientsMu.Unlock()
-	return stopGroupClients(ids, stopAccount, fever.ProcessAlive, time.Sleep)
+	if err := stopGroupClients(ids, stopAccount, fever.ProcessAlive, time.Sleep); err != nil {
+		return err
+	}
+	cleanupLingeringMirrorChildren()
+	return nil
+}
+
+// cleanupLingeringMirrorChildren 清理镜像目录里残留的浏览器和崩溃上报子进程，
+// 防止 StopFirst 刚杀完主进程后子进程仍占着镜像目录文件锁。
+func cleanupLingeringMirrorChildren() {
+	exe := resolveSkyPath()
+	if exe == "" {
+		return
+	}
+	root := fever.MirrorRoot(exe, loadConfig().MirrorDir)
+	if root == "" {
+		return
+	}
+	rootPrefix := strings.ToLower(filepath.Clean(root)) + string(filepath.Separator)
+
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return
+	}
+	defer windows.CloseHandle(snap)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	killed := 0
+	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
+		name := windows.UTF16ToString(entry.ExeFile[:])
+		if !strings.EqualFold(name, shimBrowserName) &&
+			!strings.EqualFold(name, shimRealName) &&
+			!strings.EqualFold(name, "UniCrashReporter.exe") {
+			continue
+		}
+		path := processImagePath(entry.ProcessID)
+		if path == "" || !strings.HasPrefix(strings.ToLower(path), rootPrefix) {
+			continue
+		}
+		if h, oerr := windows.OpenProcess(windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, entry.ProcessID); oerr == nil {
+			_ = windows.TerminateProcess(h, 1)
+			_, _ = windows.WaitForSingleObject(h, 500)
+			_ = windows.CloseHandle(h)
+			killed++
+			logf("已清理残留镜像子进程: %s（pid=%d）", name, entry.ProcessID)
+		}
+	}
+	if killed > 0 {
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func processImagePath(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	buf := make([]uint16, 1024)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return ""
+	}
+	return windows.UTF16ToString(buf[:size])
 }
 
 // groupBatchOps 把进程与网络边界集中起来，回归测试不需要启动游戏或访问真实数据。
@@ -194,8 +261,11 @@ func executeGroupBatch(plan groupLaunchPlan, ops groupBatchOps) ([]Account, erro
 	}
 	for i := range picked {
 		a := settings[accountKey(picked[i])]
-		picked[i].QualityMode, picked[i].QualityFps, picked[i].DisplayMode = a.QualityMode, a.QualityFps, a.DisplayMode
+		picked[i].QualityMode, picked[i].QualityFps, picked[i].DisplayMode, picked[i].AutoEnter = a.QualityMode, a.QualityFps, a.DisplayMode, a.AutoEnter
 	}
+	// 保护 StopFirst 空窗期和批量建镜像期间不被 watchMirrors 误删新镜像。
+	preparingMirrors.Add(1)
+	defer preparingMirrors.Add(-1)
 	if err := ops.before(); err != nil {
 		return nil, err
 	}
@@ -207,11 +277,8 @@ func executeGroupBatch(plan groupLaunchPlan, ops groupBatchOps) ([]Account, erro
 		}
 		paths[i] = p
 	}
-	// 必须先建齐镜像再同时启动：串行间隔会触发游戏全局单实例检测。
-	// 用挂起批量创建把这层竞态做稳（慢机器上 CreateProcess 一个要几百毫秒，
-	// 普通连发会让尾部错过窗口）。
-	beginSuspendBatch(len(picked))
-	defer endSuspendBatch()
+	// 必须先建齐镜像再同时启动：串行建镜像会触发游戏全局单实例检测；
+	// 进程启动阶段 0ms 同时直启，不再使用挂起冻结或人工错峰。
 	errs := make([]error, len(picked))
 	var wg sync.WaitGroup
 	for i := range picked {
@@ -256,7 +323,8 @@ func groupAutoLayout(g LaunchGroup, p groupLaunchPlan) win.LayoutPlan {
 	if mode == "fullscreen" {
 		mode = ""
 	}
-	return groupLayoutPlanFn(win.LayoutRequest{Count: groupWindowCount(p), Mode: mode, Cols: g.Cols, Rows: g.Rows})
+	sw := g.SmallWindow
+	return groupLayoutPlanFn(win.LayoutRequest{Count: groupWindowCount(p), Mode: mode, Cols: g.Cols, Rows: g.Rows, Aspect: g.Aspect, SmallWindow: &sw})
 }
 
 func groupArrangeMode(g LaunchGroup, p groupLaunchPlan) string {
@@ -322,8 +390,8 @@ func launchGroup(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 启动组也是多开：自动进入要等这批窗口排好、监控墙拉起之后再计时
-	armAutoEnterBatch(len(plan.picked))
+	// 启动组也是多开：自动进入要等各自窗口就位后立即开始，并尊重组的开墙开关
+	armAutoEnterBatchWithWall(len(plan.picked), !g.NoAutoWall)
 	started, launchErr := executeGroupBatch(plan, groupBatchOps{
 		precheck: func(a []Account) ([]Account, []string, []string, int) {
 			return precheckGroupAccounts(a, byKey, dev)
@@ -456,7 +524,8 @@ func groupPlannedCells(g LaunchGroup, plan groupLaunchPlan, started []Account, b
 	if mode == "fullscreen" {
 		mode = ""
 	}
-	layout := groupLayoutPlanFn(win.LayoutRequest{Count: count, Mode: mode, Cols: g.Cols, Rows: g.Rows})
+	sw := g.SmallWindow
+	layout := groupLayoutPlanFn(win.LayoutRequest{Count: count, Mode: mode, Cols: g.Cols, Rows: g.Rows, Aspect: g.Aspect, SmallWindow: &sw})
 	plan.rects = make([]win.TargetRect, len(plan.picked))
 	at := 0
 	for i, a := range plan.picked {
@@ -522,8 +591,15 @@ func groupFinalLayerCells(plan groupLaunchPlan, started []Account, byKey map[str
 	return all
 }
 
-var groupArrangeByRectsFn = win.ArrangeByRects
-var groupRestoreZOrderFn = win.RestoreClientZOrder
+var (
+	groupArrangeByRectsFn         = win.ArrangeByRects
+	groupArrangeByRectsProgressFn = win.ArrangeByRectsWithOptions
+	groupRestoreZOrderFn          = win.RestoreClientZOrder
+	groupAliveFn                  = fever.ProcessAlive
+	groupCountWindowsFn           = win.CountClientWindows
+	groupAutoOpenWallFn           = autoOpenWall
+	groupWrapFramesFn             = wrapFramesFor
+)
 
 // executeGroupPlacement 把实际排列和最终层级调用作为可回归的执行边界；新世代不得恢复旧层级。
 func executeGroupPlacement(cells []win.ClientCell, rects []win.TargetRect, layers []win.ClientCell, current func() bool) int {
@@ -553,72 +629,125 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 	}
 	clientsMu.Unlock()
 	go func() {
-		// 排列（或提前放弃）就是"窗口这轮稳定了"：放行自动进入的等待方。
-		// 放 defer 里，任何 return 都不会把等待方挂死。
+		// 渐进排列与自动进入并发推进；早期开墙或排列收尾时放行批次闸门。
 		defer releaseAutoEnterBatch()
-		// 开墙同样放 defer：排列提前 return 时也要把墙开起来，
-		// 否则自动进入会等一个不会出现的墙（现象就是"监控墙有时没开"）。
-		defer func() {
-			if groupLaunchGeneration.Load() == generation {
-				autoOpenWall()
-			}
-		}()
 		var batch []uint32
 		for _, c := range byKey {
 			batch = append(batch, c.PID)
 		}
-		deadline, readyAt := time.Now().Add(3*time.Minute), time.Time{}
-		// 软期限：有的客户端会卡在游戏自己的"网络异常，确认重试"弹窗上，
-		// 一直不发票；不能因为它把整批排列拖几分钟（用户看到的是"进去很久
-		// 才排列"）。到点就先用已经就绪的窗口排。
-		softDeadline := time.Now().Add(45 * time.Second)
-		for time.Now().Before(deadline) {
-			if groupLaunchGeneration.Load() != generation {
+		var wallOnce sync.Once
+		var wallOpened atomic.Bool
+		var wallWg sync.WaitGroup
+		openEarlyWall := func() {
+			wallOnce.Do(func() {
+				wallOpened.Store(true)
+				wallWg.Add(1)
+				go func() {
+					defer wallWg.Done()
+					hostMu.Lock()
+					defer hostMu.Unlock()
+					if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
+						groupAutoOpenWallFn()
+					}
+				}()
+				releaseAutoEnterBatch()
+			})
+		}
+		// 兜底开墙：若前面没有窗口触发提前开墙，收尾时仍按组配置与世代校验补开一次。
+		defer func() {
+			wallWg.Wait()
+			if wallOpened.Load() || groupLaunchGeneration.Load() != generation {
 				return
 			}
-			pending := false
-			for _, s := range batchStatus(batch) {
-				if s.Alive && !s.TicketSent {
-					pending = true
-				}
+			hostMu.Lock()
+			defer hostMu.Unlock()
+			if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
+				groupAutoOpenWallFn()
 			}
-			if pending && time.Now().After(softDeadline) {
-				logf("启动组排列：有客户端 45 秒还没发完票（可能卡在游戏弹窗上），先排列已就绪的窗口")
-				break
-			}
-			if !pending {
-				if readyAt.IsZero() {
-					readyAt = time.Now()
-				}
-				if time.Since(readyAt) >= 3*time.Second {
-					break
-				}
-			} else {
-				readyAt = time.Time{}
-			}
-			time.Sleep(500 * time.Millisecond)
-		}
-		for key, c := range byKey {
-			if !fever.ProcessAlive(c.PID) {
-				delete(byKey, key)
-			}
-		}
-		if groupLaunchGeneration.Load() != generation {
+		}()
+
+		if groupLaunchGeneration.Load() != generation || len(batch) == 0 {
 			return
 		}
 		cells, rects := groupPlannedCells(g, plan, started, byKey)
-		if len(cells) > 0 {
-			recordWindowSlots(cells)
-		}
 		layers := groupFinalLayerCells(plan, started, byKey, cells, rects)
-		moved := executeGroupPlacement(cells, rects, layers, func() bool { return groupLaunchGeneration.Load() == generation })
-		logf("启动组自动排列: %d/%d 个窗口已就位", moved, len(cells))
-		// 排列可能阻塞；与新组启动持同一把锁，避免旧回调为新组开墙。
-		hostMu.Lock()
-		defer hostMu.Unlock()
-		if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, fever.ProcessAlive) {
-			autoOpenWall()
+
+		// 纯全屏成员没有窗口目标矩形：等首个窗口出现后尽快开墙并恢复层级。
+		if len(cells) == 0 {
+			deadline := time.Now().Add(3 * time.Minute)
+			for time.Now().Before(deadline) {
+				if groupLaunchGeneration.Load() != generation {
+					return
+				}
+				aliveAny := false
+				for _, pid := range batch {
+					if pid != 0 && groupAliveFn(pid) {
+						aliveAny = true
+						break
+					}
+				}
+				if !aliveAny {
+					return
+				}
+				if groupCountWindowsFn(batch) >= 1 {
+					break
+				}
+				time.Sleep(400 * time.Millisecond)
+			}
+			time.Sleep(1500 * time.Millisecond)
+			if groupLaunchGeneration.Load() != generation {
+				return
+			}
+			openEarlyWall()
+			hostMu.Lock()
+			if groupLaunchGeneration.Load() == generation {
+				groupRestoreZOrderFn(layers)
+			}
+			hostMu.Unlock()
+			return
 		}
+
+		if g.SmallWindow {
+			c := loadConfig()
+			win.SetSmallWindowFloor(true, c.SmallWindowFloorW(), c.SmallWindowFloorH())
+			win.SetContainerFrames(true)
+		} else {
+			syncSmallWindowFloor()
+			syncContainerFrames()
+		}
+
+		recordWindowSlots(cells)
+		moved := groupArrangeByRectsProgressFn(cells, rects, win.ProgressiveOptions{
+			StillValid: func() bool { return groupLaunchGeneration.Load() == generation },
+			Alive:      groupAliveFn,
+			OnPlaced: func(slot int, cell win.ClientCell, hwnd uintptr, total int) {
+				if win.FramesEnabledNow() {
+					groupWrapFramesFn([]uint32{cell.PID})
+				}
+				if total >= 1 {
+					openEarlyWall()
+				}
+			},
+		})
+		if groupLaunchGeneration.Load() != generation {
+			return
+		}
+		hostMu.Lock()
+		if groupLaunchGeneration.Load() == generation {
+			groupRestoreZOrderFn(layers)
+		}
+		hostMu.Unlock()
+
+		pids := make([]uint32, 0, len(cells))
+		for _, c := range cells {
+			if groupAliveFn(c.PID) {
+				pids = append(pids, c.PID)
+			}
+		}
+		if len(pids) > 0 && groupLaunchGeneration.Load() == generation {
+			groupWrapFramesFn(pids)
+		}
+		logf("启动组自动排列: %d/%d 个窗口已就位", moved, len(cells))
 	}()
 }
 

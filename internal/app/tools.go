@@ -192,6 +192,10 @@ func settingsView() map[string]any {
 		"autoEnterPlay":    c.AutoEnterPlayEnabled(),
 		"multiAutoEnter":   c.MultiAutoEnterEnabled(),
 		"autoEnterSlotMs":  int(c.AutoEnterSlot().Milliseconds()),
+		"smallWindow":     c.SmallWindowEnabled(),
+		"smallWindowMinW": c.SmallWindowFloorW(),
+		"smallWindowMinH": c.SmallWindowFloorH(),
+		"containerFrame":  c.ContainerFrameEnabled(),
 		"dataDir":          dataDir(),
 		"version":          Version,
 		"repo":             RepoURL,
@@ -207,8 +211,8 @@ func settingsView() map[string]any {
 }
 
 // applySettings 保存界面上改动的设置；传 nil 表示不改这一项。
-func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int) error {
-	return updateConfig(func(c *Config) error {
+func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error {
+	err := updateConfig(func(c *Config) error {
 		if skyExe != nil {
 			p := *skyExe
 			if p != "" {
@@ -281,8 +285,34 @@ func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, mul
 			}
 			c.AutoEnterSlotMs = v
 		}
+		if smallWindow != nil {
+			c.SmallWindow = smallWindow
+		}
+		if smallMinW != nil {
+			c.SmallWindowMinW = *smallMinW
+		}
+		if smallMinH != nil {
+			c.SmallWindowMinH = *smallMinH
+		}
+		if containerFrame != nil {
+			c.ContainerFrame = containerFrame
+		}
 		return nil
 	})
+	if err == nil {
+		// 下限变了要立刻推给 win 层，下一次排列/预览就用新值
+		syncSmallWindowFloor()
+		if smallWindow != nil || containerFrame != nil {
+			// 容器开关与小窗口联动即时生效：开=给现有客户端套框，关=解框恢复标题栏
+			syncContainerFrames()
+			if loadConfig().ContainerFrameEnabled() {
+				wrapFramesFor(runningPids())
+			} else {
+				unwrapAllFrames()
+			}
+		}
+	}
+	return err
 }
 
 // cleanupOptions 是"清理工具数据"里勾选的项。

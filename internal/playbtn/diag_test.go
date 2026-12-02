@@ -69,9 +69,4 @@ func hitDetail(x, y int) string {
 	return out
 }
 
-// isForeground 仅诊断用。
-func isForeground(hwnd uintptr) bool {
-	procGetForegroundWindow := user32.NewProc("GetForegroundWindow")
-	fg, _, _ := procGetForegroundWindow.Call()
-	return fg == hwnd
-}
+// isForeground 已提升为 capture.go 里的正式实现，这里不再重复定义。

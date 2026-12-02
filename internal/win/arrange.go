@@ -355,12 +355,20 @@ func forceWindowedStyle(h uintptr) {
 		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
 
-// exitFullscreen 直接恢复窗口边框；不向游戏发送全局快捷键，也不抢占焦点。
+// exitFullscreen 把全屏窗口切回"窗口模式"；不向游戏发送全局快捷键，也不抢占焦点。
 // 实测旧路径的 Alt+Enter 对游戏无效，逐窗等待会把七窗切换拖到十几秒。
+// 容器边框模式下"窗口模式"= 无边框形态（标题栏由框窗提供，见 frame.go），
+// 修复方向从"补回标题栏"换成"压成 WS_POPUP"。
 func exitFullscreen(h uintptr) bool {
+	fixer := forceWindowedStyle
+	ready := func() bool { return hasNonClientFrame(h) }
+	if framesEnabledNow() {
+		fixer = forceFullscreenStyle
+		ready = func() bool { return !hasNonClientFrame(h) }
+	}
 	ok := switchWindowPresentation(
-		func() bool { return hasNonClientFrame(h) },
-		func() { forceWindowedStyle(h) },
+		ready,
+		func() { fixer(h) },
 		time.Sleep,
 	)
 	if !ok {
@@ -627,7 +635,7 @@ func retileIfResized(list []placedWindow, cols, rows int, wa windowRect, baseW, 
 				if xr > wa.right-colW[c] {
 					xr = wa.right - colW[c]
 				}
-				_, _, _ = procMoveWindow.Call(list[idx].hwnd, uintptr(xr), uintptr(yOf[rr]), uintptr(colW[c]), uintptr(rowH[rr]), 1)
+				moveWindowForce(list[idx].hwnd, xr, yOf[rr], colW[c], rowH[rr])
 			}
 		}
 		x += colW[c]
@@ -690,8 +698,8 @@ func abs32(v int32) int32 {
 // 窗口会被引擎撑大，所以格位预排直接按撑大后的尺寸算，免得后面的
 // 格位全部被挤歪。
 const (
-	engineMinW = 1024
-	engineMinH = 720
+	EngineMinW = 1024
+	EngineMinH = 720
 )
 
 // planGrid 预排 n 个窗口的格位（物理坐标，行优先），渐进排列用。
@@ -715,11 +723,12 @@ func planCascade(n, wantW, wantH int, wa windowRect) []windowRect {
 		return nil
 	}
 	cw, ch := int32(wantW), int32(wantH)
-	if cw < engineMinW {
-		cw = engineMinW
+	fw, fh := effectiveFloor()
+	if cw < fw {
+		cw = fw
 	}
-	if ch < engineMinH {
-		ch = engineMinH
+	if ch < fh {
+		ch = fh
 	}
 	if max := wa.right - wa.left; cw > max {
 		cw = max
@@ -780,24 +789,33 @@ func planCascade(n, wantW, wantH int, wa windowRect) []windowRect {
 	return rects
 }
 
-// clampWindow 尺寸保持原样，把位置夹回工作区（窗口被引擎撑大之后用）。
+// clampWindow 尺寸保持原样，把位置夹回工作区（窗口被引擎撑大之后用；容器边框开启时预留外框占空）。
 func clampWindow(h uintptr, r windowRect, wa windowRect) windowRect {
+	bounds := wa
+	if framesEnabledNow() {
+		bounds = windowRect{
+			left:   wa.left + frameBorderPx,
+			top:    wa.top + frameTitlePx,
+			right:  wa.right - frameBorderPx,
+			bottom: wa.bottom - frameBorderPx,
+		}
+	}
 	w, hh := r.right-r.left, r.bottom-r.top
 	x, y := r.left, r.top
-	if max := wa.right - w; x > max {
+	if max := bounds.right - w; x > max {
 		x = max
 	}
-	if max := wa.bottom - hh; y > max {
+	if max := bounds.bottom - hh; y > max {
 		y = max
 	}
-	if x < wa.left {
-		x = wa.left
+	if x < bounds.left {
+		x = bounds.left
 	}
-	if y < wa.top {
-		y = wa.top
+	if y < bounds.top {
+		y = bounds.top
 	}
 	if x != r.left || y != r.top {
-		procMoveWindow.Call(h, uintptr(x), uintptr(y), uintptr(w), uintptr(hh), 1)
+		moveWindowForce(h, x, y, w, hh)
 		r.left, r.top = x, y
 	}
 	return r
@@ -827,14 +845,16 @@ func planStacking(scheme string, n, wantW, wantH int, wa windowRect) []windowRec
 	return plan
 }
 
-// clampSize 统一的窗口尺寸钳制：引擎最小值 → 工作区上限。
+// clampSize 统一的窗口尺寸钳制：生效下限（小窗口模式时可低于引擎
+// 1024×720，见 smallwin.go）→ 工作区上限。
 func clampSize(wantW, wantH int, wa windowRect) (int32, int32) {
+	minW, minH := effectiveFloor()
 	cw, ch := int32(wantW), int32(wantH)
-	if cw < engineMinW {
-		cw = engineMinW
+	if cw < minW {
+		cw = minW
 	}
-	if ch < engineMinH {
-		ch = engineMinH
+	if ch < minH {
+		ch = minH
 	}
 	if max := wa.right - wa.left; cw > max {
 		cw = max
@@ -966,7 +986,7 @@ func placeWindow(h uintptr, slot windowRect, wa windowRect) windowRect {
 		old, hadOld = r, true
 	}
 	pid := pidOfWindow(h)
-	procMoveWindow.Call(h, uintptr(slot.left), uintptr(slot.top), uintptr(slot.right-slot.left), uintptr(slot.bottom-slot.top), 1)
+	moveWindowForce(h, slot.left, slot.top, slot.right-slot.left, slot.bottom-slot.top)
 	r, ok := getWindowRect(h)
 	if !ok {
 		return slot
@@ -1104,21 +1124,40 @@ func WindowRectOfPID(pid uint32) (TargetRect, bool, bool) {
 // 为什么不缩尺寸：用户设的窗口大小是他要的，缩放会让游戏画面比例变化；
 // 挪进来至少还能用。屏幕装不下（比工作区还大）的，左上角对齐工作区。
 func clampRectToArea(r windowRect, wa windowRect) windowRect {
+	bounds := wa
+	if framesEnabledNow() {
+		bounds = windowRect{
+			left:   wa.left + frameBorderPx,
+			top:    wa.top + frameTitlePx,
+			right:  wa.right - frameBorderPx,
+			bottom: wa.bottom - frameBorderPx,
+		}
+	}
 	w, h := r.right-r.left, r.bottom-r.top
 	x, y := r.left, r.top
-	if x+w > wa.right {
-		x = wa.right - w
+	if x+w > bounds.right {
+		x = bounds.right - w
 	}
-	if y+h > wa.bottom {
-		y = wa.bottom - h
+	if y+h > bounds.bottom {
+		y = bounds.bottom - h
 	}
-	if x < wa.left {
-		x = wa.left
+	if x < bounds.left {
+		x = bounds.left
 	}
-	if y < wa.top {
-		y = wa.top
+	if y < bounds.top {
+		y = bounds.top
 	}
 	return windowRect{left: x, top: y, right: x + w, bottom: y + h}
+}
+
+// ProgressiveOptions 控制渐进式窗口摆放的实时回调与提前终止条件。
+type ProgressiveOptions struct {
+	// StillValid 返回 false 时立即结束巡检（例如用户已停止或开启了新一批）。
+	StillValid func() bool
+	// Alive 返回某个 PID 是否仍存活；为 nil 时默认不过滤已退出进程。
+	Alive func(uint32) bool
+	// OnPlaced 在某个窗口首次稳定落位后立即触发（slot 为 cells 下标，total 为已落位总数）。
+	OnPlaced func(slot int, cell ClientCell, hwnd uintptr, total int)
 }
 
 // ArrangeByRects 按给定矩形逐个摆放，等到窗口稳定为止。
@@ -1127,6 +1166,11 @@ func clampRectToArea(r windowRect, wa windowRect) windowRect {
 // 等待稳定性、切窗口化、复核落位这些都必须照做——游戏窗口刚出来时
 // MoveWindow 会被引擎自检撞掉，不等待就会摆到一半。
 func ArrangeByRects(cells []ClientCell, rects []TargetRect) int {
+	return ArrangeByRectsWithOptions(cells, rects, ProgressiveOptions{})
+}
+
+// ArrangeByRectsWithOptions 按给定矩形逐个渐进摆放，并在每个窗口落位时实时回调。
+func ArrangeByRectsWithOptions(cells []ClientCell, rects []TargetRect, opts ProgressiveOptions) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if len(cells) == 0 || len(rects) < len(cells) {
@@ -1145,12 +1189,17 @@ func ArrangeByRects(cells []ClientCell, rects []TargetRect) int {
 			bottom: int32(r.Y + r.H),
 		}, wa)
 	}
-	moved := progressivePlaceWithLayers(cells, plan, wa, true, rects)
+	moved := progressivePlaceWithLayers(cells, plan, wa, true, rects, opts)
 	return moved
 }
 
 // ProgressiveArrange 计算好每个窗口的目标矩形，然后逐个等窗口稳定再摆。
 func ProgressiveArrange(cells []ClientCell, mode string, cols, rows, wantW, wantH int) int {
+	return ProgressiveArrangeWithOptions(cells, mode, cols, rows, wantW, wantH, ProgressiveOptions{})
+}
+
+// ProgressiveArrangeWithOptions 计算好目标矩形后逐个渐进摆放，并在每个窗口落位时实时回调。
+func ProgressiveArrangeWithOptions(cells []ClientCell, mode string, cols, rows, wantW, wantH int, opts ProgressiveOptions) int {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 	if len(cells) == 0 {
@@ -1174,7 +1223,7 @@ func ProgressiveArrange(cells []ClientCell, mode string, cols, rows, wantW, want
 	// 这时直接 MoveWindow 得到的是"被缩小的全屏窗口"——没有标题栏、拖不动、
 	// 也点不了最小化，看着就不是 Win 原生窗口。宁可多退一次全屏。
 	unfullscreen := mode != "fullscreen"
-	moved := progressivePlaceWithLayers(cells, plan, wa, unfullscreen, info.Rects)
+	moved := progressivePlaceWithLayers(cells, plan, wa, unfullscreen, info.Rects, opts)
 	return moved
 }
 
@@ -1222,11 +1271,11 @@ func EnsureWindowed(pid uint32, wait time.Duration) bool {
 // unfullscreen=true 时先把这个窗口从独占全屏切回窗口模式——按用户存的坐标
 // 摆的时候必须切，否则全屏窗口的 MoveWindow 返回成功但纹丝不动。
 func progressivePlace(cells []ClientCell, plan []windowRect, wa windowRect, unfullscreen bool) int {
-	return progressivePlaceWithLayers(cells, plan, wa, unfullscreen, nil)
+	return progressivePlaceWithLayers(cells, plan, wa, unfullscreen, nil, ProgressiveOptions{})
 }
 
 // 每轮移动都会改变系统层级，不能等所有慢启动成员出现后才恢复遮挡顺序。
-func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa windowRect, unfullscreen bool, layers []TargetRect) int {
+func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa windowRect, unfullscreen bool, layers []TargetRect, opts ProgressiveOptions) int {
 	if len(cells) == 0 || len(plan) < len(cells) {
 		return 0
 	}
@@ -1247,9 +1296,17 @@ func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa window
 	lastNew := time.Now()
 	total := 0
 	for time.Now().Before(deadline) {
+		if opts.StillValid != nil && !opts.StillValid() {
+			return total
+		}
 		movedThisRound := false
 		for i, c := range cells {
 			if st[i].stopped {
+				continue
+			}
+			if opts.Alive != nil && !opts.Alive(c.PID) {
+				// 进程已退出：不再等待已死亡客户端出窗，避免把整批拖满 90 秒。
+				st[i].stopped, st[i].done = true, true
 				continue
 			}
 			h := MainWindowOfPID(c.PID)
@@ -1268,9 +1325,13 @@ func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa window
 				continue
 			}
 			if !st[i].done {
+				if !ok {
+					continue
+				}
 				// 首摆前等稳定：矩形在变（引擎初始化中）就重置计时
-				if ok && (abs32(r.left-st[i].lastObs.left) > 2 || abs32(r.top-st[i].lastObs.top) > 2 ||
-					abs32(r.right-st[i].lastObs.right) > 2 || abs32(r.bottom-st[i].lastObs.bottom) > 2) {
+				if st[i].stable.IsZero() ||
+					abs32(r.left-st[i].lastObs.left) > 2 || abs32(r.top-st[i].lastObs.top) > 2 ||
+					abs32(r.right-st[i].lastObs.right) > 2 || abs32(r.bottom-st[i].lastObs.bottom) > 2 {
 					st[i].lastObs = r
 					st[i].stable = time.Now()
 				}
@@ -1298,6 +1359,9 @@ func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa window
 				total++
 				lastNew = time.Now()
 				renameWindow(h, c.Label, i+1)
+				if opts.OnPlaced != nil {
+					opts.OnPlaced(i, c, h, total)
+				}
 			}
 		}
 		if movedThisRound {

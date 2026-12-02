@@ -18,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"golang.org/x/sys/windows"
 	"skylogin/internal/app"
 	"skylogin/internal/channel"
 	"skylogin/internal/mpayhost"
@@ -427,6 +428,7 @@ func runChannelLogin(key, loginURL, profileDir, outPath, target string, hidden b
 			URL    string            `json:"url"`
 			Status int               `json:"status"`
 			Body   string            `json:"body"`
+			Error  string            `json:"error"`
 			UID    string            `json:"uid"`
 			Secret string            `json:"secret"`
 			Uname  string            `json:"uname"`
@@ -445,6 +447,14 @@ func runChannelLogin(key, loginURL, profileDir, outPath, target string, hidden b
 			}
 			return
 		}
+		if p.Kind == "error" {
+			msg := p.Error
+			if msg == "" {
+				msg = "登录已失效，请重新登录"
+			}
+			write(app.CapturedLoginResult{Error: msg})
+			return
+		}
 		if p.UID == "" || p.Secret == "" {
 			return
 		}
@@ -456,7 +466,26 @@ func runChannelLogin(key, loginURL, profileDir, outPath, target string, hidden b
 		write(app.CapturedLoginResult{Error: "不支持的渠道: " + key})
 		return
 	}
-	if err := win.OpenWebLogin(loginURL, w.Title, profileDir, w.Width, w.Height, w.Script(target), onPayload, nil, hidden); err != nil {
+	if hidden {
+		// 隐藏子进程兜底：父进程退出或超过 20 秒未完成时自杀，避免残留占用 exe
+		ppid := os.Getppid()
+		go func() {
+			if ppid > 0 {
+				if h, herr := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(ppid)); herr == nil {
+					defer windows.CloseHandle(h)
+					_, _ = windows.WaitForSingleObject(h, 20*1000)
+					os.Exit(0)
+				}
+			}
+			time.Sleep(20 * time.Second)
+			os.Exit(0)
+		}()
+	}
+	script := w.Script(target)
+	if hidden {
+		script = "window.__skyHidden=true;" + script
+	}
+	if err := win.OpenWebLogin(loginURL, w.Title, profileDir, w.Width, w.Height, script, onPayload, nil, hidden); err != nil {
 		write(app.CapturedLoginResult{Error: err.Error()})
 		return
 	}

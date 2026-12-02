@@ -15,14 +15,42 @@
 /screenshots/
 
 # 运行期数据（绝不入库）
-# .env 里放着测试账号密码，任何情况下都不能进仓库
-/.env
-/.env.*
+# 环境文件在任意目录都可能包含测试账号密码
+.env
+.env.*
 /accounts.json
+/config.json
+/groups.json
+/hostslots.json
+/sdk_device.json
+/huawei_device.json
+/android.json
+/s4399_device.json
+/phone_devices.json
+/protocol.json
 /current.txt
 /last_scan.json
 /huawei_qr.png
 /game-window.png
+/data/
+/profiles/
+/weblogin/
+/webview/
+/backup/
+/backups/
+
+# 抓包、跨设备备份与私钥可能含完整凭证，不能随源码上传
+*.jsonl
+*.har
+*.pcap
+*.pcapng
+*.zip
+*.7z
+*.rar
+*.pem
+*.key
+*.p12
+*.pfx
 
 # Python / 抓包参考环境（不在本仓库内，但防止误提交）
 .venv*/

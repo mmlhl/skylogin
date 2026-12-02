@@ -36,7 +36,7 @@ func normalizeSciID(s string) (string, bool) {
 // （华为账号的凭证走另一套刷新机制，不在范围内）。
 func managedChannel(ch string) bool {
 	switch ch {
-	case "netease", channel.KeyBili, channel.KeyM4399, channel.KeyVivo:
+	case "netease", channel.KeyBili, channel.KeyM4399, channel.KeyVivo, channel.KeyUC, channel.KeyMyapp:
 		return true
 	}
 	return false

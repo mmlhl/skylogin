@@ -300,6 +300,22 @@ func VivoLoginScript(target string) string {
     }
     return out.join(",");
   }
+  var hiddenErrorSent = false;
+  function reportHiddenExpired(reason) {
+    if (!window.__skyHidden || reported || hiddenErrorSent) return;
+    if (location.hostname !== "passport.vivo.com.cn") return;
+    hiddenErrorSent = true;
+    logLine("静默续期判定失效：" + reason);
+    send({ kind: "error", error: "vivo 登录已过期，请重新登录该账号" });
+  }
+  function scheduleHiddenExpiredCheck(reason, delayMs) {
+    if (!window.__skyHidden || reported || hiddenErrorSent) return;
+    setTimeout(function () {
+      if (location.hostname === "passport.vivo.com.cn" && !reported) {
+        reportHiddenExpired(reason);
+      }
+    }, delayMs);
+  }
   function noteLoginRequest(method, url, body, status, respText) {
     try {
       var u = String(url || "");
@@ -313,6 +329,9 @@ func VivoLoginScript(target string) string {
         respKeys = "raw(" + String(respText || "").length + ")";
       }
       logLine("REQ " + method + " " + path + " body[" + maskBody(String(body || "")) + "] status=" + status + " resp[" + respKeys + "]");
+      if (path.indexOf("/isLogined") !== -1) {
+        scheduleHiddenExpiredCheck("isLogined 后未跳转", 1500);
+      }
     } catch (e) {}
   }
   (function hookLoginCalls() {
@@ -392,11 +411,13 @@ func VivoLoginScript(target string) string {
       if (isChecked) {
         rememberTicked = true;
         logLine("记住登录：页面上已经勾好了");
+        scheduleHiddenExpiredCheck("已出现登录框", 1200);
         return;
       }
       try { el.click(); } catch (e) {}
       rememberTicked = true;
       logLine("记住登录：已自动勾选（" + String(label).replace(new RegExp("\\s+", "g"), "").slice(0, 12) + "）");
+      scheduleHiddenExpiredCheck("已出现登录框", 1200);
       return;
     }
   }

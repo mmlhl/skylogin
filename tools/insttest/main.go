@@ -36,6 +36,9 @@ func main() {
 	root := flag.String("mirror", `D:\SkyLoginMirrorTest`, "镜像根目录")
 	waveSize := flag.Int("wave", 4, "waves 模式每波几个")
 	gapMS := flag.Int("gap", 0, "每次启动之间插入多少毫秒（模拟慢机器的 CreateProcess 开销）")
+	// 错峰放行间隔：全部挂起建完后，逐个 ResumeThread 之间的小睡毫秒数。
+	// 目的是实测"逐个错峰放行"的安全间隔上限。
+	resumeGapMS := flag.Int("resume-gap", 0, "suspended 模式下逐个 ResumeThread 之间的间隔毫秒（默认 0 = 同时放行）")
 	keep := flag.Bool("keep", false, "保留镜像目录")
 	noHost := flag.Bool("no-host", false, "不起平台宿主窗口")
 	flag.Parse()
@@ -78,7 +81,7 @@ func main() {
 	case "plain":
 		list, err = launchPlain(*exe, mirrors, *gapMS)
 	case "suspended":
-		list, err = launchSuspended(*exe, mirrors, *gapMS)
+		list, err = launchSuspended(*exe, mirrors, *gapMS, *resumeGapMS)
 	case "waves":
 		list, err = launchWaves(*exe, mirrors, *waveSize)
 	default:
@@ -179,7 +182,8 @@ func launchWaves(exe string, mirrors []string, size int) ([]launch, error) {
 }
 
 // launchSuspended 用 CREATE_SUSPENDED 一次性建完，再统一放行。
-func launchSuspended(exe string, mirrors []string, gapMS int) ([]launch, error) {
+// resumeGapMS > 0 时，逐个 ResumeThread 之间小睡该毫秒数，模拟错峰放行。
+func launchSuspended(exe string, mirrors []string, gapMS int, resumeGapMS int) ([]launch, error) {
 	type created struct {
 		pi  windows.ProcessInformation
 		idx int
@@ -217,6 +221,10 @@ func launchSuspended(exe string, mirrors []string, gapMS int) ([]launch, error) 
 		out = append(out, launch{pid: c.pi.ProcessId, index: c.idx, mirror: c.m, started: resumeAt})
 		windows.CloseHandle(c.pi.Thread)
 		windows.CloseHandle(c.pi.Process)
+		// 错峰放行：放行一个之后小睡，拉开各实例真正开始跑的时间
+		if resumeGapMS > 0 {
+			time.Sleep(time.Duration(resumeGapMS) * time.Millisecond)
+		}
 	}
 	return out, nil
 }

@@ -156,6 +156,13 @@ export interface Settings {
   multiAutoEnter: boolean;
   /** 多开时每个账号的点击槽位（毫秒，默认 4000） */
   autoEnterSlotMs: number;
+  /** 小窗口模式：突破引擎 1024×720 的窗口下限 */
+  smallWindow: boolean;
+  /** 小窗口模式的规划下限（默认 640×360，硬下限 320×180） */
+  smallWindowMinW: number;
+  smallWindowMinH: number;
+  /** 容器边框：登录器提供标题栏，拖动/缩放不触发引擎限制 */
+  containerFrame: boolean;
   /** 左栏宽度（像素，0 表示用默认值） */
   railWidth: number;
   accountTagOrder?: string[];
@@ -292,11 +299,11 @@ export interface GameUpdateView {
   error?: string;
 }
 /** 接口统一的返回包装 */
-export interface ApiResult {
+export type ApiResult<T = Record<string, unknown>> = {
   ok?: boolean;
   message?: string;
   [key: string]: unknown;
-}
+} & T;
 
 /** 启动组里的一个成员：账号 + 它在这套里的启动参数 */
 export interface GroupSlotView {
@@ -308,6 +315,8 @@ export interface GroupSlotView {
   mode?: string;
   fps?: number;
   display?: string;
+  /** 这次启动要不要自动点进游戏；null/undefined = 跟随账号设置 */
+  autoEnter?: boolean | null;
   /** 这次不启动这个号，但保留它的位置与参数 */
   disabled?: boolean;
   /** 窗口位置（物理像素）；hasRect=false 表示这套没记过位置 */
@@ -326,6 +335,7 @@ export interface GroupView {
   layout: "tile" | "cascade" | "fullscreen" | string;
   cols: number;
   rows: number;
+  aspect?: string;
   defMode?: string;
   defFps?: number;
   defDisplay?: string;
@@ -333,6 +343,8 @@ export interface GroupView {
   stopFirst?: boolean;
   /** 全部就位后自动开监控墙 */
   autoWall?: boolean;
+  /** 本组启用小窗口容器模式（突破 1024×720 下限并套自定义容器标题栏） */
+  smallWindow?: boolean;
   gapSec?: number;
   screenW?: number;
   screenH?: number;

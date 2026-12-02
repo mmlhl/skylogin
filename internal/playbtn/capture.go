@@ -31,6 +31,8 @@ var (
 	procSetCursorPos         = user32.NewProc("SetCursorPos")
 	procMouseEvent           = user32.NewProc("mouse_event")
 	procWindowFromPoint      = user32.NewProc("WindowFromPoint")
+	procGetShellWindow       = user32.NewProc("GetShellWindow")
+	procGetDesktopWindow     = user32.NewProc("GetDesktopWindow")
 	procGetCurrentThreadID   = kernel32.NewProc("GetCurrentThreadId")
 	procSetThreadDpiAware    = user32.NewProc("SetThreadDpiAwarenessContext")
 
@@ -188,6 +190,51 @@ func activate(hwnd uintptr) {
 		procSetForegroundWindow.Call(hwnd)
 		time.Sleep(120 * time.Millisecond)
 	})
+}
+
+// isForeground 判断 hwnd 当前是否就是前台窗口。
+func isForeground(hwnd uintptr) bool {
+	fg, _, _ := procGetForegroundWindow.Call()
+	return fg == hwnd
+}
+
+// activateWindowFocus 在点击前把目标窗口真正送到前台并拿到输入焦点。
+//
+// 实机发现两个问题（2026-11-17）：
+//  1. 窗口并排展开互不遮挡时，点击前的遮挡检查总是通过，窗口从未被激活，
+//     后台窗口的第一下点击只被系统拿去激活窗口，游戏收不到。
+//  2. 部分游戏窗口需要"焦点弹跳"——先激活别的窗口再切回来（失活 → 激活），
+//     才能真正拿到前台输入焦点，单纯 SetForegroundWindow 不够。
+//
+// bounce=true 时走弹跳路径：先短暂激活一个安全的中立窗口（Shell 窗口，
+// 兜底用桌面窗口），再切回目标窗口，强制触发一次真正的焦点切换。
+// bounce=false 时只在目标窗口不是前台时才激活，尽量不打扰用户当前焦点。
+func activateWindowFocus(hwnd uintptr, bounce bool) {
+	if bounce {
+		// 找一个不属于任何游戏窗口的中立窗口做"跳板"。
+		neutral, _, _ := procGetShellWindow.Call()
+		if neutral == 0 || neutral == hwnd {
+			neutral, _, _ = procGetDesktopWindow.Call()
+		}
+		if neutral != 0 && neutral != hwnd {
+			activate(neutral)
+			time.Sleep(60 * time.Millisecond)
+		}
+		activate(hwnd)
+		return
+	}
+	if !isForeground(hwnd) {
+		activate(hwnd)
+	}
+}
+
+// moveCursorOff 把光标移到窗口客户区左上角附近的"安全角落"。
+//
+// 为什么需要：点完播放按钮后光标停在按钮上，游戏会画出亮白的悬停边框/光晕，
+// 后续画面比对会把这块白框当成"画面变化"或者把按钮四周判成"不深"，
+// 导致 locate 误判。把光标挪开，游戏就不会再画悬停效果，画面恢复干净。
+func moveCursorOff(hwnd uintptr) {
+	moveCursor(hwnd, 12, 12)
 }
 
 // click 在窗口内 (x,y) 处点一次左键。

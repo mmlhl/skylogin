@@ -125,6 +125,70 @@ func TestChangedDetectsTransition(t *testing.T) {
 	}
 }
 
+// drawHoverGlow 在按钮 (cx,cy) 四周画一圈亮白悬停边框，模拟点击后光标
+// 停在按钮上时游戏的"亮白光晕"效果。框宽 6px，只覆盖按钮外围一小圈。
+func drawHoverGlow(img *image, cx, cy, halfW, halfH, width int) {
+	for y := cy - halfH - width; y <= cy+halfH+width; y++ {
+		for x := cx - halfW - width; x <= cx+halfW+width; x++ {
+			insideButton := x >= cx-halfW && x <= cx+halfW && y >= cy-halfH && y <= cy+halfH
+			if !insideButton {
+				putPixel(img, x, y, 250, 250, 250)
+			}
+		}
+	}
+}
+
+func TestHasTransitionedIgnoresHoverGlow(t *testing.T) {
+	// 场景：点击后光标悬停在按钮上，游戏画出亮白悬停边框。
+	// 这只是按钮四周的局部变亮，绝不能被当成"画面已切换（已进游戏）"。
+	before := newCanvas(1024, 720)
+	drawButton(before, 686, 374, 30, 33)
+	after := newCanvas(1024, 720)
+	drawButton(after, 686, 374, 30, 33)
+	drawHoverGlow(after, 686, 374, 30, 33, 6)
+	if hasTransitioned(before, after) {
+		t.Fatal("按钮四周的悬停白框不该被判定为画面切换")
+	}
+}
+
+func TestHasTransitionedDetectsRealSwitch(t *testing.T) {
+	// 场景：点完播放按钮，整个预览区切到游戏画面（大面积变化）。
+	before := newCanvas(1024, 720)
+	drawButton(before, 686, 374, 30, 33)
+	after := newCanvas(1024, 720)
+	for y := 0; y < 720; y++ {
+		for x := 0; x < 1024; x++ {
+			putPixel(after, x, y, 180, 160, 130)
+		}
+	}
+	if !hasTransitioned(before, after) {
+		t.Fatal("整屏切换（超过 5%）应该判定为已进入游戏")
+	}
+}
+
+func TestHasTransitionedDetectsPreviewSwitch(t *testing.T) {
+	// 场景：只有预览区（登录界面右侧那块）切走，面积足够大也要算切换。
+	before := newCanvas(1024, 720)
+	drawButton(before, 686, 374, 30, 33)
+	after := newCanvas(1024, 720)
+	drawButton(after, 686, 374, 30, 33)
+	for y := 100; y < 600; y++ { // 500x400 = 约 27% 的画面
+		for x := 480; x < 880; x++ {
+			putPixel(after, x, y, 90, 120, 160)
+		}
+	}
+	if !hasTransitioned(before, after) {
+		t.Fatal("预览区大面积切换应该判定为已进入游戏")
+	}
+}
+
+func TestHasTransitionedNilSafe(t *testing.T) {
+	img := newCanvas(100, 100)
+	if hasTransitioned(nil, img) || hasTransitioned(img, nil) {
+		t.Fatal("空画面不该判定为切换")
+	}
+}
+
 func abs(v int) int {
 	if v < 0 {
 		return -v

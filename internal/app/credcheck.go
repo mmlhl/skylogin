@@ -27,6 +27,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"skylogin/internal/channel"
 	"skylogin/internal/device"
 )
 
@@ -67,7 +68,32 @@ func checkAllCredentials() {
 
 	checked, bad, relogin := 0, 0, 0
 	for _, a := range list {
-		// 只看网易账号：渠道服账号有自己的保活链路（Cookie / accessToken 重签）
+		// 纯协议可保活渠道：后台定期续期/验活，避免长期不开游戏导致凭证悄悄过期
+		switch a.Channel {
+		case channel.KeyUC:
+			if (a.RefreshToken == "" || a.GameAuthSign == "") && !hasSavedPassword(a) {
+				continue
+			}
+			checked++
+			if uerr := ensureUCCredential(&a); uerr != nil {
+				bad++
+				logf("凭证查看：%s 九游保活失败（%v）", displayName(a), uerr)
+			}
+			time.Sleep(credCheckGap)
+			continue
+		case channel.KeyM4399, channel.KeyBili, channel.KeyMyapp:
+			if a.GameAuthSign == "" && a.MyappCred == "" {
+				continue
+			}
+			checked++
+			if cerr := ensureChannelCredential(&a); cerr != nil {
+				bad++
+				logf("凭证查看：%s %s保活失败（%v）", displayName(a), channel.LabelOf(a.Channel), cerr)
+			}
+			time.Sleep(credCheckGap)
+			continue
+		}
+		// 其余渠道服账号走各自启动保活；这里继续检查网易账号
 		if a.Channel != "netease" || a.MpayToken == "" {
 			continue
 		}

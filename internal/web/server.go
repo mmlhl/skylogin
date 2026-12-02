@@ -109,7 +109,7 @@ type Hooks struct {
 	// HostPool 返回寄宿池状态：哪些账号能当宿主、槽里记着谁。
 	HostPool     func() any
 	Settings     func() map[string]any
-	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int) error
+	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error
 	// SaveMpayDebug 保存官方登录窗的调试参数（用哪份 DLL / 哪个 game id / 是否跳过清理）。
 	SaveMpayDebug func(dll, game string, skipLogout bool, dataPath string) error
 	// MpayChannelStart 打开官方登录窗并强制用游戏身份（ma75），让渠道服 App 也能扫码。
@@ -123,6 +123,10 @@ type Hooks struct {
 	OpenLogs     func() error
 	PickPath     func() (string, error)
 	PickFolder   func() (string, error)
+	// ExportData 弹出保存对话框并导出跨设备备份压缩包（.zip），返回保存路径（取消返回空串）。
+	ExportData func() (string, error)
+	// ImportData 弹出文件选择对话框并从 .zip 或旧版 .json 备份恢复数据，返回结果统计或取消标记。
+	ImportData func() (map[string]any, error)
 	ScanStart    func(hostUserID string) (map[string]any, error)
 	ScanStop     func()
 	ScanNow      func() map[string]any
@@ -170,6 +174,7 @@ type GroupSlotPayload struct {
 	Mode       string `json:"mode"`
 	Fps        int    `json:"fps"`
 	Display    string `json:"display"`
+	AutoEnter  *bool  `json:"autoEnter"`
 	Disabled   bool   `json:"disabled"`
 	X          int    `json:"x"`
 	Y          int    `json:"y"`
@@ -183,15 +188,17 @@ type GroupSlotPayload struct {
 type GroupPayload struct {
 	ID         string             `json:"id"`
 	Name       string             `json:"name"`
-	Layout     string             `json:"layout"`
-	Cols       int                `json:"cols"`
-	Rows       int                `json:"rows"`
-	DefMode    string             `json:"defMode"`
+	Layout      string             `json:"layout"`
+	Cols        int                `json:"cols"`
+	Rows        int                `json:"rows"`
+	Aspect      string             `json:"aspect,omitempty"`
+	DefMode     string             `json:"defMode"`
 	DefFps     int                `json:"defFps"`
 	DefDisplay string             `json:"defDisplay"`
-	StopFirst  bool               `json:"stopFirst"`
-	AutoWall   bool               `json:"autoWall"`
-	GapSec     int                `json:"gapSec"`
+	StopFirst   bool               `json:"stopFirst"`
+	AutoWall    bool               `json:"autoWall"`
+	SmallWindow bool               `json:"smallWindow"`
+	GapSec      int                `json:"gapSec"`
 	ScreenW    int                `json:"screenW"`
 	ScreenH    int                `json:"screenH"`
 	Slots      []GroupSlotPayload `json:"slots"`
@@ -895,12 +902,16 @@ func (s *Server) Handler() http.Handler {
 			AutoEnterPlay    *bool   `json:"autoEnterPlay"`
 			MultiAutoEnter   *bool   `json:"multiAutoEnter"`
 			AutoEnterSlotMs  *int    `json:"autoEnterSlotMs"`
+			SmallWindow      *bool   `json:"smallWindow"`
+			SmallWindowMinW  *int    `json:"smallWindowMinW"`
+			SmallWindowMinH  *int    `json:"smallWindowMinH"`
+			ContainerFrame   *bool   `json:"containerFrame"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
 			return
 		}
-		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs); err != nil {
+		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs, body.SmallWindow, body.SmallWindowMinW, body.SmallWindowMinH, body.ContainerFrame); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
@@ -1170,6 +1181,51 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	// 导出账号与配置备份压缩包（.zip，弹出系统保存对话框）。
+	mux.HandleFunc("/api/data/export", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		if s.hooks.ExportData == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "当前版本不支持导出数据"})
+			return
+		}
+		path, err := s.hooks.ExportData()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		if path == "" {
+			writeJSON(w, map[string]any{"ok": true, "cancelled": true})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "path": path})
+	})
+
+	// 从本地备份文件（.zip 或旧版 .json）导入账号、配置、设备指纹与网页登录态。
+	mux.HandleFunc("/api/data/import", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		if s.hooks.ImportData == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "当前版本不支持导入数据"})
+			return
+		}
+		res, err := s.hooks.ImportData()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		if res == nil {
+			res = map[string]any{"ok": true}
+		} else if _, hasOK := res["ok"]; !hasOK {
+			res["ok"] = true
+		}
+		writeJSON(w, res)
 	})
 
 	return mux

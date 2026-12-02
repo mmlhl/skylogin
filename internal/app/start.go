@@ -80,7 +80,7 @@ func launchAccount(acc Account) (string, error) {
 	// 应用宝（myapp）也走这条路：它没有华为的 ST，硬走 refreshFn 只会报
 	// "账号没有保存 ST"，然后拿空凭证去组登录包，启动必然失败。
 	if acc.Channel == channel.KeyBili || acc.Channel == channel.KeyM4399 ||
-		acc.Channel == channel.KeyVivo || acc.Channel == channel.KeyMyapp {
+		acc.Channel == channel.KeyVivo || acc.Channel == channel.KeyUC || acc.Channel == channel.KeyMyapp {
 		if err := ensureChannelCredential(&acc); err != nil {
 			return "", err
 		}
@@ -247,9 +247,10 @@ func refreshVivoCredential(acc *Account) error {
 	if err := StartChannelWebLoginHidden(channel.KeyVivo, acc.PlayerID); err != nil {
 		return fmt.Errorf("vivo 静默续期没能启动（%s）", err.Error())
 	}
+	defer StopChannelWebLogin(channel.KeyVivo)
 
-	// 等登录流程出结果：静默时几秒钟；要重新登录时给足 3 分钟
-	deadline := time.Now().Add(3 * time.Minute)
+	// 隐藏窗口用户无法交互：Cookie 活着 2-5 秒内就会自动完成，15 秒未完成即判定 Cookie 已过期
+	deadline := time.Now().Add(15 * time.Second)
 	for time.Now().Before(deadline) {
 		time.Sleep(500 * time.Millisecond)
 		st := ChannelLoginStatus(channel.KeyVivo)
@@ -426,9 +427,7 @@ func launchMany(ids []string, ovMode string, ovFps int) (string, error) {
 		name string
 		err  error
 	}
-	// 挂起批量创建：把所有进程先建出来，等齐了再统一放行（见 suspendBatch）。
-	beginSuspendBatch(len(picked))
-	defer endSuspendBatch()
+	// 直接 0ms 并行同时拉起，不再使用挂起冻结或人工错峰。
 	out := make(chan launchResult, len(picked))
 	var wg sync.WaitGroup
 	for i, acc := range picked {
@@ -479,8 +478,13 @@ func rollAfterMultiLaunch(list []Account) {
 		return
 	}
 	go func() {
+		// 先等 45 秒：客户端启动与换票高峰还没过去时抢着滚 token，
+		// 会和 Sky.exe 启动争抢同 IP 的并发，放在高峰之后串行更稳。
+		time.Sleep(45 * time.Second)
 		for _, uid := range ids {
 			rollAccountToken(uid)
+			// 账号之间也隔一下，别把串行滚成密集连击
+			time.Sleep(500 * time.Millisecond)
 		}
 	}()
 }
@@ -493,7 +497,7 @@ func launchManyLayout(ids []string, cols, rows, w, h int, display string, ovMode
 	fullscreen := display == "fullscreen"
 	nextFullscreen.Store(fullscreen)
 	defer nextFullscreen.Store(false)
-	// 多开先挂闸门：自动进入要等这一批窗口排好、监控墙拉起来之后再计时
+	// 多开初始化本批自动进入状态，并与渐进排列、早期监控墙并发协同
 	armAutoEnterBatch(len(ids))
 	msg, err := launchMany(ids, ovMode, ovFps)
 	if err != nil {
@@ -525,47 +529,269 @@ func launchManyLayout(ids []string, cols, rows, w, h int, display string, ovMode
 // 顺手把票留着：每张票都要现签，预检签完丢掉、启动后再签一次纯属浪费，
 // 而且多开时几个客户端同时要票，预签票能把 op13→op14 的等待压到 0。
 // 返回值 tickets/channels 与 alive 一一对应；渠道账号为空（启动后由 preMint 现签）。
+const (
+	// precheckWorkers 多开预检最大并发工人数：将十几个账号的串行等待压缩到约 1/3，
+	// 同时限制并发度避免瞬间打满网易接口。
+	precheckWorkers = 3
+	// precheckWorkerStagger 工人起步错峰，避免多个工人同一毫秒齐发请求。
+	precheckWorkerStagger = 100 * time.Millisecond
+	// precheckCacheTTL 启动后台预检与多开预检之间复用已验证结果的有效期。
+	precheckCacheTTL = 2 * time.Minute
+	// startupPrecheckDelay 启动后先等界面与协议初始化完成，再开始后台预热。
+	startupPrecheckDelay = 2 * time.Second
+	// startupPrecheckGap 后台预热每个账号之间的间隔，避免瞬时打满 CPU 或网易接口。
+	startupPrecheckGap = 600 * time.Millisecond
+)
+
+type precheckOutcome struct {
+	acc        Account
+	ticket     string
+	channel    string
+	keep       bool
+	unverified bool
+	credState  string
+	credReason string
+	logMsg     string
+}
+
+// precheckCacheEntry 记录一次近期成功的预检结果，供紧接着的启动直接消费一次。
+type precheckCacheEntry struct {
+	acc       Account
+	ticket    string
+	channel   string
+	credState string
+	tokenSnap string
+	checkedAt time.Time
+}
+
+var precheckCache = struct {
+	mu      sync.Mutex
+	entries map[string]precheckCacheEntry
+}{
+	entries: map[string]precheckCacheEntry{},
+}
+
+// tokenSnapshot 生成账号凭证字段快照，用于识别缓存期间凭证是否已变更。
+func tokenSnapshot(acc Account) string {
+	return strings.Join([]string{
+		acc.MpayToken,
+		acc.A50Token,
+		acc.Channel,
+		acc.GameAuthSign,
+		acc.AccessToken,
+		acc.ServiceToken,
+		acc.RefreshToken,
+		acc.UnisdkData,
+		acc.MyappCred,
+		acc.Region,
+	}, "|")
+}
+
+// takeFreshPrecheck 取出并立即删除一条未过期的预检缓存，保证一次性票据绝不重复使用。
+func takeFreshPrecheck(acc Account, now time.Time) (precheckOutcome, bool) {
+	key := accountKey(acc)
+	if key == "" {
+		return precheckOutcome{}, false
+	}
+	precheckCache.mu.Lock()
+	defer precheckCache.mu.Unlock()
+	e, ok := precheckCache.entries[key]
+	if !ok {
+		return precheckOutcome{}, false
+	}
+	if now.Sub(e.checkedAt) > precheckCacheTTL || e.tokenSnap != tokenSnapshot(acc) {
+		delete(precheckCache.entries, key)
+		return precheckOutcome{}, false
+	}
+	delete(precheckCache.entries, key)
+	return precheckOutcome{
+		acc:       e.acc,
+		ticket:    e.ticket,
+		channel:   e.channel,
+		keep:      true,
+		credState: e.credState,
+	}, true
+}
+
+// storeFreshPrecheck 只在 out.keep 为真时写入近期预检缓存，供多开启动直接复用一次。
+func storeFreshPrecheck(acc Account, out precheckOutcome, now time.Time) {
+	if !out.keep {
+		return
+	}
+	key := accountKey(acc)
+	if key == "" {
+		return
+	}
+	storedAcc := out.acc
+	if accountKey(storedAcc) == "" {
+		storedAcc = acc
+	}
+	precheckCache.mu.Lock()
+	defer precheckCache.mu.Unlock()
+	precheckCache.entries[key] = precheckCacheEntry{
+		acc:       storedAcc,
+		ticket:    out.ticket,
+		channel:   out.channel,
+		credState: out.credState,
+		tokenSnap: tokenSnapshot(acc),
+		checkedAt: now,
+	}
+}
+
+// startBackgroundPrecheck 在界面就绪后于后台温和地预热账号凭证：
+// 成功结果写入近期预检缓存，确认失效的立刻落盘并记日志提醒。
+func startBackgroundPrecheck() {
+	time.Sleep(startupPrecheckDelay)
+	accounts, err := loadAccounts()
+	if err != nil || len(accounts) == 0 {
+		return
+	}
+	dev, derr := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
+	if derr != nil {
+		logf("后台预热预检：设备标识不可用，跳过（%v）", derr)
+		return
+	}
+	for i, a := range accounts {
+		if accountRunning(accountKey(a)) {
+			continue
+		}
+		out := precheckOne(a, dev)
+		if out.keep {
+			if !accountRunning(accountKey(a)) {
+				storeFreshPrecheck(a, out, time.Now())
+			}
+			if out.credState != "" {
+				setAccountCredState(a.UserID, out.credState, out.credReason)
+			}
+		} else if out.credState == "expired" {
+			setAccountCredState(a.UserID, "expired", out.credReason)
+			if out.logMsg != "" {
+				logf("%s", out.logMsg)
+			}
+		}
+		if i < len(accounts)-1 {
+			time.Sleep(startupPrecheckGap)
+		}
+	}
+}
+
+func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
+	switch {
+	case a.Channel == channel.KeyBili || a.Channel == channel.KeyM4399 ||
+		a.Channel == channel.KeyVivo || a.Channel == channel.KeyUC || a.Channel == channel.KeyMyapp:
+		// 渠道账号：凭证保活，失败的这个多开就不带
+		if err := ensureChannelCredential(&a); err != nil {
+			return precheckOutcome{
+				logMsg: fmt.Sprintf("多开：%s 的凭证校验未通过，跳过（%v）", displayName(a), err),
+			}
+		}
+		return precheckOutcome{acc: a, keep: true}
+	case canUseNetEase(a):
+		t, c, terr := mintOnceFn(a, dev)
+		if terr != nil {
+			// 没问到服务端（DNS / 超时）不等于凭证失效：不写状态、不弹横幅。
+			// 旧代码在这里一律判 expired，用户那边一断网，所有号瞬间全变"已失效"。
+			if credUnverified(terr) {
+				return precheckOutcome{
+					unverified: true,
+					logMsg:     fmt.Sprintf("多开：%s 凭证状态暂未确认，跳过（%v）", displayName(a), terr),
+				}
+			}
+			return precheckOutcome{
+				credState:  "expired",
+				credReason: terr.Error(),
+				logMsg:     fmt.Sprintf("多开：%s 出不了票，跳过（%v）", displayName(a), terr),
+			}
+		}
+		// 出票成功 = 这个号现在能用（靠寄宿槽出的票同样算能用），
+		// 顺手把上次留下的"凭证过期"清掉，界面才不会误导人。
+		return precheckOutcome{
+			acc:       a,
+			ticket:    t,
+			channel:   c,
+			keep:      true,
+			credState: "ok",
+		}
+	default:
+		var logMsg string
+		if refreshed, rerr := refreshFn(a); rerr == nil {
+			a = refreshed
+		} else {
+			logMsg = fmt.Sprintf("多开：华为账号 %s 刷新凭证失败，用缓存: %v", a.NickName, rerr)
+		}
+		return precheckOutcome{acc: a, keep: true, logMsg: logMsg}
+	}
+}
+
 func precheckLaunchable(picked []Account, dev *device.ClientProfile) (alive []Account, tickets, channels []string, unverified int) {
 	alive = make([]Account, 0, len(picked))
 	tickets = make([]string, 0, len(picked))
 	channels = make([]string, 0, len(picked))
-	for _, a := range picked {
-		var tk, ch string
-		switch {
-		case a.Channel == channel.KeyBili || a.Channel == channel.KeyM4399 || a.Channel == channel.KeyVivo:
-			// 渠道账号：凭证保活，失败的这个多开就不带
-			if err := ensureChannelCredential(&a); err != nil {
-				logf("多开：%s 的凭证校验未通过，跳过（%v）", displayName(a), err)
-				continue
-			}
-		case canUseNetEase(a):
-			t, c, terr := mintOnceFn(a, dev)
-			if terr != nil {
-				// 没问到服务端（DNS / 超时）不等于凭证失效：不写状态、不弹横幅。
-				// 旧代码在这里一律判 expired，用户那边一断网，所有号瞬间全变"已失效"。
-				if credUnverified(terr) {
-					unverified++
-					logf("多开：%s 凭证状态暂未确认，跳过（%v）", displayName(a), terr)
-					continue
-				}
-				setAccountCredState(a.UserID, "expired", terr.Error())
-				logf("多开：%s 出不了票，跳过（%v）", displayName(a), terr)
-				continue
-			}
-			tk, ch = t, c
-			// 出票成功 = 这个号现在能用（靠寄宿槽出的票同样算能用），
-			// 顺手把上次留下的"凭证过期"清掉，界面才不会误导人。
-			setAccountCredState(a.UserID, "ok", "")
-		default:
-			if refreshed, rerr := refreshFn(a); rerr == nil {
-				a = refreshed
-			} else {
-				logf("多开：华为账号 %s 刷新凭证失败，用缓存: %v", a.NickName, rerr)
-			}
+	if len(picked) == 0 {
+		return alive, tickets, channels, 0
+	}
+
+	results := make([]precheckOutcome, len(picked))
+	missed := make([]int, 0, len(picked))
+	now := time.Now()
+	reused := 0
+	for i := range picked {
+		if cached, ok := takeFreshPrecheck(picked[i], now); ok {
+			results[i] = cached
+			reused++
+			continue
 		}
-		alive = append(alive, a)
-		tickets = append(tickets, tk)
-		channels = append(channels, ch)
+		missed = append(missed, i)
+	}
+
+	if len(missed) > 0 {
+		workers := precheckWorkers
+		if len(missed) < workers {
+			workers = len(missed)
+		}
+		jobs := make(chan int, len(missed))
+		for _, idx := range missed {
+			jobs <- idx
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func(slot int) {
+				defer wg.Done()
+				if slot > 0 {
+					time.Sleep(time.Duration(slot) * precheckWorkerStagger)
+				}
+				for idx := range jobs {
+					results[idx] = precheckOne(picked[idx], dev)
+				}
+			}(w)
+		}
+		wg.Wait()
+	}
+
+	if reused > 0 {
+		logf("多开预检：复用 %d 个近期已验证账号（跳过重复联网）", reused)
+	}
+
+	// 按 picked 原顺序统一落状态、打日志并组装结果，避免并发写状态或乱序。
+	for i, r := range results {
+		if r.unverified {
+			unverified++
+		}
+		if r.credState != "" {
+			setAccountCredState(picked[i].UserID, r.credState, r.credReason)
+		}
+		if r.logMsg != "" {
+			logf("%s", r.logMsg)
+		}
+		if !r.keep {
+			continue
+		}
+		alive = append(alive, r.acc)
+		tickets = append(tickets, r.ticket)
+		channels = append(channels, r.channel)
 	}
 	return alive, tickets, channels, unverified
 }

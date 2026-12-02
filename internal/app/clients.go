@@ -30,9 +30,9 @@ import (
 
 const (
 	// defaultReplyBurst / defaultReplyWindow 发票节流：每 window 最多 burst 个，
-	// 其余排队。默认 4 个 / 200ms。
-	defaultReplyBurst  = 4
-	defaultReplyWindow = 200 * time.Millisecond
+	// 其余排队。默认 3 个 / 150ms（即使 14 开也约 0.6s 放完，兼顾错峰与防超时）。
+	defaultReplyBurst  = 3
+	defaultReplyWindow = 150 * time.Millisecond
 	// replyWindow 应答次数的计算窗口：卡登录时连续重试有上限，
 	// 但在网络错误页停留很久再点重试时重新计数，路由不会被次数卡死。
 	replyWindow = 10 * time.Minute
@@ -69,6 +69,9 @@ var (
 	// "全部退出后清理"只由一个协程负责，不再每个客户端各起一个。
 	mirrorNames     []string
 	mirrorWatcherOn bool
+	// preparingMirrors > 0 表示当前有批次正在准备镜像或拉起客户端，
+	// 期间 watchMirrors 不得清理目录，防止 StopFirst 空窗期误删新镜像。
+	preparingMirrors atomic.Int32
 )
 
 // ensureHostLocked 保证宿主窗口存在。调用方必须持有 hostMu。
@@ -101,7 +104,7 @@ func ensureHostLocked() error {
 //
 // 多开时十几个客户端几乎同时向平台要票。一次性全部回过去有两个问题：
 // 游戏端会挤在一起重试（表现成"与平台通信失败"），我们自己的签票请求
-// 也会一起打到服务器。默认每 200ms 只回 4 个，其余排队；
+// 也会一起打到服务器。默认每 150ms 只回 3 个，其余排队；
 // 数字可以用配置覆盖（reply_burst / reply_window_ms），方便现场调。
 
 type replyGate struct {
@@ -195,8 +198,8 @@ func handleTicket(h *fever.Host, req fever.TicketRequest) bool {
 
 	go func() {
 		// 发票节流：多开时十几个客户端几乎同时要票，一次性全部回过去会
-		// 让游戏端排队重试、也把自己的签票请求挤在一起。默认每 200ms
-		// 最多回 4 个（可在配置里改），其余在这里排队等令牌。
+		// 让游戏端排队重试、也把自己的签票请求挤在一起。默认每 150ms
+		// 最多回 3 个（可在配置里改），其余在这里排队等令牌。
 		ticketGate.configure(loadConfig().ReplyBurst(), loadConfig().ReplyWindow())
 		ticketGate.wait()
 		clientsMu.Lock()
@@ -326,6 +329,7 @@ func routeJanitor() {
 			}
 			logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
 			delete(clients, pid)
+			forgetPowerState(pid)
 			if fellback == slot {
 				fellback = nil
 			}
@@ -476,9 +480,16 @@ func beginSuspendBatch(n int) {
 	suspendMu.Lock()
 	suspend = b
 	suspendMu.Unlock()
-	// 兜底：万一某个创建失败、凑不齐 want，也要在 4 秒内放行，
-	// 不能把已经建好的进程一直挂在挂起态。
-	time.AfterFunc(4*time.Second, b.release)
+	// 兜底：慢机器或杀软扫描下创建 10~15 个挂起进程可能超过 4 秒，
+	// 按数量给足 6~15 秒上限，避免前面的进程提前放行把后面的单实例拦掉。
+	grace := time.Duration(n) * time.Second
+	if grace < 6*time.Second {
+		grace = 6 * time.Second
+	}
+	if grace > 15*time.Second {
+		grace = 15 * time.Second
+	}
+	time.AfterFunc(grace, b.release)
 }
 
 func currentSuspendBatch() *suspendBatch {
@@ -528,6 +539,49 @@ func (b *suspendBatch) wait(d time.Duration) {
 	}
 }
 
+// staggerDelay 计算多开挂起放行时每个槽位的错峰延迟。
+//
+// 实测 15 开时总跨度过大会叠加调度抖动，导致尾部槽位（11~15）被先启动的进程
+// 单实例拦截（9~10 秒退出）；把总跨度收紧到 150ms（单步上限 20ms），尽量压窄
+// 放行窗口，为 15+ 开留足单实例竞态安全余量。
+func staggerDelay(order int64, total int) time.Duration {
+	if order <= 0 || total <= 1 {
+		return 0
+	}
+	const maxSpread = 150 * time.Millisecond
+	const maxStep = 20 * time.Millisecond
+	step := maxSpread / time.Duration(total-1)
+	if step > maxStep {
+		step = maxStep
+	}
+	d := time.Duration(order) * step
+	if d > maxSpread {
+		return maxSpread
+	}
+	return d
+}
+
+// plainStaggerDelay 返回无挂起多开时各槽位的启动错峰间隔：已改为 0ms 同时拉起，
+// 避免人工错峰把尾部客户端拖过游戏单实例检测窗口。
+func plainStaggerDelay(order int64) time.Duration {
+	return 0
+}
+
+// wavePriorityDelay 计算多开分波启动时的优先级恢复延迟。
+//
+// 5 开及以上时按每波 4 个客户端划分：首波（0..3）保持正常优先级全力完成 CEF/DX/SDK
+// 初始化，后续波次先降为 BELOW_NORMAL，分别等待 8s/16s/24s（封顶 24s）再恢复正常优先级。
+func wavePriorityDelay(order int64, total int) time.Duration {
+	if total <= 4 || order < 4 {
+		return 0
+	}
+	d := time.Duration(order/4) * 8 * time.Second
+	if d > 24*time.Second {
+		return 24 * time.Second
+	}
+	return d
+}
+
 // launchAt 用指定目录启动并登记（多开时目录已提前建好，这里只管拉进程）。
 // order 是窗口排列用的顺序号（多开按用户勾选的先后传入），-1 表示不指定、
 // 由 registerClient 按注册顺序补；multi 表示这一轮是多开（决定自动进入
@@ -535,38 +589,30 @@ func (b *suspendBatch) wait(d time.Duration) {
 func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe string, ovMode string, ovFps int, order int64, multi bool) (string, error) {
 	acc = wallLaunchSettings(acc, ovMode, ovFps)
 
-	// 多开：优先"挂起创建"，等这一批全部建好再统一放行（见 suspendBatch 注释）。
-	var held *fever.Suspended
-	var batch *suspendBatch
+	// 多开不再使用 CREATE_SUSPENDED 批量冻结、降优先级或人工错峰：全部客户端 0ms 同时拉起。
+	if multi && currentSuspendBatch() == nil {
+		if d := plainStaggerDelay(order); d > 0 {
+			time.Sleep(d)
+		}
+	}
+
 	var pid uint32
-	if multi {
-		if b := currentSuspendBatch(); b != nil {
-			if s, serr := fever.StartSkySuspended(launchExe); serr == nil {
-				held, batch, pid = s, b, s.PID
-				b.add()
-			} else {
-				logf("挂起创建失败，退回普通启动（%s）: %v", displayName(acc), serr)
+	p, err := startSkyPidFn(launchExe)
+	if err != nil {
+		// 直接启动失败（通常是权限），退回提权启动；这种方式拿不到 pid
+		if elevated, e2 := startSkyFn(launchExe); e2 == nil {
+			slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, createdAt: time.Now(), seq: order, multi: multi}
+			clientsMu.Lock()
+			fellback = slot
+			clientsMu.Unlock()
+			if elevated {
+				logf("光遇需要管理员权限，已通过提权方式启动")
 			}
+			return fmt.Sprintf("已启动光遇\n游戏路径: %s", launchExe), nil
 		}
+		return "", fmt.Errorf("启动光遇失败: %w", err)
 	}
-	if held == nil {
-		p, err := startSkyPidFn(launchExe)
-		if err != nil {
-			// 直接启动失败（通常是权限），退回提权启动；这种方式拿不到 pid
-			if elevated, e2 := startSkyFn(launchExe); e2 == nil {
-				slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, createdAt: time.Now(), seq: order, multi: multi}
-				clientsMu.Lock()
-				fellback = slot
-				clientsMu.Unlock()
-				if elevated {
-					logf("光遇需要管理员权限，已通过提权方式启动")
-				}
-				return fmt.Sprintf("已启动光遇\n游戏路径: %s", launchExe), nil
-			}
-			return "", fmt.Errorf("启动光遇失败: %w", err)
-		}
-		pid = uint32(p.Pid)
-	}
+	pid = uint32(p.Pid)
 
 	slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, seq: order, multi: multi}
 	if ticket == "" {
@@ -575,18 +621,7 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 		slot.ready = make(chan struct{})
 	}
 	registerClient(pid, slot)
-
-	// 放行：所有实例的创建都完成后才一起 ResumeThread。
-	if held != nil {
-		batch.wait(5 * time.Second)
-		if err := held.Resume(); err != nil {
-			logf("放行游戏进程失败（%s）: %v", displayName(acc), err)
-			held.Kill()
-			held.Close()
-			return "", fmt.Errorf("放行游戏进程失败: %w", err)
-		}
-		held.Close()
-	}
+	startErrorDialogWatch(pid, displayName(acc), logf)
 
 	if slot.ready != nil {
 		go preMint(slot)
@@ -775,6 +810,8 @@ func chooseInstall(exe string, acc Account, ovMode string, ovFps int) (string, e
 // channelKey 非空时，把这条记录专属的 CEF channel 写进镜像，
 // 浏览器壳按它改 profile 名（同一行账号 → 同一个 profile → 记住选区）。
 func prepareMirror(exe string, acc Account, ovMode string, ovFps int) (string, error) {
+	preparingMirrors.Add(1)
+	defer preparingMirrors.Add(-1)
 	channelKey := accountKey(acc)
 	root := fever.MirrorRoot(exe, loadConfig().MirrorDir)
 	clientsMu.Lock()
@@ -936,6 +973,7 @@ func stopAccount(accountID string) error {
 	_ = fever.KillProcessTree(pid)
 	clientsMu.Lock()
 	delete(clients, pid)
+	forgetPowerState(pid)
 	if cur, ok := runningByAccount[accountID]; ok && cur == pid {
 		delete(runningByAccount, accountID)
 	}
@@ -960,12 +998,22 @@ func watchMirrors(exe string) {
 
 	root := fever.MirrorRoot(exe, loadConfig().MirrorDir)
 	for i := 0; i < 360; i++ { // 最多盯 30 分钟
-		if liveClients() == 0 {
+		if liveClients() == 0 && preparingMirrors.Load() == 0 {
 			time.Sleep(3 * time.Second) // 给游戏收尾留时间
-			if liveClients() > 0 {
-				continue // 等待期间有客户端（或补启）又起来了，下一轮再说
+			if liveClients() > 0 || preparingMirrors.Load() > 0 {
+				continue // 等待期间有客户端（或补启 / 准备镜像）又起来了，下一轮再说
+			}
+			// 抢不到 hostMu 说明正在执行 launchGroup / launchMany 等启动流程，跳过本轮清理
+			if !hostMu.TryLock() {
+				time.Sleep(2 * time.Second)
+				continue
+			}
+			if liveClients() > 0 || preparingMirrors.Load() > 0 {
+				hostMu.Unlock()
+				continue
 			}
 			names := takeMirrorNames()
+			hostMu.Unlock()
 			if len(names) == 0 {
 				return
 			}
@@ -1030,13 +1078,54 @@ func restoreShimsOf(root string, names []string) {
 	}
 }
 
-// preMint 提前签一张票（启动后立刻并行做）。
+const (
+	// preMintMultiDelay 多开放行后先错开 Sky.exe 冷启动高峰，再开始后台预签渠道票据。
+	preMintMultiDelay = 1500 * time.Millisecond
+	// preMintMinInterval 多开预签票据之间的最小间隔，避免并发打满网易 uni_sauth。
+	preMintMinInterval = 300 * time.Millisecond
+)
+
+// preMintGate 控制并发 preMint 请求的最小发送间隔。
+type preMintGate struct {
+	mu       sync.Mutex
+	last     time.Time
+	interval time.Duration
+}
+
+var defaultPreMintGate = &preMintGate{interval: preMintMinInterval}
+
+// wait 等待直到距离上一次放行至少经过 interval，再占住本次放行时间戳。
+func (g *preMintGate) wait() {
+	if g.interval <= 0 {
+		return
+	}
+	for {
+		g.mu.Lock()
+		now := time.Now()
+		if g.last.IsZero() || now.Sub(g.last) >= g.interval {
+			g.last = now
+			g.mu.Unlock()
+			return
+		}
+		waitFor := g.interval - now.Sub(g.last)
+		g.mu.Unlock()
+		time.Sleep(waitFor)
+	}
+}
+
+// preMint 提前签一张票（启动后立刻并行做，多开时错峰节流）。
 //
 // 为什么要提前：游戏向平台要票是带超时的，如果我们收到请求才开始
 // 校验凭证 + create_ticket（两三次网络往返），多开时几个客户端一起要票，
 // 应答就容易超过游戏的等待时间，表现为"与平台通信失败"的错误页
 // （那个错误页其实是游戏内置的浏览器兜底界面）。
+// 多开时先避开所有 Sky.exe 刚放行的冷启动窗口，再用 preMintGate 把并发
+// uni_sauth 请求按固定最小间隔摊开。
 func preMint(slot *multiSlot) {
+	if slot.multi {
+		time.Sleep(preMintMultiDelay)
+		defaultPreMintGate.wait()
+	}
 	t, ch, err := mintTicket(*slot.acc, slot.dev)
 	clientsMu.Lock()
 	if err == nil && slot.ticket == "" {

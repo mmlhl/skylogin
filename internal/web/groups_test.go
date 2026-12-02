@@ -27,6 +27,27 @@ func TestGroupSaveRouteKeepsPhysicalCoordinateBasis(t *testing.T) {
 	}
 }
 
+// TestGroupSaveRoutePreservesSlotAutoEnter 验证槽位 autoEnter（false / null / true）经 HTTP JSON 解码后不丢失。
+func TestGroupSaveRoutePreservesSlotAutoEnter(t *testing.T) {
+	var got GroupPayload
+	srv := New(Hooks{SaveGroup: func(p GroupPayload) (string, error) { got = p; return "g1", nil }})
+	req := httptest.NewRequest(http.MethodPost, "/api/groups/save", strings.NewReader(`{"name":"自动进入","slots":[{"accountKey":"a","autoEnter":false},{"accountKey":"b","autoEnter":null},{"accountKey":"c","autoEnter":true}]}`))
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if len(got.Slots) != 3 {
+		t.Fatalf("槽位数量不对: %+v", got.Slots)
+	}
+	if got.Slots[0].AutoEnter == nil || *got.Slots[0].AutoEnter != false {
+		t.Fatalf("槽 0 期望 autoEnter=false，实际 %v", got.Slots[0].AutoEnter)
+	}
+	if got.Slots[1].AutoEnter != nil {
+		t.Fatalf("槽 1 期望 autoEnter=nil，实际 %v", *got.Slots[1].AutoEnter)
+	}
+	if got.Slots[2].AutoEnter == nil || *got.Slots[2].AutoEnter != true {
+		t.Fatalf("槽 2 期望 autoEnter=true，实际 %v", got.Slots[2].AutoEnter)
+	}
+}
+
 func TestClientRectsRouteIncludesScreenWithoutClients(t *testing.T) {
 	srv := New(Hooks{})
 	rec := httptest.NewRecorder()

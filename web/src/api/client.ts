@@ -417,6 +417,13 @@ export const api = {
     multiAutoEnter?: boolean;
     /** 多开时每个账号的点击槽位（毫秒） */
     autoEnterSlotMs?: number;
+    /** 小窗口模式：突破引擎 1024×720 的窗口下限 */
+    smallWindow?: boolean;
+    /** 小窗口模式的规划下限（默认 640×360） */
+    smallWindowMinW?: number;
+    smallWindowMinH?: number;
+    /** 容器边框：登录器提供标题栏，拖动/缩放不触发引擎限制 */
+    containerFrame?: boolean;
   }) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(payload) }),
 
@@ -448,6 +455,35 @@ export const api = {
 
   /** 清理工具产生的数据 */
   cleanup: () => request("/api/cleanup", { method: "POST" }),
+
+  /** 导出账号、启动组与配置为跨设备 .zip 备份（会弹系统保存框） */
+  exportData: (): Promise<ApiResult<{ path?: string; cancelled?: boolean }>> =>
+    request<ApiResult<{ path?: string; cancelled?: boolean }>>(
+      "/api/data/export",
+      { method: "POST" },
+    ),
+
+  /** 从 .zip 备份恢复账号、设备ID、渠道Cookie与配置（会弹系统打开框） */
+  importData: (): Promise<
+    ApiResult<{
+      path?: string;
+      cancelled?: boolean;
+      accounts?: number;
+      groups?: number;
+      devices?: number;
+      cookies?: number;
+    }>
+  > =>
+    request<
+      ApiResult<{
+        path?: string;
+        cancelled?: boolean;
+        accounts?: number;
+        groups?: number;
+        devices?: number;
+        cookies?: number;
+      }>
+    >("/api/data/import", { method: "POST" }),
 
   /** 记住左栏宽度（拖完调一次） */
   setRailWidth: (width: number) =>

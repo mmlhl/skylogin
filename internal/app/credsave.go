@@ -77,20 +77,29 @@ func hasSavedPassword(acc Account) bool {
 // 用 saveList 而不是 saveAccount：后者会连带做凭证同步、设当前账号，
 // 而这里只想改两个字段。
 func clearSavedPassword(target string) error {
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
 	list, err := loadAccounts()
 	if err != nil {
 		return err
 	}
-	acc, ok := findAccount(list, target)
-	if !ok {
+	idx := -1
+	for i := range list {
+		if list[i].PlayerID == target || list[i].UserID == target || list[i].Name == target {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
 		return fmt.Errorf("没找到账号（%s）", target)
 	}
-	if !hasSavedPassword(acc) {
+	if !hasSavedPassword(list[idx]) {
 		return nil
 	}
-	acc.SavedUser = ""
-	acc.SavedPass = ""
-	acc.UpdatedAt = time.Now().Unix()
+	list[idx].SavedUser = ""
+	list[idx].SavedPass = ""
+	list[idx].UpdatedAt = time.Now().Unix()
 	return saveList(list)
 }
 

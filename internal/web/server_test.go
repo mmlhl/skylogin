@@ -2,6 +2,7 @@ package web
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -20,7 +21,7 @@ func newTestServer() *Server {
 		Rename:   func(string, string) error { return nil },
 		Delete:   func(string) error { return nil },
 		Settings: func() map[string]any { return map[string]any{"version": "test"} },
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int) error {
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error {
 			return nil
 		},
 		Cleanup:     func(accounts, cache, logs bool) ([]string, error) { return []string{"x"}, nil },
@@ -202,5 +203,118 @@ func TestGameSettingsRoute(t *testing.T) {
 	}
 	if gotAutoEnter == nil || !*gotAutoEnter {
 		t.Fatalf("自动进入开关没传到后端: %v", gotAutoEnter)
+	}
+}
+
+// TestDataExportRoute 验证 /api/data/export 路由的成功返回、用户取消与方法校验。
+func TestDataExportRoute(t *testing.T) {
+	// 1. 导出成功
+	srv := New(Hooks{
+		ExportData: func() (string, error) { return `C:\backup\sky.json`, nil },
+	})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/data/export", nil))
+	var okOut map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &okOut); err != nil {
+		t.Fatalf("解析导出响应失败: %v", err)
+	}
+	if okOut["ok"] != true || okOut["path"] != `C:\backup\sky.json` {
+		t.Fatalf("导出成功返回不符: %v", okOut)
+	}
+
+	// 2. 用户取消保存对话框
+	srvCancel := New(Hooks{
+		ExportData: func() (string, error) { return "", nil },
+	})
+	recCancel := httptest.NewRecorder()
+	srvCancel.Handler().ServeHTTP(recCancel, httptest.NewRequest(http.MethodPost, "/api/data/export", nil))
+	var cancelOut map[string]any
+	if err := json.Unmarshal(recCancel.Body.Bytes(), &cancelOut); err != nil {
+		t.Fatalf("解析取消响应失败: %v", err)
+	}
+	if cancelOut["ok"] != true || cancelOut["cancelled"] != true {
+		t.Fatalf("取消导出返回不符: %v", cancelOut)
+	}
+
+	// 3. 非 POST 请求拦截
+	recGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/data/export", nil))
+	var getOut map[string]any
+	if err := json.Unmarshal(recGet.Body.Bytes(), &getOut); err != nil {
+		t.Fatalf("解析 GET 响应失败: %v", err)
+	}
+	if getOut["ok"] != false {
+		t.Fatalf("GET 请求应被拒绝: %v", getOut)
+	}
+}
+
+// TestDataImportRoute 验证 /api/data/import 路由的成功返回、用户取消、错误透传与方法校验。
+func TestDataImportRoute(t *testing.T) {
+	// 1. 导入成功返回统计结果
+	srv := New(Hooks{
+		ImportData: func() (map[string]any, error) {
+			return map[string]any{
+				"ok":       true,
+				"path":     `C:\backup\skylogin-backup.zip`,
+				"accounts": 3,
+				"groups":   2,
+				"devices":  5,
+				"cookies":  4,
+			}, nil
+		},
+	})
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/data/import", nil))
+	var okOut map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &okOut); err != nil {
+		t.Fatalf("解析导入响应失败: %v", err)
+	}
+	if okOut["ok"] != true || okOut["path"] != `C:\backup\skylogin-backup.zip` ||
+		okOut["accounts"] != float64(3) || okOut["groups"] != float64(2) ||
+		okOut["devices"] != float64(5) || okOut["cookies"] != float64(4) {
+		t.Fatalf("导入成功返回不符: %v", okOut)
+	}
+
+	// 2. 用户取消选择文件
+	srvCancel := New(Hooks{
+		ImportData: func() (map[string]any, error) {
+			return map[string]any{"ok": true, "cancelled": true}, nil
+		},
+	})
+	recCancel := httptest.NewRecorder()
+	srvCancel.Handler().ServeHTTP(recCancel, httptest.NewRequest(http.MethodPost, "/api/data/import", nil))
+	var cancelOut map[string]any
+	if err := json.Unmarshal(recCancel.Body.Bytes(), &cancelOut); err != nil {
+		t.Fatalf("解析取消响应失败: %v", err)
+	}
+	if cancelOut["ok"] != true || cancelOut["cancelled"] != true {
+		t.Fatalf("取消导入返回不符: %v", cancelOut)
+	}
+
+	// 3. 导入失败返回错误信息
+	srvErr := New(Hooks{
+		ImportData: func() (map[string]any, error) {
+			return nil, errors.New("压缩包损坏")
+		},
+	})
+	recErr := httptest.NewRecorder()
+	srvErr.Handler().ServeHTTP(recErr, httptest.NewRequest(http.MethodPost, "/api/data/import", nil))
+	var errOut map[string]any
+	if err := json.Unmarshal(recErr.Body.Bytes(), &errOut); err != nil {
+		t.Fatalf("解析错误响应失败: %v", err)
+	}
+	if errOut["ok"] != false || errOut["message"] != "压缩包损坏" {
+		t.Fatalf("导入失败返回不符: %v", errOut)
+	}
+
+	// 4. 非 POST 请求拦截
+	recGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/data/import", nil))
+	var getOut map[string]any
+	if err := json.Unmarshal(recGet.Body.Bytes(), &getOut); err != nil {
+		t.Fatalf("解析 GET 响应失败: %v", err)
+	}
+	if getOut["ok"] != false {
+		t.Fatalf("GET 请求应被拒绝: %v", getOut)
 	}
 }

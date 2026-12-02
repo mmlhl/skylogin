@@ -48,9 +48,12 @@ func TestM4399Parse(t *testing.T) {
 	if _, complete := m4399Parse(map[string]any{"code": float64(601), "result": map[string]any{"uid": "1"}}); complete {
 		t.Fatal("code=601 不应判为成功")
 	}
-	// 缺 access_token 不算完整（刷新接口也走这个判定）
+	// 缺 access_token 不算网页登录完整，但刷新接口允许只返回 uid + state
 	partial := map[string]any{"code": "200", "result": map[string]any{"uid": "1", "state": "s"}}
 	if _, complete := m4399Parse(partial); complete {
-		t.Fatal("缺 access_token 不应判为完整")
+		t.Fatal("缺 access_token 不应判为网页登录完整")
+	}
+	if res, ok := m4399ParseRefresh(partial); !ok || res.UID != "1" || res.State != "s" {
+		t.Fatalf("刷新接口返回 uid+state 应判为有效: %+v ok=%v", res, ok)
 	}
 }

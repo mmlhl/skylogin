@@ -7,7 +7,8 @@
  */
 import { reactive, watch } from "vue";
 import { api, latestStateReadSequence } from "./api/client";
-import { state } from "./composables/useAppState";
+import type { GroupView } from "./api/types";
+import { refresh, state } from "./composables/useAppState";
 import { maskId, maskName } from "./composables/useMask";
 import {
   canonicalLayout,
@@ -126,6 +127,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
         qualityMode: a.qualityMode,
         qualityFps: a.qualityFps,
         displayMode: a.displayMode,
+        autoEnter: a.autoEnter,
         // 详情页：登录环境与时间（Go 侧已经在 accountView 里格式化成串了）
         mpayPath: a.mpayPath,
         mpayVersion: a.mpayVersion,
@@ -164,19 +166,20 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
    * 而界面（尤其是输入框）拿到 undefined 会显示成空字符串、
    * v-model.number 还会把空串变成 NaN。统一在入口补成 0/""/false 最省事。
    */
-  function mapGroups(): LaunchGroup[] {
-    const list = state.groups ?? [];
+  function mapGroups(list: GroupView[] = state.groups ?? []): LaunchGroup[] {
     return list.map((g) => ({
       id: g.id,
       name: g.name,
       layout: canonicalLayout(g.layout),
-      cols: g.cols || 2,
-      rows: g.rows || 2,
+      cols: g.cols ?? 0,
+      rows: g.rows ?? 0,
+      aspect: g.aspect ?? "",
       defMode: g.defMode ?? "",
       defFps: g.defFps ?? 0,
       defDisplay: g.defDisplay ?? "",
       stopFirst: g.stopFirst !== false,
       autoWall: g.autoWall !== false,
+      smallWindow: !!g.smallWindow,
       gapSec: g.gapSec ?? 0,
       screenW: g.screenW ?? 0,
       screenH: g.screenH ?? 0,
@@ -188,6 +191,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
         mode: s.mode ?? "",
         fps: s.fps ?? 0,
         display: s.display ?? "",
+        autoEnter: s.autoEnter,
         disabled: !!s.disabled,
         x: s.x ?? 0,
         y: s.y ?? 0,
@@ -418,11 +422,12 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       const id = r.id || g.id;
       if (!id) throw new Error("保存未完成，请重试");
       // 优先采用服务端规范化结果，避免把未被采用的值显示为已保存。
+      const mapped = r.groups ? mapGroups(r.groups) : undefined;
       const saved = JSON.parse(
-        JSON.stringify(r.groups?.find((x) => x.id === id) ?? { ...g, id }),
+        JSON.stringify(mapped?.find((x) => x.id === id) ?? { ...g, id }),
       ) as LaunchGroup;
-      if (r.groups)
-        st.groups.splice(0, st.groups.length, ...(r.groups as LaunchGroup[]));
+      if (mapped)
+        st.groups.splice(0, st.groups.length, ...mapped);
       else {
         const at = st.groups.findIndex((x) => x.id === id);
         if (at >= 0) st.groups[at] = saved;
@@ -435,7 +440,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       const r = await api.deleteGroup(id);
       if (r.ok === false) throw new Error(r.message || "删除启动组失败");
       if (r.groups)
-        st.groups.splice(0, st.groups.length, ...(r.groups as LaunchGroup[]));
+        st.groups.splice(0, st.groups.length, ...mapGroups(r.groups));
       else {
         const at = st.groups.findIndex((x) => x.id === id);
         if (at >= 0) st.groups.splice(at, 1);
@@ -615,6 +620,29 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
 
     openSettings() {
       hooks.onOpenSettings?.();
+    },
+
+    async exportData() {
+      const res = await api.exportData();
+      if (res.cancelled) return;
+      if (res.ok === false) {
+        toast(res.message || "导出失败");
+        return;
+      }
+      if (res.path) toast("已导出到: " + res.path);
+    },
+
+    async importData() {
+      const res = await api.importData();
+      if (res.cancelled) return;
+      if (!res.ok) {
+        toast(res.message || "导入失败");
+        return;
+      }
+      await refresh();
+      toast(
+        `已导入 ${res.accounts ?? 0} 个账号、${res.groups ?? 0} 个启动组（含设备ID与渠道Cookie）`,
+      );
     },
 
     toggleWall() {

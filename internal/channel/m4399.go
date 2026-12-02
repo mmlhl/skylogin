@@ -103,9 +103,14 @@ type M4399Login struct {
 	Nick        string
 }
 
-// Complete 网页登录的材料必须齐全；刷新接口只保证前三样。
+// Complete 网页登录的材料必须齐全；刷新接口只需保证 uid 与 state。
 func (r M4399Login) Complete() bool {
 	return r.UID != "" && r.State != "" && r.AccessToken != ""
+}
+
+// RefreshComplete 刷新接口只要返回了 uid 和 state 就可用（部分响应会省略 access_token）。
+func (r M4399Login) RefreshComplete() bool {
+	return r.UID != "" && r.State != ""
 }
 
 func m4399Post(endpoint string, dev M4399Device, uid string, extra map[string]string) (map[string]any, error) {
@@ -164,9 +169,20 @@ func m4399Str(out map[string]any, path ...string) string {
 
 // m4399Parse 把成功响应转成登录材料；code 非 100/200 或材料不全返回 false。
 func m4399Parse(out map[string]any) (M4399Login, bool) {
+	res := m4399Extract(out)
+	return res, res.Complete()
+}
+
+// m4399ParseRefresh 解析刷新接口响应，只要求 uid 与 state 非空。
+func m4399ParseRefresh(out map[string]any) (M4399Login, bool) {
+	res := m4399Extract(out)
+	return res, res.RefreshComplete()
+}
+
+func m4399Extract(out map[string]any) M4399Login {
 	code := m4399Code(out)
 	if code != "100" && code != "200" {
-		return M4399Login{}, false
+		return M4399Login{}
 	}
 	result, _ := out["result"].(map[string]any)
 	str := func(key string) string { s, _ := result[key].(string); return s }
@@ -179,7 +195,7 @@ func m4399Parse(out map[string]any) (M4399Login, bool) {
 	if res.Nick == "" {
 		res.Nick = str("username")
 	}
-	return res, res.Complete()
+	return res
 }
 
 // M4399LoginURL 每次网页登录都向 oauth.html 要一个新的授权页地址。
@@ -240,7 +256,7 @@ func M4399RefreshByToken(dev M4399Device, uid, refreshToken string) (M4399Login,
 	if err != nil {
 		return M4399Login{}, err
 	}
-	if res, ok := m4399Parse(out); ok {
+	if res, ok := m4399ParseRefresh(out); ok {
 		return res, nil
 	}
 	return M4399Login{}, fmt.Errorf("refresh_token 轮换失败（code=%s）", m4399Code(out))
@@ -259,7 +275,7 @@ func M4399RefreshByState(dev M4399Device, state string) (M4399Login, error) {
 	if err != nil {
 		return M4399Login{}, err
 	}
-	if res, ok := m4399Parse(out); ok {
+	if res, ok := m4399ParseRefresh(out); ok {
 		return res, nil
 	}
 	return M4399Login{}, fmt.Errorf("state 恢复失败（code=%s）", m4399Code(out))

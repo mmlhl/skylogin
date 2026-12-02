@@ -165,6 +165,14 @@ func RunUI(title string) error {
 	// 失败时只表现为"窗口没动"，日志里得能查到卡在哪一步。
 	win.Diag = func(s string) { logf("%s", s) }
 
+	// 小窗口模式下限从配置推给 win 层：排列规划与摆放都读它，
+	// 改设置时 applySettings 里还会再推一次。
+	syncSmallWindowFloor()
+	// 容器边框开关同样启动时推一次；退出时解框还原系统标题栏，
+	// 防止游戏窗口被留下来变成孤儿无边框窗。
+	syncContainerFrames()
+	defer win.UnwrapAll()
+
 	// 标题栏配色取决于系统主题：深色主题交给系统画（拖动不变色），
 	// 浅色主题才强制深色（拖动时 DWM 可能闪一下浅色，无解）
 	if win.SystemDarkTheme() {
@@ -195,6 +203,7 @@ func RunUI(title string) error {
 	// 协议参数：内置默认 → 本地缓存 → 远程配置（都失败就用内置值）
 	protocol.Init(dataDir(), os.Getenv("SKYLOGIN_PROTOCOL_URL"))
 	logf("协议参数已载入（%s）", protocolSource())
+	go startBackgroundPrecheck()
 
 	srv := web.New(web.Hooks{
 		OnLogin: func(sess *huawei.Client, info *huawei.ScanCode, scan *huawei.ScanReply) (string, string, error) {
@@ -243,8 +252,8 @@ func RunUI(title string) error {
 			return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 		},
 		Settings: settingsView,
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int) error {
-			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs)
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error {
+			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs, smallWindow, smallMinW, smallMinH, containerFrame)
 		},
 		MpayChannelStart: StartChannelScanLogin,
 		ChannelScanInfo:  ChannelScanInfo,
@@ -299,6 +308,8 @@ func RunUI(title string) error {
 		PickFolder: func() (string, error) {
 			return win.PickFolder("选择多开镜像目录")
 		},
+		ExportData: exportDataDialog,
+		ImportData: importDataDialog,
 	})
 	url, err := srv.Serve()
 	if err != nil {
@@ -323,6 +334,9 @@ func RunUI(title string) error {
 	// 鼠标仲裁：多开时防止后台客户端自认持有鼠标（进大厅后抢焦点、
 	// 持续把光标拉回窗口中心）。客户端 <2 个时空转。
 	StartMouseArbiter()
+	// 后台省资源：多开时只有前台那个用满速，其余切到 Windows 后台模式，
+	// 并定期压缩工作集（默认开，可在配置里关）。
+	StartPowerSaver()
 
 	// 托盘：常驻图标，右键有「显示主界面 / 启动光遇 / 退出」
 	win.StartTray(win.TrayOptions{

@@ -170,6 +170,21 @@ func IsSkyRunning() bool {
 // ProcessNameOf 返回进程可执行文件名（诊断用）。
 func ProcessNameOf(pid uint32) string { return processName(pid) }
 
+// SetProcessPriority 调整目标进程的调度优先级（belowNormal=true 时降为低于正常，
+// false 时恢复正常优先级），用于多开波次错峰，让首波客户端优先完成初始化。
+func SetProcessPriority(pid uint32, belowNormal bool) error {
+	h, err := windows.OpenProcess(windows.PROCESS_SET_INFORMATION, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(h)
+	class := uint32(windows.NORMAL_PRIORITY_CLASS)
+	if belowNormal {
+		class = windows.BELOW_NORMAL_PRIORITY_CLASS
+	}
+	return windows.SetPriorityClass(h, class)
+}
+
 type shellExecuteInfo struct {
 	cbSize       uint32
 	fMask        uint32

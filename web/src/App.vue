@@ -234,7 +234,7 @@ onUnmounted(() => {
             <SMSLoginDialog v-model:show="showSMS" :target-user-id="refreshTarget?.accountId || ''" :default-mobile="refreshTarget?.name || ''" />
             <ScanDialog v-model:show="showScan" />
             <HuaweiDialog v-model:show="showHuawei" />
-            <SettingsPanel v-model:show="showSettings" />
+            <SettingsPanel v-model:show="showSettings" :store="realStore" />
           </div>
         </div>
       </n-dialog-provider>

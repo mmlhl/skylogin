@@ -69,7 +69,31 @@ func (ucPassword) Login(ctx context.Context, p Progress) (Cred, error) {
 		p.Phase("waiting", "正在登录所选账号…")
 		s, _, err = c.LoginByPassword(mobile, password, "86", ticket, accountID)
 	}
-	return ucCredFrom(s, err, KindPassword, mobile)
+	cred, cerr := ucCredFrom(s, err, KindPassword, mobile)
+	if cerr != nil {
+		return Cred{}, cerr
+	}
+	// 仅在内存里把账号密码带给 app 层加密落盘（DPAPI），不进日志
+	cred.Extra["savedUser"] = mobile
+	cred.Extra["savedPass"] = password
+	return cred, nil
+}
+
+// UCReloginByPassword 用已保存的手机号和密码无头重登九游指定游戏账号。
+func UCReloginByPassword(mobile, password, accountID string) (*ucsdk.Session, error) {
+	c := ucClientFor(mobile)
+	s, _, err := c.LoginByPassword(mobile, password, "86", "", accountID)
+	if errors.Is(err, ucsdk.ErrNeedAccountChoice) {
+		if accountID == "" {
+			return nil, err
+		}
+		ticket := ""
+		if s != nil {
+			ticket = s.ServiceTicket
+		}
+		s, _, err = c.LoginByPassword(mobile, password, "86", ticket, accountID)
+	}
+	return s, err
 }
 
 // ucSMS 九游手机号 + 短信验证码登录。

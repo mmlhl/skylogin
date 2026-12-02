@@ -125,6 +125,10 @@ const layoutRequest = computed(() => ({
     draft.value?.layout === "fullscreen" && windows.value.length
       ? ""
       : draft.value?.layout || "",
+  cols: draft.value?.cols || 0,
+  rows: draft.value?.rows || 0,
+  aspect: draft.value?.aspect || "",
+  smallWindow: !!draft.value?.smallWindow,
 }));
 const planner = useLayoutPlan(store, layoutRequest);
 const layoutPlan = planner.result;
@@ -139,6 +143,10 @@ const optionPlanner = useLayoutPlan(
         ? validEnabled.value.length
         : windows.value.length,
     mode: draft.value?.layout || "",
+    cols: draft.value?.cols || 0,
+    rows: draft.value?.rows || 0,
+    aspect: draft.value?.aspect || "",
+    smallWindow: !!draft.value?.smallWindow,
   })),
 );
 const modeOptions = computed(
@@ -234,6 +242,64 @@ const DISPLAYS = [
   { v: "windowed", label: "窗口" },
   { v: "fullscreen", label: "全屏" },
 ];
+const ASPECTS = [
+  { v: "", label: "铺满格子 (自由)" },
+  { v: "16:9", label: "16:9" },
+  { v: "16:10", label: "16:10" },
+  { v: "4:3", label: "4:3" },
+];
+const GRID_COLS = 8;
+const GRID_ROWS = 6;
+const gridPickerOpen = ref(false);
+const gridHover = ref<{ r: number; c: number } | null>(null);
+const gridPickerEl = ref<HTMLElement | null>(null);
+const showAspectControl = computed(
+  () =>
+    canonicalLayout(draft.value?.layout || "") === "tile" ||
+    effectiveMode.value === "tile" ||
+    !!draft.value?.smallWindow,
+);
+const gridBadgeLabel = computed(() =>
+  draft.value?.cols && draft.value?.rows
+    ? `${draft.value.cols}×${draft.value.rows} 网格`
+    : "自动行列",
+);
+const gridHoverText = computed(() => {
+  if (gridHover.value) {
+    const { c, r } = gridHover.value;
+    return `${c} 列 × ${r} 行（共 ${c * r} 格）`;
+  }
+  if (draft.value?.cols && draft.value?.rows) {
+    return `${draft.value.cols} 列 × ${draft.value.rows} 行（共 ${draft.value.cols * draft.value.rows} 格）`;
+  }
+  return "自动行列（智能分配）";
+});
+function isCellActive(r: number, c: number) {
+  if (gridHover.value) return c <= gridHover.value.c && r <= gridHover.value.r;
+  return (
+    !!draft.value?.cols &&
+    !!draft.value?.rows &&
+    c <= draft.value.cols &&
+    r <= draft.value.rows
+  );
+}
+function pickGrid(r: number, c: number) {
+  if (!draft.value || busy.value) return;
+  draft.value.cols = c;
+  draft.value.rows = r;
+  draft.value.layout = "tile";
+  draft.value.defDisplay = "windowed";
+  showWindowPositions.value = false;
+  gridPickerOpen.value = false;
+  gridHover.value = null;
+}
+function resetGrid() {
+  if (!draft.value || busy.value) return;
+  draft.value.cols = 0;
+  draft.value.rows = 0;
+  gridPickerOpen.value = false;
+  gridHover.value = null;
+}
 const qualityLabel = (v: string) =>
   QUALITIES.find((x) => x.v === v)?.label || "跟随账号";
 
@@ -248,6 +314,8 @@ function remember() {
 }
 function loadGroup(id: string) {
   showWindowPositions.value = false;
+  gridPickerOpen.value = false;
+  gridHover.value = null;
   remember();
   gid.value = id;
   const saved = store.groups.find((g) => g.id === id);
@@ -311,8 +379,26 @@ function beforeUnload(e: BeforeUnloadEvent) {
     e.returnValue = "";
   }
 }
+function onDocPointerDown(e: PointerEvent) {
+  if (
+    gridPickerOpen.value &&
+    gridPickerEl.value &&
+    !gridPickerEl.value.contains(e.target as Node)
+  ) {
+    gridPickerOpen.value = false;
+    gridHover.value = null;
+  }
+}
+function onDocKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape" && gridPickerOpen.value) {
+    gridPickerOpen.value = false;
+    gridHover.value = null;
+  }
+}
 onMounted(() => {
   window.addEventListener("beforeunload", beforeUnload);
+  window.addEventListener("pointerdown", onDocPointerDown);
+  window.addEventListener("keydown", onDocKeyDown);
   void store
     .captureRects()
     .then((r) => {
@@ -323,6 +409,8 @@ onMounted(() => {
 onBeforeUnmount(() => {
   remember();
   window.removeEventListener("beforeunload", beforeUnload);
+  window.removeEventListener("pointerdown", onDocPointerDown);
+  window.removeEventListener("keydown", onDocKeyDown);
   onBlockUp();
 });
 function failure(e: unknown) {
@@ -378,13 +466,15 @@ async function createGroup() {
       id: "",
       name: `新启动组 ${store.groups.length + 1}`,
       layout: "tile",
-      cols: 2,
-      rows: 2,
+      cols: 0,
+      rows: 0,
+      aspect: "",
       defMode: "",
       defFps: 0,
       defDisplay: "",
       stopFirst: true,
       autoWall: true,
+      smallWindow: false,
       gapSec: 0,
       screenW: 0,
       screenH: 0,
@@ -626,17 +716,20 @@ async function capture() {
     busy.value = "";
   }
 }
+function coordMin(key: "x" | "y" | "w" | "h") {
+  if (key === "w")
+    return draft.value?.smallWindow ? 320 : layoutPlan.value?.minW || 1024;
+  if (key === "h")
+    return draft.value?.smallWindow ? 180 : layoutPlan.value?.minH || 720;
+  return undefined;
+}
 function updateCoord(s: LaunchSlot, key: "x" | "y" | "w" | "h", e: Event) {
   const value = Number((e.target as HTMLInputElement).value);
   if (!Number.isFinite(value)) return;
+  const minVal = coordMin(key);
   s[key] =
-    key === "w" || key === "h"
-      ? Math.max(
-          key === "w"
-            ? layoutPlan.value?.minW || 1024
-            : layoutPlan.value?.minH || 720,
-          Math.round(value),
-        )
+    minVal !== undefined
+      ? Math.max(minVal, Math.round(value))
       : Math.round(value);
   s.hasRect = true;
 }
@@ -883,6 +976,11 @@ function onBlockUp() {
                     v-model="draft.autoWall"
                     type="checkbox"
                   />启动后打开监控墙</label
+                ><label
+                  ><input
+                    v-model="draft.smallWindow"
+                    type="checkbox"
+                  />小窗口容器（突破 1024×720 并记住位置）</label
                 >
               </div>
               <p class="settinghint">
@@ -890,6 +988,120 @@ function onBlockUp() {
               </p>
             </div>
             <section class="position">
+              <div class="layout-toolbar">
+                <label
+                  class="toolbar-toggle"
+                  :class="{ on: draft.smallWindow }"
+                  :title="
+                    draft.smallWindow
+                      ? '已开启：突破 1024×720 限制，预留标题栏高度并按屏幕智能推荐尺寸'
+                      : '突破引擎 1024×720 下限，启用自定义容器标题栏'
+                  "
+                >
+                  <input v-model="draft.smallWindow" type="checkbox" />
+                  <span class="toggle-track" aria-hidden="true">
+                    <span class="toggle-thumb" />
+                  </span>
+                  <span class="toggle-text">小窗口容器模式</span>
+                </label>
+
+                <div
+                  v-if="showAspectControl"
+                  class="toolbar-group"
+                  role="group"
+                  aria-label="比例方案"
+                >
+                  <span class="toolbar-label">比例方案</span>
+                  <div class="segmented">
+                    <button
+                      v-for="a in ASPECTS"
+                      :key="a.v"
+                      type="button"
+                      :class="{ active: (draft.aspect || '') === a.v }"
+                      :aria-pressed="(draft.aspect || '') === a.v"
+                      @click="draft.aspect = a.v"
+                    >
+                      {{ a.label }}
+                    </button>
+                  </div>
+                </div>
+
+                <div ref="gridPickerEl" class="toolbar-group grid-picker-wrap">
+                  <span class="toolbar-label">行列</span>
+                  <button
+                    type="button"
+                    class="grid-trigger"
+                    :class="{
+                      active: !!(draft.cols && draft.rows),
+                      open: gridPickerOpen,
+                    }"
+                    :aria-expanded="gridPickerOpen"
+                    @click="gridPickerOpen = !gridPickerOpen"
+                  >
+                    <Grid2x2 />
+                    <span>{{ gridBadgeLabel }}</span>
+                    <ChevronDown
+                      class="chev"
+                      :class="{ open: gridPickerOpen }"
+                    />
+                  </button>
+                  <button
+                    v-if="draft.cols || draft.rows"
+                    type="button"
+                    class="grid-reset-chip"
+                    title="恢复自动行列"
+                    @click="resetGrid"
+                  >
+                    自动行列
+                  </button>
+
+                  <div
+                    v-if="gridPickerOpen"
+                    class="grid-popover"
+                    role="dialog"
+                    aria-label="选择行列网格"
+                    @mouseleave="gridHover = null"
+                  >
+                    <div class="grid-popover-head">
+                      <span class="grid-readout">{{ gridHoverText }}</span>
+                      <button
+                        type="button"
+                        class="grid-auto-btn"
+                        :class="{ active: !draft.cols && !draft.rows }"
+                        @click="resetGrid"
+                      >
+                        自动行列
+                      </button>
+                    </div>
+                    <div class="grid-matrix" role="grid">
+                      <div
+                        v-for="r in GRID_ROWS"
+                        :key="r"
+                        class="grid-row"
+                        role="row"
+                      >
+                        <button
+                          v-for="c in GRID_COLS"
+                          :key="c"
+                          type="button"
+                          class="grid-cell"
+                          :class="{
+                            active: isCellActive(r, c),
+                            selected:
+                              !gridHover &&
+                              draft.cols === c &&
+                              draft.rows === r,
+                          }"
+                          :aria-label="`${c} 列 × ${r} 行（共 ${c * r} 格）`"
+                          @mouseenter="gridHover = { r, c }"
+                          @focus="gridHover = { r, c }"
+                          @click="pickGrid(r, c)"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
               <div class="layout-options" aria-label="窗口排列方案">
                 <button
                   v-for="option in modeOptions"
@@ -914,7 +1126,14 @@ function onBlockUp() {
                 可用桌面 {{ layoutPlan.workArea.w }}×{{
                   layoutPlan.workArea.h
                 }}
-                · 最小窗口 {{ layoutPlan.minW }}×{{ layoutPlan.minH }} ·
+                · 最小窗口 {{ layoutPlan.minW }}×{{ layoutPlan.minH }}
+                <template v-if="layoutPlan.cols && layoutPlan.rows">
+                  · 布局 {{ layoutPlan.cols }}×{{ layoutPlan.rows }}
+                </template>
+                <template v-if="layoutPlan.recommendedW && layoutPlan.recommendedH">
+                  · 推荐单窗 {{ layoutPlan.recommendedW }}×{{ layoutPlan.recommendedH }}
+                </template>
+                ·
                 {{
                   windows.length === 1
                     ? "单窗口居中"
@@ -1011,13 +1230,7 @@ function onBlockUp() {
                       }}<input
                         type="number"
                         :value="rect(curSlot)[key]"
-                        :min="
-                          key === 'w'
-                            ? layoutPlan?.minW
-                            : key === 'h'
-                              ? layoutPlan?.minH
-                              : undefined
-                        "
+                        :min="coordMin(key)"
                         :disabled="!savedRectsUsable || !curSlot.hasRect"
                         @input="updateCoord(curSlot, key, $event)"
                     /></label>
@@ -1335,6 +1548,220 @@ function onBlockUp() {
 </template>
 
 <style scoped>
+.layout-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 8px 12px;
+  margin-bottom: 10px;
+  background: var(--s1);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.toolbar-toggle {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--dim);
+  cursor: pointer;
+  user-select: none;
+}
+.toolbar-toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 0;
+  height: 0;
+  pointer-events: none;
+}
+.toolbar-toggle:has(input:focus-visible) .toggle-track {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+}
+.toggle-track {
+  width: 30px;
+  height: 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--line2);
+  padding: 1px;
+  display: inline-flex;
+  align-items: center;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+.toggle-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  background: var(--dim);
+  transition: transform 0.15s ease, background 0.15s ease;
+}
+.toolbar-toggle.on .toggle-track {
+  background: rgba(216, 180, 124, 0.28);
+  border-color: var(--acc);
+}
+.toolbar-toggle.on .toggle-thumb {
+  transform: translateX(14px);
+  background: var(--acc);
+}
+.toolbar-toggle.on .toggle-text {
+  color: var(--tx);
+  font-weight: 500;
+}
+.toolbar-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.toolbar-label {
+  font-size: 12px;
+  color: var(--faint);
+  white-space: nowrap;
+}
+.segmented {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 2px;
+  padding: 2px;
+  background: var(--s0);
+  border: 1px solid var(--line);
+  border-radius: 5px;
+}
+.segmented button {
+  height: 24px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 3px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.segmented button:hover {
+  color: var(--tx);
+}
+.segmented button.active {
+  background: rgba(216, 180, 124, 0.16);
+  color: var(--acc);
+  font-weight: 500;
+}
+.grid-picker-wrap {
+  position: relative;
+}
+.grid-trigger {
+  height: 28px;
+  padding: 0 9px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--line2);
+  border-radius: 5px;
+  background: var(--s0);
+  color: var(--dim);
+  font-size: 12px;
+  white-space: nowrap;
+}
+.grid-trigger:hover,
+.grid-trigger.open {
+  color: var(--tx);
+  border-color: rgba(255, 255, 255, 0.24);
+}
+.grid-trigger.active {
+  border-color: var(--acc);
+  background: rgba(216, 180, 124, 0.1);
+  color: var(--acc);
+}
+.grid-trigger .chev {
+  width: 14px;
+  height: 14px;
+  transition: transform 0.15s ease;
+}
+.grid-trigger .chev.open {
+  transform: rotate(180deg);
+}
+.grid-reset-chip {
+  height: 24px;
+  padding: 0 7px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.grid-reset-chip:hover {
+  color: var(--tx);
+  border-color: var(--line2);
+}
+.grid-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  padding: 10px;
+  background: var(--s2);
+  border: 1px solid var(--line2);
+  border-radius: 8px;
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.55);
+}
+.grid-popover-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.grid-readout {
+  font-size: 12px;
+  color: var(--tx);
+  font-weight: 500;
+  white-space: nowrap;
+}
+.grid-auto-btn {
+  height: 22px;
+  padding: 0 7px;
+  border: 1px solid var(--line2);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dim);
+  font-size: 11px;
+  white-space: nowrap;
+}
+.grid-auto-btn:hover {
+  color: var(--tx);
+}
+.grid-auto-btn.active {
+  border-color: var(--acc);
+  color: var(--acc);
+  background: rgba(216, 180, 124, 0.1);
+}
+.grid-matrix {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.grid-row {
+  display: flex;
+  gap: 3px;
+}
+.grid-cell {
+  width: 22px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--line2);
+  border-radius: 3px;
+  background: var(--s1);
+  transition: background 0.08s ease, border-color 0.08s ease;
+}
+.grid-cell.active {
+  border-color: var(--acc);
+  background: rgba(216, 180, 124, 0.24);
+}
+.grid-cell.selected {
+  background: rgba(216, 180, 124, 0.42);
+}
 .layout-options {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2270,6 +2697,10 @@ select {
   }
   .addlist {
     grid-template-columns: 1fr;
+  }
+  .grid-popover {
+    left: 0;
+    right: auto;
   }
 }
 </style>

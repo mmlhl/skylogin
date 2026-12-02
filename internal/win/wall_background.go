@@ -16,6 +16,15 @@ const (
 	wallMinimizeStart     = 0x0016
 	wallMinimizeEnd       = 0x0017
 	wmWallBackgroundEvent = 0x0400 + 3
+
+	// 墙要给别的进程的窗口改状态，任何一种同步调用都可能跟着目标线程一起卡住；
+	// 这些参数就是为了让每次跨进程操作都有上限、并且尽快返回。
+	swpAsyncWindowPos = 0x4000 // SetWindowPos：投递后立即返回，不等目标线程处理
+	smtoBlock         = 0x0001 // SendMessageTimeout：调用期间不处理其他非队列消息
+	smtoAbortIfHung   = 0x0002 // 目标已被系统判定挂起时立刻返回，不再等满超时
+	wallProbeTimeout  = 120    // 探测窗口是否在线的最长等待（毫秒）
+
+	wallSwShowMinNoActive = 7 // SW_SHOWMINNOACTIVE：最小化但不抢前台
 )
 
 var (
@@ -23,11 +32,40 @@ var (
 	wallGetLayered         = user32dll.NewProc("GetLayeredWindowAttributes")
 	wallUnhookEvent        = user32dll.NewProc("UnhookWinEvent")
 	wallSetPlacement       = user32dll.NewProc("SetWindowPlacement")
+	wallIsHung             = user32dll.NewProc("IsHungAppWindow")
+	wallShowWindowAsync    = user32dll.NewProc("ShowWindowAsync")
+	wallSendMessageTimeout = user32dll.NewProc("SendMessageTimeoutW")
 	wallBackgroundMu       sync.Mutex
 	wallBackgroundOpMu     sync.Mutex
 	wallBackgroundWatching atomic.Bool
 	wallBackground         = make(map[uintptr]wallBackgroundWindow)
 )
+
+// isWindowResponsive 探测外部窗口所属线程是否还能处理消息。
+//
+// 墙跑在独立锁定的 OS 线程上，wndproc 里任何一次同步跨进程调用（SetWindowPlacement、
+// SetWindowPos、SetWindowLongPtr、ShowWindow、AttachThreadInput）都要等目标线程应答。
+// 游戏启动或资源紧张时目标可能几十秒不取消息，墙线程就跟着一起失联；超过 5 秒
+// DWM 会认为墙自身无响应，于是外围出现粗灰框、任务栏点击失效（幽灵窗口）。
+// 先做一次有上限的探测，再决定要不要发出会阻塞的调用。
+func isWindowResponsive(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	if ok, _, _ := procIsWindow.Call(hwnd); ok == 0 {
+		return false
+	}
+	// 系统已经登记为挂起：这时连探测消息都不必发，直接判定无响应。
+	if hung, _, _ := wallIsHung.Call(hwnd); hung != 0 {
+		return false
+	}
+	// WM_NULL 不产生任何副作用，等价于"问一句你在不在"；
+	// SMTO_ABORTIFHUNG 让目标挂起时立即返回，超时兜底 120ms。
+	var result uintptr
+	ok, _, _ := wallSendMessageTimeout.Call(hwnd, 0 /* WM_NULL */, 0, 0,
+		uintptr(smtoAbortIfHung|smtoBlock), uintptr(wallProbeTimeout), uintptr(unsafe.Pointer(&result)))
+	return ok != 0
+}
 
 type wallBackgroundWindow struct {
 	pid               uint32
@@ -69,6 +107,12 @@ func backgroundWallWindow(hwnd uintptr, pid uint32) bool {
 		return false
 	}
 	if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
+		return false
+	}
+	// 后面的读样式、读分层属性、SetWindowPlacement 全是同步跨进程调用，
+	// 目标没响应时宁可放弃本次收起，也不能把墙线程钉在这里。
+	if !isWindowResponsive(hwnd) {
+		Diag(fmt.Sprintf("监控墙：pid=%d 窗口无响应，跳过后台收起", pid))
 		return false
 	}
 	s, exists := backgroundWindowState(hwnd)
@@ -134,7 +178,8 @@ func restoreBackgroundStyle(hwnd uintptr, s wallBackgroundWindow) {
 	}
 	current, _, _ := procGetWindowLongW.Call(hwnd, gwlExStyle)
 	procSetWindowLongPtrW.Call(hwnd, gwlExStyle, (current&^wallBackgroundStyle)|(s.exStyle&wallBackgroundStyle))
-	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, clientZRestoreFlags|swpNoZOrder|swpFrameChanged)
+	// 还原样式只需重画，不需要等目标线程应用完；异步标志避免墙线程阻塞。
+	procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, clientZRestoreFlags|swpNoZOrder|swpFrameChanged|swpAsyncWindowPos)
 }
 
 // revealBackgroundWindow 仅供用户点选、前台切换或手动重排调用，不由普通刷新触发。
@@ -143,6 +188,12 @@ func revealBackgroundWindow(hwnd uintptr) {
 	defer wallBackgroundOpMu.Unlock()
 	s, ok := backgroundWindowState(hwnd)
 	if !ok {
+		return
+	}
+	// 无响应时保留后台记录、什么都不改：清掉记录会让窗口永远停在透明穿透状态，
+	// 而同步改样式又会拖住墙线程，交给后面的清理（closeBackgroundWindow）统一恢复。
+	if !isWindowResponsive(hwnd) {
+		Diag(fmt.Sprintf("监控墙：pid=%d 窗口无响应，跳过展开并保留后台状态", s.pid))
 		return
 	}
 	wallBackgroundMu.Lock()
@@ -300,16 +351,25 @@ func closeBackgroundWindow(hwnd uintptr) {
 }
 
 func releaseBackgroundWindow(hwnd uintptr, s wallBackgroundWindow) {
+	// 目标卡死时同步的 SetWindowPlacement / SetWindowLongPtr 会一路等到它恢复，
+	// 墙线程（以及关墙时的退出流程）都会跟着挂住，所以改投异步最小化后立即返回；
+	// 样式还原挪到后台 goroutine，既不拖住墙线程，也不把窗口永远留在透明穿透状态。
+	if !isWindowResponsive(hwnd) {
+		Diag(fmt.Sprintf("监控墙：pid=%d 窗口无响应，跳过同步最小化，改投异步还原", s.pid))
+		go func() {
+			wallShowWindowAsync.Call(hwnd, wallSwShowMinNoActive)
+			restoreBackgroundStyle(hwnd, s)
+		}()
+		return
+	}
 	p := s.placement
-	p.showCmd = 7
+	p.showCmd = wallSwShowMinNoActive
 	ok, _, _ := wallSetPlacement.Call(hwnd, uintptr(unsafe.Pointer(&p)))
 	iconic, _, _ := procIsIconic.Call(hwnd)
 	if ok == 0 || iconic == 0 {
-		// 关闭清理不能只排队后立即退出；同步最小化确认，再恢复透明属性。
-		procShowWindow.Call(hwnd, 7)
-		if iconic, _, _ := procIsIconic.Call(hwnd); iconic == 0 {
-			Diag(fmt.Sprintf("监控墙：pid=%d 关闭时最小化失败，恢复可见以免留下不可操作窗口", s.pid))
-		}
+		// 关闭清理不能只排队后立即退出；同步最小化不成时改走异步投递，
+		// 让目标的输入队列自己去最小化，墙线程不在这里等。
+		wallShowWindowAsync.Call(hwnd, wallSwShowMinNoActive)
 	}
 	restoreBackgroundStyle(hwnd, s)
 }

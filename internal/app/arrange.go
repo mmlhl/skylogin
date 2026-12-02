@@ -8,12 +8,13 @@ package app
 import (
 	"fmt"
 	"sort"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"skylogin/internal/fever"
 	"skylogin/internal/win"
-	"strings"
 )
 
 // runningPids 按启动顺序返回活着的客户端 pid（网格按这个顺序填充）。
@@ -25,7 +26,7 @@ func runningPids() []uint32 {
 	}
 	list := make([]entry, 0, len(runningByAccount))
 	for _, pid := range runningByAccount {
-		if pid == 0 || !fever.ProcessAlive(pid) {
+		if pid == 0 || !arrangeAliveFn(pid) {
 			continue
 		}
 		seq := int64(0)
@@ -63,6 +64,8 @@ func arrangeClients(cols, rows, w, h int) (string, error) {
 	if moved == 0 {
 		return "", fmt.Errorf("窗口没排动：全屏切不回窗口模式（详见日志）或权限不足")
 	}
+	// 容器边框开着：排完立刻套框（标签、序号与排列一致）
+	wrapFramesFor(pids)
 	msg := fmt.Sprintf("已把 %d 个客户端按 %d×%d 排列", moved, cols, rows)
 	if w > 0 && h > 0 {
 		msg += fmt.Sprintf("（窗口 %d×%d）", w, h)
@@ -87,7 +90,7 @@ func clientLabels() map[uint32]string {
 	if accs, err := loadAccounts(); err == nil {
 		clientsMu.Lock()
 		for _, a := range accs {
-			if pid, ok := runningByAccount[accountKey(a)]; ok && fever.ProcessAlive(pid) {
+			if pid, ok := runningByAccount[accountKey(a)]; ok && arrangeAliveFn(pid) {
 				labels[pid] = displayLabelOf(a)
 			}
 		}
@@ -120,13 +123,20 @@ func takeArrangeRects() []win.TargetRect {
 	return r
 }
 
-// arrangeWhenReady 多开后渐进排列：客户端窗口出一个摆一个，不等全部出完
-// （排在后面的要登录加载，等齐再排，前面的窗口得干瞪眼十几秒）。
-// mode = "cascade" 级联堆叠（文件窗式），"fullscreen" 全屏（不排窗口，
-// 排也排不动）；"rects" 按记录的位置摆（矩形由 setArrangeRects 预置）；
-// "tile"/空 = 网格平铺。
-// 全部就位后，3 个以上会自动打开监控墙（多开的主要查看方式，
-// 全屏模式下切换客户端全靠它）。
+var (
+	arrangeAliveFn               = fever.ProcessAlive
+	arrangeCountWindowsFn        = win.CountClientWindows
+	arrangeByRectsProgressFn     = win.ArrangeByRectsWithOptions
+	progressiveArrangeProgressFn = win.ProgressiveArrangeWithOptions
+	arrangeAutoOpenWallFn        = autoOpenWall
+	arrangeWrapFramesFn          = wrapFramesFor
+)
+
+// arrangeWhenReady 多开后渐进排列：客户端窗口出一个摆一个（MainWindowOfPID != 0 且尺寸稳定），
+// 不等全部客户端签票或自动进入收尾，与自动进入统一队列“一边摆一边点击”并发推进；
+// 首个窗口就位后立即通过 sync.Once 提前拉起监控墙，收尾再兜底确认一次。
+// mode = "cascade" 级联堆叠（文件窗式），"fullscreen" 全屏（不排窗口，仅在出窗后开监控墙）；
+// "rects" 按记录的位置摆（矩形由 setArrangeRects 预置）；"tile"/空 = 网格平铺。
 func arrangeWhenReady(cols, rows, w, h int, mode string) {
 	generation := groupLaunchGeneration.Load()
 	originalCells := clientCells()
@@ -136,132 +146,165 @@ func arrangeWhenReady(cols, rows, w, h int, mode string) {
 	}
 	pendingRects := takeArrangeRects()
 	go func() {
-		// 排列结束（或提前放弃）就是"窗口这轮稳定了"：放行自动进入的等待方。
-		// 放在 defer 里，任何 return 路径都不会把等待方挂死。
+		// 排列结束（或早期开墙时）释放批次闸门；放在 defer 里确保任何提前退出都不挂死等待方。
 		defer releaseAutoEnterBatch()
-		// 开墙也放 defer：排列失败 / 没有窗口可排时也要把墙打开
-		// （否则"自动进入"会等一个永远不来的墙，用户看到的就是"墙有时不开"）。
-		// defer 是后进先出，这里比 releaseAutoEnterBatch 晚注册 → 先执行。
-		defer func() {
-			if groupLaunchGeneration.Load() == generation {
-				autoOpenWall()
-			}
-		}()
-		if mode == "fullscreen" {
-			// 等第一个窗口出来，再给游戏两秒自行恢复全屏
-			deadline := time.Now().Add(3 * time.Minute)
-			for time.Now().Before(deadline) {
-				time.Sleep(1 * time.Second)
+
+		var wallOnce sync.Once
+		var wallOpened atomic.Bool
+		var wallWg sync.WaitGroup
+		openEarlyWall := func() {
+			wallOnce.Do(func() {
 				if groupLaunchGeneration.Load() != generation {
 					return
 				}
-				if len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), fever.ProcessAlive)) == 0 {
+				if len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), arrangeAliveFn)) == 0 {
 					return
 				}
-				if win.CountClientWindows(originalPIDs) >= 1 {
+				wallOpened.Store(true)
+				wallWg.Add(1)
+				go func() {
+					defer wallWg.Done()
+					hostMu.Lock()
+					defer hostMu.Unlock()
+					if groupLaunchGeneration.Load() == generation &&
+						len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), arrangeAliveFn)) > 0 {
+						arrangeAutoOpenWallFn()
+					}
+				}()
+				releaseAutoEnterBatch()
+			})
+		}
+		// 兜底开墙：若前面没有窗口提前触发开墙（例如 0 窗落位或全屏等待提前结束），收尾时再确认一次。
+		defer func() {
+			wallWg.Wait()
+			if !wallOpened.Load() && groupLaunchGeneration.Load() == generation {
+				hostMu.Lock()
+				if len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), arrangeAliveFn)) > 0 {
+					arrangeAutoOpenWallFn()
+				}
+				hostMu.Unlock()
+			}
+		}()
+
+		if len(originalCells) == 0 {
+			return
+		}
+
+		// 闪退检测旁路运行，绝不阻塞窗口渐进摆放与早期开墙。
+		go watchLaunchCrashes(originalCells, generation)
+
+		if mode == "fullscreen" {
+			// 全屏模式不摆几何，等首个窗口出现后尽快打开监控墙。
+			deadline := time.Now().Add(3 * time.Minute)
+			for time.Now().Before(deadline) {
+				if groupLaunchGeneration.Load() != generation {
+					return
+				}
+				if len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), arrangeAliveFn)) == 0 {
+					return
+				}
+				if arrangeCountWindowsFn(originalPIDs) >= 1 {
 					break
 				}
+				time.Sleep(400 * time.Millisecond)
 			}
-			time.Sleep(2 * time.Second)
+			time.Sleep(1500 * time.Millisecond)
 			if groupLaunchGeneration.Load() == generation {
-				autoOpenWall()
+				openEarlyWall()
 			}
 			return
 		}
 
-		// 启动批次快照：这一批 pid 的"发票成功"作为排列的业务信号——
-		// 票据发出且被游戏接受 = 凭证链路已通、客户端已站稳。比纯看窗口
-		// 出现靠谱：窗口出现时引擎还在初始化，也分不清凭证有没有问题。
-		batch := append([]uint32(nil), originalPIDs...)
-		crashed := []string{}
 		waitStart := time.Now()
-		waitDeadline := time.Now().Add(3 * time.Minute)
-		// 软期限：有客户端会卡在游戏自己的"网络异常，确认重试"弹窗上，
-		// 一直不发票；不能因为它把整批排列拖到几分钟后（用户看到的是
-		// "都玩了几分钟才排列"）。到点先用已就绪的窗口排。
-		softDeadline := time.Now().Add(45 * time.Second)
-		allSentAt := time.Time{}
-		for time.Now().Before(waitDeadline) {
-			time.Sleep(500 * time.Millisecond)
-			if groupLaunchGeneration.Load() != generation {
-				return
-			}
-			if len(batch) == 0 {
-				return
-			}
-			st := batchStatus(batch)
-			pending := 0 // 还活着但票还没发出去的
-			for _, c := range st {
-				if c.Alive && !c.TicketSent {
-					pending++
+		recordWindowSlots(originalCells)
+		opts := win.ProgressiveOptions{
+			StillValid: func() bool { return groupLaunchGeneration.Load() == generation },
+			Alive:      arrangeAliveFn,
+			OnPlaced: func(slot int, cell win.ClientCell, hwnd uintptr, placed int) {
+				if placed >= 1 {
+					openEarlyWall()
 				}
-				if !c.Alive && !c.TicketSent && c.Name != "" {
-					// 启动等待期进程消失 = 闪退（或被单实例拦截）。
-					// 持续到超时的（凭证一直没通）排列兜底，不算闪退。
-					crashed = append(crashed, c.Name)
-				}
-			}
-			// 闪退的从批次里剔除，别让死 pid 挡住排列
-			if alive := liveBatchPids(st); len(alive) < len(batch) {
-				batch = alive
-			}
-			if pending > 0 && time.Now().After(softDeadline) {
-				logf("自动排列：有 %d 个客户端 45 秒还没发完票（可能卡在游戏弹窗上），先排列已就绪的窗口", pending)
-				break
-			}
-			if pending == 0 {
-				// 存活的都发票了：再给 3 秒宽限（游戏消化票据、
-				// 可能连续要几张票），然后开始排列
-				if allSentAt.IsZero() {
-					allSentAt = time.Now()
-					logf("自动排列：全部客户端凭证链路已通，%d 个待排列（%d 个闪退）", len(batch), len(crashed))
-				}
-				if time.Since(allSentAt) >= 3*time.Second {
-					break
-				}
-			} else {
-				allSentAt = time.Time{}
-			}
-			if len(batch) == 0 {
-				break // 全军覆没
-			}
-		}
-		if len(crashed) > 0 {
-			// 别写"可稍后单独再启动"——游戏是全局单实例，只要还有客户端在跑，
-			// 这些号补不进去（点启动只会被拦）。实测：多开时掉的那些，只有在
-			// 本轮全部退出之后才能单独再拉起来。
-			setLaunchAlert("有客户端闪退",
-				fmt.Sprintf("以下客户端在启动期间退出了：%s。常见原因：游戏单实例拦截、镜像被占用或凭证问题。"+
-					"游戏是全局单实例：只要还有客户端在运行，这些号就补不进去；等本轮全部退出后（或点「停止运行」后）再单独启动它们。",
-					strings.Join(dedupeStrings(crashed), "、")))
+			},
 		}
 
-		logf("自动排列：等待 %.0f 秒后开始摆放窗口", time.Since(waitStart).Seconds())
-		cells := liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), fever.ProcessAlive)
-		if len(cells) == 0 {
-			logf("自动排列：没有存活客户端，跳过")
+		finalMoved := 0
+		if len(pendingRects) >= len(originalCells) {
+			finalMoved = arrangeByRectsProgressFn(originalCells, pendingRects[:len(originalCells)], opts)
+		} else {
+			finalMoved = progressiveArrangeProgressFn(originalCells, mode, cols, rows, w, h, opts)
+		}
+
+		if groupLaunchGeneration.Load() != generation {
 			return
 		}
-		recordWindowSlots(cells)
-		// 有记录的位置就按位置摆；没有就按排列方式算。
-		// 位置模式的矩形已经在启动前 setArrangeRects 预置好了。
-		var moved int
-		if rects := pendingRects; len(rects) >= len(originalCells) && len(cells) == len(originalCells) {
-			moved = win.ArrangeByRects(cells, rects)
-		} else {
-			moved = win.ProgressiveArrange(cells, mode, cols, rows, w, h)
-		}
-		if moved == 0 {
+		if finalMoved == 0 {
 			logf("自动排列失败: 窗口没排动（全屏切不回窗口模式或权限不足），详见上面的诊断")
 			return
 		}
-		logf("自动排列: %d/%d 个客户端已就位", moved, len(cells))
-		hostMu.Lock()
-		if groupLaunchGeneration.Load() == generation && len(liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), fever.ProcessAlive)) > 0 {
-			autoOpenWall()
+		logf("自动排列: %d/%d 个客户端已就位（用时 %.1f 秒）", finalMoved, len(originalCells), time.Since(waitStart).Seconds())
+		live := liveArrangementCells(originalCells, generation, groupLaunchGeneration.Load(), arrangeAliveFn)
+		pids := make([]uint32, len(live))
+		for i, c := range live {
+			pids[i] = c.PID
 		}
-		hostMu.Unlock()
+		arrangeWrapFramesFn(pids)
 	}()
+}
+
+// watchLaunchCrashes 在后台旁路巡检启动期是否发生未出票即退出的闪退，不阻塞窗口摆放与开墙。
+func watchLaunchCrashes(originalCells []win.ClientCell, generation uint64) {
+	if len(originalCells) == 0 {
+		return
+	}
+	nameByPID := make(map[uint32]string, len(originalCells))
+	batch := make([]uint32, 0, len(originalCells))
+	for _, c := range originalCells {
+		if c.PID == 0 {
+			continue
+		}
+		nameByPID[c.PID] = c.Label
+		batch = append(batch, c.PID)
+	}
+	var crashed []string
+	softDeadline := time.Now().Add(45 * time.Second)
+	for time.Now().Before(softDeadline) {
+		time.Sleep(500 * time.Millisecond)
+		if groupLaunchGeneration.Load() != generation || len(batch) == 0 {
+			break
+		}
+		st := batchStatus(batch)
+		pending := 0
+		var aliveBatch []uint32
+		for _, c := range st {
+			alive := c.Alive || arrangeAliveFn(c.PID)
+			if alive {
+				aliveBatch = append(aliveBatch, c.PID)
+				if !c.TicketSent {
+					pending++
+				}
+				continue
+			}
+			if !c.TicketSent {
+				name := c.Name
+				if name == "" {
+					name = nameByPID[c.PID]
+				}
+				if name != "" {
+					crashed = append(crashed, name)
+				}
+			}
+		}
+		batch = aliveBatch
+		if pending == 0 || len(batch) == 0 {
+			break
+		}
+	}
+	if len(crashed) > 0 && groupLaunchGeneration.Load() == generation {
+		setLaunchAlert("有客户端闪退",
+			fmt.Sprintf("以下客户端在启动期间退出了：%s。常见原因：游戏单实例拦截、镜像被占用或凭证问题。"+
+				"游戏是全局单实例：只要还有客户端在运行，这些号就补不进去；等本轮全部退出后（或点「停止运行」后）再单独启动它们。",
+				strings.Join(dedupeStrings(crashed), "、")))
+	}
 }
 
 // liveArrangementCells 只允许原批次当前仍活着的窗口；世代变化后旧任务立即失效。
@@ -320,6 +363,7 @@ func autoOpenWall() {
 			time.Sleep(100 * time.Millisecond)
 		}
 		if win.WallOpen() {
+			syncWallPassthrough()
 			logf("已自动打开监控墙")
 		} else {
 			logf("自动打开监控墙：调用了但墙没起来，稍后自动进入会再试一次")

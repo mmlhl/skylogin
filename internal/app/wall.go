@@ -68,6 +68,7 @@ func wallArrange(mode string) error {
 	win.SetWallLayoutMode(mode)
 	var moved int
 	if mode == "fullscreen" {
+		unwrapAllFrames()
 		moved = win.ArrangeFullscreen(cells)
 	} else if isCascade, scheme := win.SplitCascadeMode(mode); isCascade {
 		moved = win.ArrangeByScheme(cells, scheme, 0, 0)
@@ -76,6 +77,9 @@ func wallArrange(mode string) error {
 	}
 	if moved == 0 {
 		return fmt.Errorf("窗口没排动：全屏切不回窗口模式（详见日志）或权限不足")
+	}
+	if mode != "fullscreen" {
+		wrapFramesFor(runningPids())
 	}
 	logf("监控墙：快捷菜单重排（%s），%d 个客户端", mode, moved)
 	return nil

@@ -10,6 +10,8 @@ package app
 
 import (
 	"fmt"
+
+	"skylogin/internal/channel"
 )
 
 // ReloginAccount 用保存的密码给某个账号自动重登一次。
@@ -23,6 +25,23 @@ func ReloginAccount(accountID string) (map[string]any, error) {
 	acc, ok := findAccount(list, accountID)
 	if !ok {
 		return nil, fmt.Errorf("没找到这个账号")
+	}
+	if acc.Channel == channel.KeyUC {
+		if !hasSavedPassword(acc) {
+			return nil, errNoSavedPassword
+		}
+		resetReloginThrottle(accountKey(acc))
+		if err := autoReloginUC(&acc); err != nil {
+			return nil, err
+		}
+		fresh, _ := findAccount(list, acc.PlayerID)
+		if fresh.PlayerID == "" {
+			fresh = acc
+		}
+		setAccountCredState(acc.PlayerID, "ok", "")
+		return map[string]any{
+			"name": displayName(fresh),
+		}, nil
 	}
 	if acc.Channel != "netease" {
 		return nil, fmt.Errorf("这个渠道不支持自动重登")

@@ -1062,14 +1062,21 @@ func ptInRect(p point, r windowRect) bool {
 // topBarDragZone 已并入 wallHitTest（无边框窗口要同时判断边缘缩放）。
 
 // saveWallRect 把墙当前位置尺寸回传 app 层持久化（拖拽结束/关闭时）。
+//
+// 落盘和 app 层的 configMu 都不属于墙线程的活：同步调用会把 wmExitSizeMove /
+// wmClose 卡在磁盘 I/O 上，墙一旦超过 5 秒不理消息就会被 DWM 画成幽灵窗口。
+// 所以这里只取矩形，真正的写配置放到 goroutine 里。
 func saveWallRect(hwnd uintptr) {
-	if wallHooks.RectSink == nil {
+	sink := wallHooks.RectSink
+	if sink == nil {
 		return
 	}
 	var r windowRect
-	if ret, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ret != 0 && r.right > r.left {
-		wallHooks.RectSink(int(r.left), int(r.top), int(r.right-r.left), int(r.bottom-r.top))
+	if ret, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&r))); ret == 0 || r.right <= r.left {
+		return
 	}
+	x, y, w, h := int(r.left), int(r.top), int(r.right-r.left), int(r.bottom-r.top)
+	go sink(x, y, w, h)
 }
 
 // WallTileCenter 返回第 i 个格子中心的屏幕坐标（诊断/自动化测试用）。
@@ -1558,7 +1565,7 @@ func wallClick(x, y int32) {
 		revealBackgroundWindow(t.hwnd)
 		if r, _, _ := procIsIconic.Call(t.hwnd); r != 0 {
 			// 跨游戏线程恢复交给目标消息队列，避免在墙的点击回调中等待渲染。
-			user32dll.NewProc("ShowWindowAsync").Call(t.hwnd, swRestore)
+			wallShowWindowAsync.Call(t.hwnd, swRestore)
 		}
 		activateWindow(t.hwnd)
 		pinWallAboveClients(hwndOfWall())
@@ -1659,6 +1666,13 @@ func activateWindow(h uintptr) {
 	tid, _, _ := procGetWindowThreadProcessID.Call(h, 0)
 	our, _, _ := procGetCurrentThreadId.Call()
 	if tid == 0 || tid == our {
+		procSetForeground.Call(h)
+		return
+	}
+	// AttachThreadInput 会把墙线程的输入队列挂到目标线程上，目标卡死时墙也跟着
+	// 失去响应；无响应就只再试一次前台，不进这条同步路径。
+	if !isWindowResponsive(h) {
+		Diag("监控墙：目标窗口 hwnd=" + strconv.FormatUint(uint64(h), 10) + " 无响应，跳过输入队列挂接")
 		procSetForeground.Call(h)
 		return
 	}

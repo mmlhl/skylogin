@@ -5,9 +5,11 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"skylogin/internal/web"
 	"skylogin/internal/win"
 )
 
@@ -276,4 +278,375 @@ func TestGroupWallRechecksLivenessAfterBlockingArrange(t *testing.T) {
 	if shouldAutoOpenGroupWall(false, 1, 2, batch, alive) {
 		t.Fatal("世代变化后即使旧PID仍存活也不能开墙")
 	}
+}
+
+// TestGroupBatchPreservesSlotAutoEnter 验证 precheck 刷新账号后，槽位/账号的 AutoEnter 覆盖不会丢失。
+func TestGroupBatchPreservesSlotAutoEnter(t *testing.T) {
+	g := LaunchGroup{
+		Slots: []GroupSlot{
+			{AccountKey: "a", AutoEnter: boolPtr(false)},
+			{AccountKey: "b", AutoEnter: boolPtr(true)},
+		},
+	}
+	byKey := accMap(
+		Account{PlayerID: "a", AutoEnter: boolPtr(true)},
+		Account{PlayerID: "b", AutoEnter: boolPtr(false)},
+	)
+	plan := planGroupLaunch(g, byKey, 1920, 1080)
+	gotPrepare := map[string]*bool{}
+	gotStart := map[string]*bool{}
+	var mu sync.Mutex
+	_, err := executeGroupBatch(plan, groupBatchOps{
+		precheck: func(list []Account) ([]Account, []string, []string, int) {
+			// 模拟刷新凭证返回原账号配置（AutoEnter 与组槽位相反）
+			out := make([]Account, len(list))
+			tickets := make([]string, len(list))
+			channels := make([]string, len(list))
+			for i, a := range list {
+				if a.PlayerID == "a" {
+					a.AutoEnter = boolPtr(true)
+				} else {
+					a.AutoEnter = nil
+				}
+				out[i] = a
+				tickets[i] = "tk"
+				channels[i] = "netease"
+			}
+			return out, tickets, channels, 0
+		},
+		before: func() error { return nil },
+		prepare: func(a Account) (string, error) {
+			gotPrepare[a.PlayerID] = a.AutoEnter
+			return "mirror-" + a.PlayerID, nil
+		},
+		start: func(a Account, _, _, _ string, _ int64) error {
+			mu.Lock()
+			gotStart[a.PlayerID] = a.AutoEnter
+			mu.Unlock()
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("executeGroupBatch 失败: %v", err)
+	}
+	if gotPrepare["a"] == nil || *gotPrepare["a"] || gotStart["a"] == nil || *gotStart["a"] {
+		t.Fatalf("账号 a 的 AutoEnter=false 覆盖丢失: prepare=%v start=%v", gotPrepare["a"], gotStart["a"])
+	}
+	if gotPrepare["b"] == nil || !*gotPrepare["b"] || gotStart["b"] == nil || !*gotStart["b"] {
+		t.Fatalf("账号 b 的 AutoEnter=true 覆盖丢失: prepare=%v start=%v", gotPrepare["b"], gotStart["b"])
+	}
+}
+
+// TestGroupNoAutoWallDisablesEnsureWall 验证 NoAutoWall 启动组会抑制自动进入里的兜底开墙，且不影响下一批普通多开。
+func TestGroupNoAutoWallDisablesEnsureWall(t *testing.T) {
+	t.Cleanup(func() {
+		releaseAutoEnterBatch()
+		aeNoAutoWall.Store(false)
+		resetAutoEnterSettled()
+	})
+
+	armAutoEnterBatchWithWall(2, false)
+	if !aeNoAutoWall.Load() {
+		t.Fatal("禁用自动开墙时 aeNoAutoWall 应该为 true")
+	}
+	// ensureWallForAutoEnter 必须在 aeNoAutoWall 为 true 时直接跳过，不触发 ToggleWall
+	ensureWallForAutoEnter()
+	markAutoEnterSettled(7701)
+
+	// 下一批正常多开必须把 aeNoAutoWall 与 settled 记账一起重置
+	armAutoEnterBatch(2)
+	if aeNoAutoWall.Load() {
+		t.Fatal("新一轮 armAutoEnterBatch 必须重置 aeNoAutoWall")
+	}
+	aeSettledMu.Lock()
+	leaked := aeSettled[7701]
+	aeSettledMu.Unlock()
+	if leaked {
+		t.Fatal("新一轮 armAutoEnterBatch 必须重置 aeSettled")
+	}
+	releaseAutoEnterBatch()
+}
+
+// TestGroupBatchDoesNotArmSuspendBatch 验证启动组批量执行不再启用 CREATE_SUSPENDED 挂起冻结。
+func TestGroupBatchDoesNotArmSuspendBatch(t *testing.T) {
+	list := []Account{{PlayerID: "a", Name: "甲"}, {PlayerID: "b", Name: "乙"}}
+	_, err := executeGroupBatch(groupLaunchPlan{picked: list}, groupBatchOps{
+		precheck: func([]Account) ([]Account, []string, []string, int) {
+			return list, []string{"t1", "t2"}, []string{"netease", "netease"}, 0
+		},
+		before:  func() error { return nil },
+		prepare: func(a Account) (string, error) { return a.PlayerID, nil },
+		start: func(Account, string, string, string, int64) error {
+			if currentSuspendBatch() != nil {
+				return fmt.Errorf("不应该启用 suspendBatch 挂起冻结")
+			}
+			return nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("executeGroupBatch 不应启用 suspendBatch: %v", err)
+	}
+}
+
+// TestArrangeWhenReadyOpensWallEarlyWithoutWaitingAutoEnter 验证普通多开渐进排列
+// 不再等待 waitAllAutoEnterSettled，在首个窗口落位时即通过 sync.Once 提前开墙，
+// 且与 autoenter 并发执行；若全程未触发提前开墙，收尾仍执行兜底开墙。
+func TestArrangeWhenReadyOpensWallEarlyWithoutWaitingAutoEnter(t *testing.T) {
+	oldAlive := arrangeAliveFn
+	oldProg := progressiveArrangeProgressFn
+	oldWall := arrangeAutoOpenWallFn
+	oldWrap := arrangeWrapFramesFn
+	oldGen := groupLaunchGeneration.Load()
+	t.Cleanup(func() {
+		clientsMu.Lock()
+		runningByAccount = map[string]uint32{}
+		clients = map[uint32]*multiSlot{}
+		clientsMu.Unlock()
+		arrangeAliveFn = oldAlive
+		progressiveArrangeProgressFn = oldProg
+		arrangeAutoOpenWallFn = oldWall
+		arrangeWrapFramesFn = oldWrap
+		groupLaunchGeneration.Store(oldGen)
+		releaseAutoEnterBatch()
+		resetAutoEnterSettled()
+	})
+
+	accs := []Account{
+		{PlayerID: "a", Name: "一号"},
+		{PlayerID: "b", Name: "二号"},
+	}
+	setupStore(t, accs)
+
+	clientsMu.Lock()
+	runningByAccount = map[string]uint32{"a": 21001, "b": 21002}
+	clients = map[uint32]*multiSlot{
+		21001: {pid: 21001, acc: &accs[0], seq: 0},
+		21002: {pid: 21002, acc: &accs[1], seq: 1},
+	}
+	clientsMu.Unlock()
+
+	arrangeAliveFn = func(pid uint32) bool { return pid == 21001 || pid == 21002 }
+	arrangeWrapFramesFn = func([]uint32) {}
+
+	// 场景 1：首个窗口落位即触发早期开墙（Sync.Once 仅开一次），且完全不等待 autoenter settled
+	armAutoEnterBatch(2) // aeSettled 为空，若仍调用 waitAllAutoEnterSettled 会卡死
+	var wallCalls atomic.Int32
+	wallOpenedCh := make(chan struct{}, 2)
+	arrangeAutoOpenWallFn = func() {
+		if wallCalls.Add(1) == 1 {
+			close(wallOpenedCh)
+		}
+	}
+	secondWindowReady := make(chan struct{})
+	arrangeFinished := make(chan struct{})
+	progressiveArrangeProgressFn = func(cells []win.ClientCell, mode string, cols, rows, wantW, wantH int, opts win.ProgressiveOptions) int {
+		if len(cells) != 2 {
+			t.Fatalf("期望 2 个待排客户端，实际 %d", len(cells))
+		}
+		// 第 1 个窗口先落位：此时第 2 个窗口尚未出现，autoenter 也未完成
+		opts.OnPlaced(0, cells[0], 1001, 1)
+		// 第 2 个窗口随后落位：应复用 sync.Once，不重复开墙
+		<-secondWindowReady
+		opts.OnPlaced(1, cells[1], 1002, 2)
+		close(arrangeFinished)
+		return 2
+	}
+
+	gen := groupLaunchGeneration.Add(1)
+	_ = gen
+	arrangeWhenReady(2, 1, 0, 0, "tile")
+
+	select {
+	case <-wallOpenedCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("首个窗口落位后应立即提前打开监控墙，不该等待全部窗口或 autoenter 完成")
+	}
+	close(secondWindowReady)
+	select {
+	case <-arrangeFinished:
+	case <-time.After(1 * time.Second):
+		t.Fatal("渐进排列未及时完成")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := wallCalls.Load(); got != 1 {
+		t.Fatalf("监控墙应通过 sync.Once 仅打开 1 次，实际 %d 次", got)
+	}
+
+	// 场景 2：若渐进排列过程中没有窗口触发 OnPlaced（如全部摆动失败返回 0），收尾必须兜底开墙
+	wallCalls.Store(0)
+	fallbackCh := make(chan struct{}, 1)
+	arrangeAutoOpenWallFn = func() {
+		wallCalls.Add(1)
+		select {
+		case fallbackCh <- struct{}{}:
+		default:
+		}
+	}
+	progressiveArrangeProgressFn = func([]win.ClientCell, string, int, int, int, int, win.ProgressiveOptions) int {
+		return 0
+	}
+	groupLaunchGeneration.Add(1)
+	arrangeWhenReady(2, 1, 0, 0, "tile")
+	select {
+	case <-fallbackCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("无窗口早期落位时，收尾兜底开墙未被触发")
+	}
+}
+
+// TestArrangeGroupWhenReadyEarlyWallAndNoAutoWall 验证启动组排列同样不等待 autoenter settled，
+// 首个窗口落位即提前开墙并尊重 NoAutoWall 与世代隔离，且在未早期落位时兜底开墙。
+func TestArrangeGroupWhenReadyEarlyWallAndNoAutoWall(t *testing.T) {
+	oldProgress, oldRestore := groupArrangeByRectsProgressFn, groupRestoreZOrderFn
+	oldAlive, oldWall, oldWrap := groupAliveFn, groupAutoOpenWallFn, groupWrapFramesFn
+	oldGen := groupLaunchGeneration.Load()
+	t.Cleanup(func() {
+		clientsMu.Lock()
+		runningByAccount = map[string]uint32{}
+		clientsMu.Unlock()
+		groupArrangeByRectsProgressFn = oldProgress
+		groupRestoreZOrderFn = oldRestore
+		groupAliveFn = oldAlive
+		groupAutoOpenWallFn = oldWall
+		groupWrapFramesFn = oldWrap
+		groupLaunchGeneration.Store(oldGen)
+		releaseAutoEnterBatch()
+		resetAutoEnterSettled()
+	})
+
+	started := []Account{
+		{PlayerID: "a", Name: "一号", DisplayMode: "windowed"},
+		{PlayerID: "b", Name: "二号", DisplayMode: "windowed"},
+	}
+	clientsMu.Lock()
+	runningByAccount = map[string]uint32{"a": 22001, "b": 22002}
+	clientsMu.Unlock()
+
+	groupAliveFn = func(pid uint32) bool { return pid == 22001 || pid == 22002 }
+	groupWrapFramesFn = func([]uint32) {}
+	zRestored := make(chan struct{}, 4)
+	groupRestoreZOrderFn = func([]win.ClientCell) int {
+		select {
+		case zRestored <- struct{}{}:
+		default:
+		}
+		return 2
+	}
+
+	g := LaunchGroup{ID: "g1", Name: "测试组", ScreenW: 1920, ScreenH: 1080, Slots: []GroupSlot{
+		{AccountKey: "a", HasRect: true, X: 10, Y: 10, W: 800, H: 600},
+		{AccountKey: "b", HasRect: true, X: 820, Y: 10, W: 800, H: 600},
+	}}
+	plan := planGroupLaunch(g, accMap(started...), 1920, 1080)
+
+	// 场景 1：允许开墙时，首个窗口落位即触发开墙，且不等待 waitAllAutoEnterSettled
+	armAutoEnterBatchWithWall(2, true)
+	var wallCalls atomic.Int32
+	wallCh := make(chan struct{}, 1)
+	groupAutoOpenWallFn = func() {
+		if wallCalls.Add(1) == 1 {
+			close(wallCh)
+		}
+	}
+	releaseSecond := make(chan struct{})
+	groupArrangeByRectsProgressFn = func(cells []win.ClientCell, rects []win.TargetRect, opts win.ProgressiveOptions) int {
+		opts.OnPlaced(0, cells[0], 2001, 1)
+		<-releaseSecond
+		opts.OnPlaced(1, cells[1], 2002, 2)
+		return 2
+	}
+
+	gen := groupLaunchGeneration.Add(1)
+	arrangeGroupWhenReady(g, plan, started, gen)
+
+	select {
+	case <-wallCh:
+	case <-time.After(1 * time.Second):
+		t.Fatal("启动组首个窗口落位后应立即提前开墙")
+	}
+	close(releaseSecond)
+	select {
+	case <-zRestored:
+	case <-time.After(1 * time.Second):
+		t.Fatal("启动组渐进排列完成后应恢复窗口层级")
+	}
+	if got := wallCalls.Load(); got != 1 {
+		t.Fatalf("启动组监控墙应通过 sync.Once 仅打开 1 次，实际 %d 次", got)
+	}
+
+	// 场景 2：NoAutoWall=true 时，即使窗口落位也不允许打开监控墙
+	wallCalls.Store(0)
+	g.NoAutoWall = true
+	armAutoEnterBatchWithWall(2, false)
+	doneNoWall := make(chan struct{})
+	groupArrangeByRectsProgressFn = func(cells []win.ClientCell, rects []win.TargetRect, opts win.ProgressiveOptions) int {
+		opts.OnPlaced(0, cells[0], 2001, 1)
+		close(doneNoWall)
+		return 1
+	}
+	gen2 := groupLaunchGeneration.Add(1)
+	arrangeGroupWhenReady(g, plan, started, gen2)
+	select {
+	case <-doneNoWall:
+	case <-time.After(1 * time.Second):
+		t.Fatal("NoAutoWall 启动组排列未完成")
+	}
+	time.Sleep(80 * time.Millisecond)
+	if got := wallCalls.Load(); got != 0 {
+		t.Fatalf("NoAutoWall=true 不得打开监控墙，实际触发 %d 次", got)
+	}
+}
+
+// TestGroupSlotAutoEnterSaveAndReadback 验证槽位级自动进入开关（false / nil / true）在保存与回读中保持原样。
+func TestGroupSlotAutoEnterSaveAndReadback(t *testing.T) {
+	setupStore(t, []Account{
+		{PlayerID: "a", Name: "甲"},
+		{PlayerID: "b", Name: "乙"},
+		{PlayerID: "c", Name: "丙"},
+	})
+	fVal, tVal := false, true
+	id, err := saveGroupFromPayload(web.GroupPayload{
+		Name:   "自动进入覆盖测试",
+		Layout: "tile",
+		Cols:   2,
+		Rows:   2,
+		Slots: []web.GroupSlotPayload{
+			{AccountKey: "a", AutoEnter: &fVal},
+			{AccountKey: "b", AutoEnter: nil},
+			{AccountKey: "c", AutoEnter: &tVal},
+		},
+	})
+	if err != nil {
+		t.Fatalf("保存启动组失败: %v", err)
+	}
+	views := groupsView()
+	if len(views) != 1 || views[0]["id"] != id {
+		t.Fatalf("回读启动组数量或 id 不符: %+v", views)
+	}
+	slots, ok := views[0]["slots"].([]map[string]any)
+	if !ok || len(slots) != 3 {
+		t.Fatalf("槽位结构不符: %#v", views[0]["slots"])
+	}
+	check := func(idx int, key string, want *bool) {
+		t.Helper()
+		if slots[idx]["accountKey"] != key {
+			t.Fatalf("第 %d 槽账号键不对: %v", idx, slots[idx]["accountKey"])
+		}
+		got, exists := slots[idx]["autoEnter"].(*bool)
+		if !exists {
+			t.Fatalf("第 %d 槽缺少 autoEnter 字段或类型不对: %#v", idx, slots[idx]["autoEnter"])
+		}
+		if want == nil {
+			if got != nil {
+				t.Fatalf("第 %d 槽期望 autoEnter=nil，实际 %v", idx, *got)
+			}
+			return
+		}
+		if got == nil || *got != *want {
+			t.Fatalf("第 %d 槽期望 autoEnter=%v，实际 %v", idx, *want, got)
+		}
+	}
+	check(0, "a", &fVal)
+	check(1, "b", nil)
+	check(2, "c", &tVal)
 }

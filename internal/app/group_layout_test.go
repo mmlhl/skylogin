@@ -111,3 +111,33 @@ func TestOldArrangementBatchCannotTouchNewClients(t *testing.T) {
 		t.Fatalf("只保留原PID集合，不能混入新PID3：%+v", got)
 	}
 }
+
+func TestGroupLayoutPassesAspectAndSmallWindow(t *testing.T) {
+	old := groupLayoutPlanFn
+	defer func() { groupLayoutPlanFn = old }()
+	var gotReqs []win.LayoutRequest
+	groupLayoutPlanFn = func(req win.LayoutRequest) win.LayoutPlan {
+		gotReqs = append(gotReqs, req)
+		return win.PlanLayout(req, win.TargetRect{W: 2560, H: 1390}, win.HardSmallFloorW, win.HardSmallFloorH)
+	}
+	g := LaunchGroup{
+		Layout:      "tile",
+		Cols:        0,
+		Rows:        0,
+		Aspect:      "16:10",
+		SmallWindow: true,
+		Slots:       []GroupSlot{{AccountKey: "a"}, {AccountKey: "b"}},
+	}
+	p := planGroupLaunch(g, accMap(Account{PlayerID: "a"}, Account{PlayerID: "b"}), 2560, 1440)
+	_ = groupAutoLayout(g, p)
+	byKey := map[string]win.ClientCell{"a": {PID: 1}, "b": {PID: 2}}
+	_, _ = groupPlannedCells(g, p, p.picked, byKey)
+	if len(gotReqs) != 2 {
+		t.Fatalf("期望 2 次规划调用，实际 %d", len(gotReqs))
+	}
+	for i, r := range gotReqs {
+		if r.Aspect != "16:10" || r.Cols != 0 || r.Rows != 0 || r.SmallWindow == nil || !*r.SmallWindow {
+			t.Fatalf("调用 %d 未透传 Aspect/Cols/Rows/SmallWindow：%+v", i, r)
+		}
+	}
+}
