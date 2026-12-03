@@ -427,6 +427,10 @@ func launchMany(ids []string, ovMode string, ovFps int) (string, error) {
 		name string
 		err  error
 	}
+	// 启动期绑 P 核：先把本批数量登记给 launchAt（它据此决定独占物理核还是绑全部 P 核），
+	// 并记一行日志方便现场确认。见 .ai/19。
+	logAffinityPlan(len(picked), true)
+
 	// 直接 0ms 并行同时拉起，不再使用挂起冻结或人工错峰。
 	out := make(chan launchResult, len(picked))
 	var wg sync.WaitGroup

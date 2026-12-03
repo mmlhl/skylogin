@@ -41,7 +41,7 @@ type Config struct {
 	// 标签分组的显式顺序，新标签由界面追加，不改账号本身的标签。
 	AccountTagOrder []string `json:"account_tag_order,omitempty"`
 	// 左栏宽度（像素）。用户能拖，拖完存这里；0 表示用默认值。
-	RailWidth       int      `json:"rail_width,omitempty"`
+	RailWidth int `json:"rail_width,omitempty"`
 
 	// 界面壳偏好：0=账号库 1=此刻 2=控制台 3=晨白（见前端 shellkit）。
 	// WebView2 每次端口随机，localStorage 记不住，所以存后端。
@@ -84,6 +84,11 @@ type Config struct {
 	// （进大厅后抢焦点、持续把光标拉回窗口中心）。分钟数 0 = 用默认 3。
 	MouseArbiterEnabled bool `json:"mouse_arbiter_enabled,omitempty"`
 	MouseArbiterMin     int  `json:"mouse_arbiter_min,omitempty"`
+
+	// PinPCores 启动时把客户端绑到性能核（P 核），30 秒后解绑。
+	// 默认开：混合架构上 E 核吞吐只有 P 核四成，会把游戏启动阶段拖到超时
+	// （掉号），详见 .ai/19。现场出问题可在 config.json 写 "pin_pcores": false 关掉。
+	PinPCores *bool `json:"pin_pcores,omitempty"`
 
 	// 自动进入：平台签票（op14 发出）后的 10 秒内，替用户点一下登录界面上的
 	// 播放按钮。两个默认值分别管单开和多开；账号上还有一份单独的覆盖
@@ -158,6 +163,14 @@ func (c Config) MultiAutoEnterEnabled() bool {
 		return true
 	}
 	return *c.MultiAutoEnter
+}
+
+// PinPCoresEnabled 启动期绑 P 核的开关，默认开。
+func (c Config) PinPCoresEnabled() bool {
+	if c.PinPCores == nil {
+		return true
+	}
+	return *c.PinPCores
 }
 
 // IdlePowerSaveEnabled 后台省资源开关。默认关：后台省资源会强限 CPU 并

@@ -109,7 +109,7 @@ type Hooks struct {
 	// HostPool 返回寄宿池状态：哪些账号能当宿主、槽里记着谁。
 	HostPool     func() any
 	Settings     func() map[string]any
-	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error
+	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error
 	// SaveMpayDebug 保存官方登录窗的调试参数（用哪份 DLL / 哪个 game id / 是否跳过清理）。
 	SaveMpayDebug func(dll, game string, skipLogout bool, dataPath string) error
 	// MpayChannelStart 打开官方登录窗并强制用游戏身份（ma75），让渠道服 App 也能扫码。
@@ -127,9 +127,9 @@ type Hooks struct {
 	ExportData func() (string, error)
 	// ImportData 弹出文件选择对话框并从 .zip 或旧版 .json 备份恢复数据，返回结果统计或取消标记。
 	ImportData func() (map[string]any, error)
-	ScanStart    func(hostUserID string) (map[string]any, error)
-	ScanStop     func()
-	ScanNow      func() map[string]any
+	ScanStart  func(hostUserID string) (map[string]any, error)
+	ScanStop   func()
+	ScanNow    func() map[string]any
 	// 渠道网页登录（B站 / 4399 / vivo 共用一套，key 区分）
 	ChannelLoginStart  func(key, targetUserID string) error
 	ChannelLoginStatus func(key string) map[string]any
@@ -186,22 +186,22 @@ type GroupSlotPayload struct {
 
 // GroupPayload 一套启动组。
 type GroupPayload struct {
-	ID         string             `json:"id"`
-	Name       string             `json:"name"`
+	ID          string             `json:"id"`
+	Name        string             `json:"name"`
 	Layout      string             `json:"layout"`
 	Cols        int                `json:"cols"`
 	Rows        int                `json:"rows"`
 	Aspect      string             `json:"aspect,omitempty"`
 	DefMode     string             `json:"defMode"`
-	DefFps     int                `json:"defFps"`
-	DefDisplay string             `json:"defDisplay"`
+	DefFps      int                `json:"defFps"`
+	DefDisplay  string             `json:"defDisplay"`
 	StopFirst   bool               `json:"stopFirst"`
 	AutoWall    bool               `json:"autoWall"`
 	SmallWindow bool               `json:"smallWindow"`
 	GapSec      int                `json:"gapSec"`
-	ScreenW    int                `json:"screenW"`
-	ScreenH    int                `json:"screenH"`
-	Slots      []GroupSlotPayload `json:"slots"`
+	ScreenW     int                `json:"screenW"`
+	ScreenH     int                `json:"screenH"`
+	Slots       []GroupSlotPayload `json:"slots"`
 }
 
 // Server 是对外的本地 Web 服务。
@@ -906,12 +906,13 @@ func (s *Server) Handler() http.Handler {
 			SmallWindowMinW  *int    `json:"smallWindowMinW"`
 			SmallWindowMinH  *int    `json:"smallWindowMinH"`
 			ContainerFrame   *bool   `json:"containerFrame"`
+			PinPCores        *bool   `json:"pinPCores"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
 			return
 		}
-		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs, body.SmallWindow, body.SmallWindowMinW, body.SmallWindowMinH, body.ContainerFrame); err != nil {
+		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs, body.SmallWindow, body.SmallWindowMinW, body.SmallWindowMinH, body.ContainerFrame, body.PinPCores); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}

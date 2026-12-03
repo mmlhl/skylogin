@@ -192,10 +192,11 @@ func settingsView() map[string]any {
 		"autoEnterPlay":    c.AutoEnterPlayEnabled(),
 		"multiAutoEnter":   c.MultiAutoEnterEnabled(),
 		"autoEnterSlotMs":  int(c.AutoEnterSlot().Milliseconds()),
-		"smallWindow":     c.SmallWindowEnabled(),
-		"smallWindowMinW": c.SmallWindowFloorW(),
-		"smallWindowMinH": c.SmallWindowFloorH(),
-		"containerFrame":  c.ContainerFrameEnabled(),
+		"pinPCores":        c.PinPCoresEnabled(),
+		"smallWindow":      c.SmallWindowEnabled(),
+		"smallWindowMinW":  c.SmallWindowFloorW(),
+		"smallWindowMinH":  c.SmallWindowFloorH(),
+		"containerFrame":   c.ContainerFrameEnabled(),
 		"dataDir":          dataDir(),
 		"version":          Version,
 		"repo":             RepoURL,
@@ -211,7 +212,7 @@ func settingsView() map[string]any {
 }
 
 // applySettings 保存界面上改动的设置；传 nil 表示不改这一项。
-func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool) error {
+func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error {
 	err := updateConfig(func(c *Config) error {
 		if skyExe != nil {
 			p := *skyExe
@@ -284,6 +285,9 @@ func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, mul
 				v = 30000
 			}
 			c.AutoEnterSlotMs = v
+		}
+		if pinPCores != nil {
+			c.PinPCores = pinPCores
 		}
 		if smallWindow != nil {
 			c.SmallWindow = smallWindow

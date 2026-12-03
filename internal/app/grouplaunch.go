@@ -277,6 +277,9 @@ func executeGroupBatch(plan groupLaunchPlan, ops groupBatchOps) ([]Account, erro
 		}
 		paths[i] = p
 	}
+	// 启动期绑 P 核：登记本批数量（launchAt 据此分配物理核），并记一行日志。见 .ai/19。
+	logAffinityPlan(len(picked), true)
+
 	// 必须先建齐镜像再同时启动：串行建镜像会触发游戏全局单实例检测；
 	// 进程启动阶段 0ms 同时直启，不再使用挂起冻结或人工错峰。
 	errs := make([]error, len(picked))

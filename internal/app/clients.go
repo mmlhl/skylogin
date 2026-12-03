@@ -436,6 +436,7 @@ func startClient(acc Account, dev *device.ClientProfile, ticket, channel string)
 	if accountRunning(accountKey(acc)) {
 		return "", fmt.Errorf("这个账号已经在运行了，不能重复启动")
 	}
+	launchBatchSize.Store(1) // 单开：绑"全部 P 核"（只排除 E 核）
 	launchExe, err := chooseInstall(exe, acc, "", 0)
 	if err != nil {
 		return "", err
@@ -613,6 +614,10 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 		return "", fmt.Errorf("启动光遇失败: %w", err)
 	}
 	pid = uint32(p.Pid)
+
+	// 启动期绑 P 核：混合架构上 E 核会把"登记 + 1.1GB 加载"拖到超时后退出
+	// （实测 2 开里绑 E 核的那个 6.6 秒就死）。详见 .ai/19。
+	pinClientAffinity(pid, order, multi)
 
 	slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, seq: order, multi: multi}
 	if ticket == "" {

@@ -167,6 +167,13 @@ async function toggleContainerFrame(v: boolean) {
   else if (v) message.success("已开启容器边框");
 }
 
+// 启动期绑 P 核：下一批客户端生效（混合架构上防止启动阶段被 E 核拖到超时）
+async function togglePinPCores(v: boolean) {
+  const r = await api.saveSettings({ pinPCores: v });
+  if (r.ok === false) message.error(r.message || "保存失败");
+  else message.success(v ? "已开启启动期绑 P 核（下一批生效）" : "已关闭绑核，按系统默认调度");
+}
+
 /* ---- 网盘与关于 ---- */
 const checking = ref(false);
 const checkResult = ref<null | { hasUpdate: boolean; error?: string }>(null);
@@ -419,6 +426,11 @@ async function doImport() {
           <span class="key">容器边框 <span class="iinfo" title="给小窗口套上登录器自己的标题栏和外框：中间挖空正对游戏画面，点击、键鼠直接落到游戏，玩法不受影响。拖标题条/边框由登录器接管（游戏窗只动位置，或走绕过引擎限制的缩放路径）——拖动永远不会再弹回 1024×720。开启后游戏窗口会去掉系统标题栏；关闭开关会恢复。">i</span></span>
           <span class="val dim">标题栏由登录器提供，拖动不再弹回</span>
           <input type="checkbox" class="switch" :checked="s.containerFrame" @change="toggleContainerFrame(($event.target as HTMLInputElement).checked)" />
+        </div>
+        <div class="row">
+          <span class="key">启动期绑 P 核 <span class="iinfo" title="混合架构 CPU（12 代以后的 Intel）里，E 核单线程吞吐只有 P 核的四成。游戏启动阶段（登记 + 一次约 1.1GB 的加载）有内部时限，被排到 E 核上的实例会拖到超时后自己退出——现场表现就是「多开掉几个」。开启后：启动瞬间把每个客户端绑到 P 核（实例多时每实例独占一个线程），30 秒后自动解绑，进游戏后照常用满所有核。关闭则完全按系统默认调度（排查问题时可关掉做对照）。">i</span></span>
+          <span class="val dim">混合架构防掉号；30 秒后自动解绑</span>
+          <input type="checkbox" class="switch" :checked="s.pinPCores" @change="togglePinPCores(($event.target as HTMLInputElement).checked)" />
         </div>
 <!-- 登录设备 -->
         <p class="sect">登录设备</p>

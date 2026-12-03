@@ -267,6 +267,7 @@ function fakeState(): AppState {
         mode: "fingerprint",
       },
       closeLauncher: true,
+      pinPCores: true,
       multiQualityMode: "",
       multiQualityFps: 0,
       mouseArbiter: true,

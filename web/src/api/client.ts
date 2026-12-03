@@ -424,6 +424,8 @@ export const api = {
     smallWindowMinH?: number;
     /** 容器边框：登录器提供标题栏，拖动/缩放不触发引擎限制 */
     containerFrame?: boolean;
+    /** 启动期绑 P 核（混合架构防掉号），默认开 */
+    pinPCores?: boolean;
   }) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(payload) }),
 

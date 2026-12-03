@@ -156,6 +156,8 @@ export interface Settings {
   multiAutoEnter: boolean;
   /** 多开时每个账号的点击槽位（毫秒，默认 4000） */
   autoEnterSlotMs: number;
+  /** 启动期绑 P 核（混合架构上防掉号）：默认开，30 秒后自动解绑 */
+  pinPCores: boolean;
   /** 小窗口模式：突破引擎 1024×720 的窗口下限 */
   smallWindow: boolean;
   /** 小窗口模式的规划下限（默认 640×360，硬下限 320×180） */
