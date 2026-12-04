@@ -180,6 +180,15 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       stopFirst: g.stopFirst !== false,
       autoWall: g.autoWall !== false,
       smallWindow: !!g.smallWindow,
+      windowMode: g.windowMode,
+      containerMode: g.containerMode,
+      templateId: g.templateId ?? "",
+      composeDsl: g.composeDsl ?? "",
+      autoSwapFocus: g.autoSwapFocus,
+      primaryAspect: g.primaryAspect,
+      auxAspect: g.auxAspect,
+      primaryKeys: g.primaryKeys ? [...g.primaryKeys] : undefined,
+      docks: g.docks ? JSON.parse(JSON.stringify(g.docks)) : undefined,
       gapSec: g.gapSec ?? 0,
       screenW: g.screenW ?? 0,
       screenH: g.screenH ?? 0,
@@ -563,7 +572,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       );
     },
 
-    multiLaunch(ids, layout, size, display, ovMode, ovFps) {
+    multiLaunch(ids, layout, size, display, ovMode, ovFps, free) {
       const ready = ids.filter((id) => !find(id)?.running);
       if (!ready.length) return toast("所选账号都在运行中");
 
@@ -580,6 +589,19 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
             plan.mode,
             ovMode,
             ovFps,
+            // 自由小窗：窗口形态与模板一起透传，后端据此求解矩形并套容器框。
+            // 其它形态（跟随游戏 / 全屏）传 undefined，后端仍走传统网格。
+            free?.windowMode === "free"
+              ? {
+                  windowMode: "free",
+                  templateId: free.templateId,
+                  composeDsl: free.composeDsl,
+                  primaryAspect: free.primaryAspect,
+                  auxAspect: free.auxAspect,
+                  autoSwapFocus: free.autoSwapFocus,
+                  primaryKeys: free.primaryKeys?.length ? free.primaryKeys : [ready[0]],
+                }
+              : undefined,
           );
           if (r.ok === false) return toast(r.message || "多开失败");
           toast(

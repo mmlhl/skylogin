@@ -172,6 +172,22 @@ func RunUI(title string) error {
 	// 防止游戏窗口被留下来变成孤儿无边框窗。
 	syncContainerFrames()
 	defer win.UnwrapAll()
+	// 退出前收干净这一批的窗口状态：主位轮换控制器（带防抖定时器）、多容器
+	// 索引、容器框。留着会让"下次启动"接手一批指向已经退出的 pid 的槽位。
+	defer func() {
+		dropAllDocks()
+		win.ClearActiveFocusSwap()
+		win.DropAllFrames()
+	}()
+	// 容器边框标题条的三个交互全部交给 app 层：
+	//   × 关闭 → 按账号停客户端（框是 win 层的窗口，停进程必须走路由表）；
+	//   ★ 置主 → 交给主位轮换控制器（手动换位，无视自动开关）；
+	//   窗口激活 → 交给同一个控制器做"辅位提拔成主位"的决策。
+	win.SetFrameHooks(win.FrameHooks{
+		OnClose:      stopClientByPID,
+		OnPinPrimary: win.TriggerPinPrimary,
+		OnActivated:  win.NotifyWindowActivated,
+	})
 
 	// 标题栏配色取决于系统主题：深色主题交给系统画（拖动不变色），
 	// 浅色主题才强制深色（拖动时 DWM 可能闪一下浅色，无解）
@@ -216,7 +232,7 @@ func RunUI(title string) error {
 		Accounts:        accountsView,
 		Start:           launchGame,
 		StartMany:       func(ids []string) (string, error) { return launchMany(ids, "", 0) },
-		StartManyLayout: launchManyLayout,
+		StartManyLayout: launchManyOptions,
 		Arrange: func(cols, rows, w, h int) error {
 			_, err := arrangeClients(cols, rows, w, h)
 			return err
@@ -310,11 +326,20 @@ func RunUI(title string) error {
 		},
 		ExportData: exportDataDialog,
 		ImportData: importDataDialog,
+		DockState: func(dockID string) (any, bool) {
+			return GetWebDockState(dockID)
+		},
+		DockSaveLayout:     SaveWebDockLayout,
+		DockDetach:         DetachWebDock,
+		DockMerge:          MergeWebDock,
+		DockCloseGame:      CloseWebDockGame,
+		DockCloseContainer: CloseWebDockContainer,
 	})
 	url, err := srv.Serve()
 	if err != nil {
 		return err
 	}
+	setLocalServerURL(url)
 	logf("界面已就绪: %s", url)
 
 	// 后台修一下历史遗留的"别名是用户 id"的记录（不阻塞界面）
@@ -536,6 +561,9 @@ func toStr(v any) string {
 // 退出路径有三条（关窗口、托盘退出、正常返回），都走这里，
 // 保证即使目录删不掉，也不会在磁盘上留下一个被换过的浏览器。
 func cleanupOnExit() {
+	// 先还系统标题栏：RunUI 的 defer win.UnwrapAll 在 os.Exit(0) 之前不会执行，
+	// 退出前不显式解框，运行中的游戏窗口会留下一个已经没人管的无边框窗。
+	win.UnwrapAll()
 	win.CleanupWallBackgroundPreview()
 	sky := resolveSkyPath()
 	if sky == "" {

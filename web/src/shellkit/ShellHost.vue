@@ -18,6 +18,7 @@ import ConsoleShell from "./shells/ConsoleShell.vue";
 import PaperShell from "./shells/PaperShell.vue";
 import BatchBar from "./BatchBar.vue";
 import Overlays from "./Overlays.vue";
+import { demoUi } from "./ui";
 import HintBanner from "./HintBanner.vue";
 
 const props = withDefaults(
@@ -84,7 +85,15 @@ function pick(i: number) {
     </div>
 
     <HintBanner :store="store" />
-    <BatchBar :store="store" />
+    <BatchBar
+      v-if="
+        !demoUi.groupsOpen &&
+        !demoUi.groupsActive &&
+        !demoUi.multiOpen &&
+        !demoUi.addOpen
+      "
+      :store="store"
+    />
     <Overlays :store="store" />
   </div>
 </template>

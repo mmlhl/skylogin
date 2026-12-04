@@ -30,6 +30,22 @@ const cur = computed(() => store.current);
  * 一级入口应该换内容，不该盖一层——盖一层会让人以为点错了、想找关闭按钮。
  */
 const view = ref<"accounts" | "groups">("accounts");
+watch(
+  view,
+  (v) => {
+    demoUi.groupsActive = v === "groups";
+  },
+  { immediate: true },
+);
+// 从多开弹窗点击「去启动组精细配置」时，直接切到内联启动组视图并收起浮层
+watch(
+  () => demoUi.groupsNavNonce,
+  (n) => {
+    if (!n) return;
+    view.value = "groups";
+    demoUi.groupsOpen = false;
+  },
+);
 
 const railWidth = ref(appState.settings.railWidth >= 220 ? appState.settings.railWidth : 264);
 const dragging = ref(false);

@@ -11,18 +11,22 @@ import "sync"
 // 是整体缩放不是裁剪（详见仓库外的研究记录《分析-光遇窗口尺寸限制》）。
 //
 // 下限默认取 640×360：再小 UI 布局失效、鼠标点不中控件，是"画面完整 +
-// 仍可操作"的实用下限；硬下限 320×180 防止配置写坏把窗口缩成看不见。
+// 仍可操作"的实用下限。硬下限已经彻底放开到 120×68：容器边框（frame.go）
+// 把标题栏与四个缩放抓手全挪到了我们自己的框窗上，游戏窗再小也只是画面
+// 整体缩小，框仍然可抓、可拖、可点，不再需要 320×180 这道旧门槛。留
+// 120×68 纯粹是防呆——配置写坏成 0 或负数时不至于把窗口缩成一个点。
 // 引擎是"不知情"被改小的，切换场景后可能按旧尺寸重排 UI——渐进排列的
 // 漂移回夹会把窗口重新压回目标尺寸，监控墙顶栏的一键重排也能手动恢复。
 
 const swpNoSendChanging = 0x0400
 
 // 小窗口模式的默认下限与硬下限（物理像素）。导出给 app 层做配置钳制。
+// 硬下限只管"别缩到看不见"，不再是可用性门槛；默认下限才是给用户的推荐值。
 const (
 	DefaultSmallFloorW = 640
 	DefaultSmallFloorH = 360
-	HardSmallFloorW    = 320
-	HardSmallFloorH    = 180
+	HardSmallFloorW    = 120
+	HardSmallFloorH    = 68
 )
 
 var (
@@ -93,8 +97,10 @@ func smallWindowBypass(w, hh int32) bool {
 // moveWindowForce 是排列路径统一的"摆窗口"：目标比引擎下限小时用
 // SetWindowPos + SWP_NOSENDCHANGING 绕过拦截，其余情况走普通 MoveWindow。
 // 参数是外框坐标（与 MoveWindow 一致，repaint 固定开）。
+// 容器边框开启时也一律走特权路径：框要按挖孔的相对位置精确摆游戏，
+// 引擎的 WM_WINDOWPOSCHANGING 钳制必须被屏蔽。
 func moveWindowForce(h uintptr, x, y, w, hh int32) {
-	if smallWindowBypass(w, hh) {
+	if smallWindowBypass(w, hh) || framesEnabledNow() {
 		_, _, _ = procSetWindowPos.Call(h, 0, uintptr(x), uintptr(y), uintptr(w), uintptr(hh),
 			swpNoZOrder|swpNoActivate|swpNoSendChanging)
 		return

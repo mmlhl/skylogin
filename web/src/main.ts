@@ -11,9 +11,16 @@ import "./styles/global.css";
 import "./shellkit/shellkit.css";
 
 /** 是否处于"只看界面"的预览模式 */
-const mock = new URLSearchParams(location.search).has("mock");
+const params = new URLSearchParams(location.search);
+const mock = params.has("mock");
+const isDockMode = params.get("mode") === "dock";
 
 async function boot() {
+  if (isDockMode) {
+    const { default: DockContainerApp } = await import("./dock/DockContainerApp.vue");
+    createApp(DockContainerApp).mount("#app");
+    return;
+  }
   if (mock) {
     const { installMock } = await import("./api/mock");
     installMock();

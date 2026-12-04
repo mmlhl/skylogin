@@ -52,6 +52,11 @@ func groupAccountSettings(a Account, g LaunchGroup, s GroupSlot) Account {
 	if g.DefDisp != "" {
 		a.DisplayMode = g.DefDisp
 	}
+	// 窗口形态优先于布局名与组级显示：window_mode = fullscreen 的组，
+	// 成员一律按全屏启动（单个成员仍可在下面用 Display 覆盖）。
+	if g.WindowMode == "fullscreen" {
+		a.DisplayMode = "fullscreen"
+	}
 	if s.Mode != "" {
 		a.QualityMode = s.Mode
 	}
@@ -149,6 +154,10 @@ func stopAllClients() error {
 	if err := stopGroupClients(ids, stopAccount, fever.ProcessAlive, time.Sleep); err != nil {
 		return err
 	}
+	// 全部客户端都停了：主位轮换控制器、多容器索引、容器框都是"这一批"的状态，
+	// 留着会让下一批启动时按上一批的槽位换位、或跟新框抢同一个游戏窗口。
+	dropAllDocks()
+	win.DropAllFrames()
 	cleanupLingeringMirrorChildren()
 	return nil
 }
@@ -334,7 +343,348 @@ func groupArrangeMode(g LaunchGroup, p groupLaunchPlan) string {
 	if p.useRects {
 		return "rects"
 	}
+	if groupFreeEnabled(g) && groupWindowCount(p) > 0 {
+		return "free"
+	}
 	return groupAutoLayout(g, p).Mode
+}
+
+/* ──────────────────── 自由小窗（Compose 声明式布局）执行路径 ──────────────────── */
+
+// groupFreeEnabled 这套组要不要按自由小窗执行。
+//
+// 旧数据只有 small_window、没有 window_mode：那种组当年就是"小窗"语义
+// （normalizeGroup 会把它们补成 free），这里再兜一次底，防止没走 normalize
+// 的调用方（测试、预览）拿到半套字段。
+func groupFreeEnabled(g LaunchGroup) bool {
+	return g.WindowMode == "free" || (g.WindowMode == "" && g.SmallWindow)
+}
+
+// groupDockEnabled 多容器分屏是否可用：必须有真实容器配置，否则退回独立小窗。
+func groupDockEnabled(g LaunchGroup) bool {
+	return groupFreeEnabled(g) && g.ContainerMode == "dock" && len(g.Docks) > 0
+}
+
+// freeFrameInsets 求解时按容器框的真实边距预留外框。
+//
+// 必须与 internal/win/frame.go 的 frameBorderPx / frameTitlePx（6 / 34）一致：
+// 求解器把槽位切成"外框 + 游戏区"，套框后外框才正好铺满槽位。compose.go 的
+// 默认 4/28 是给"没有容器框"的场景留的，用在这里会让相邻的框互相压 2~6px。
+func freeFrameInsets() *win.FrameInsets {
+	return &win.FrameInsets{Left: 6, Top: 34, Right: 6, Bottom: 6}
+}
+
+// freeWorkArea 求解用的工作区：优先复用物理规划里的工作区（与界面预览同一份），
+// 规划没给出范围时退回组里记录的屏幕基准，最后才问系统。
+func freeWorkArea(layout win.LayoutPlan, g LaunchGroup) win.ComposeRect {
+	if layout.WorkArea.W > 0 && layout.WorkArea.H > 0 {
+		return win.ComposeRect{X: layout.WorkArea.X, Y: layout.WorkArea.Y, W: layout.WorkArea.W, H: layout.WorkArea.H}
+	}
+	if g.ScreenW > 0 && g.ScreenH > 0 {
+		return win.ComposeRect{W: g.ScreenW, H: g.ScreenH}
+	}
+	r := win.PrimaryWorkAreaRect()
+	return win.ComposeRect{X: r.X, Y: r.Y, W: r.W, H: r.H}
+}
+
+// composeMonitors 求解多容器时要的显示器工作区列表（主屏在前，副屏按 Left 升序）。
+func composeMonitors() []win.ComposeRect {
+	return win.MonitorWorkAreas()
+}
+
+// composeAccountsOf 按给定顺序把账号键转成求解入参。
+func composeAccountsOf(keys []string, names map[string]string) []win.ComposeAccount {
+	out := make([]win.ComposeAccount, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, win.ComposeAccount{AccountKey: k, Name: names[k]})
+	}
+	return out
+}
+
+// defaultPrimaryKeys 没指定主位时把第一个账号当主位：模板里的 primary Slot
+// 总得有个人坐，否则主位框（★）和自动切主位都没有锚点。
+func defaultPrimaryKeys(keys []string) []string {
+	if len(keys) == 0 {
+		return nil
+	}
+	return keys[:1]
+}
+
+// solveFreeTargets 自由小窗求解：账号键 → 求解结果。
+//
+// 结果里的 X/Y/W/H 是"游戏窗（客户区）"矩形：容器框会按 insets 在它外面长出来，
+// 正好补齐成槽位外框。摆窗口时必须传这个值，不能传 Outer*，否则套框后整体偏移。
+func solveFreeTargets(accounts []win.ComposeAccount, templateID, dsl, primaryAspect, auxAspect string, primaryKeys []string, cols, rows int, area win.ComposeRect) (map[string]win.SolvedWindowRect, string) {
+	solved, err := win.SolveComposeLayout(win.SolveComposeOptions{
+		DSL:           dsl,
+		TemplateID:    templateID,
+		Accounts:      accounts,
+		PrimaryKeys:   primaryKeys,
+		WorkArea:      area,
+		ColsOverride:  cols,
+		RowsOverride:  rows,
+		PrimaryAspect: primaryAspect,
+		AuxAspect:     auxAspect,
+		FrameInsets:   freeFrameInsets(),
+	})
+	msg := ""
+	if err != nil {
+		// 求解器在 DSL/模板缺失或解析失败时会退回内置模板并带回说明：
+		// 窗口照样摆得出来，但日志里必须留一行，否则用户会以为模板生效了。
+		msg = err.Error()
+		logf("自由小窗：%s", msg)
+	}
+	out := make(map[string]win.SolvedWindowRect, len(solved))
+	for _, w := range solved {
+		out[w.AccountKey] = w
+	}
+	return out, msg
+}
+
+// solveDockTargets 多容器求解：每个容器在自己的区域里独立求解，返回
+// "容器求解结果 + 账号键 → 成员矩形 + 是否有容器要求自动切主位"。
+func solveDockTargets(docks []win.DockContainerConfig, accounts []win.ComposeAccount) ([]win.SolvedDock, map[string]win.SolvedWindowRect, bool) {
+	solved := win.SolveDocksLayout(docks, accounts, composeMonitors())
+	out := make(map[string]win.SolvedWindowRect, len(accounts))
+	autoSwap := false
+	for _, d := range solved {
+		for _, w := range d.Windows {
+			out[w.AccountKey] = w
+		}
+		if d.Dock.AutoSwapFocus {
+			autoSwap = true
+		}
+	}
+	return solved, out, autoSwap
+}
+
+// solvedToRects 把求解结果拍成摆放用的矩形 + 主位集合（都按账号键）。
+func solvedToRects(solved map[string]win.SolvedWindowRect) (map[string]win.TargetRect, map[string]bool) {
+	rects := make(map[string]win.TargetRect, len(solved))
+	primary := make(map[string]bool, len(solved))
+	for k, w := range solved {
+		rects[k] = win.TargetRect{X: w.X, Y: w.Y, W: w.W, H: w.H}
+		if w.IsPrimary {
+			primary[k] = true
+		}
+	}
+	return rects, primary
+}
+
+// groupFreeLayout 一组自由小窗求解后的完整结果。
+type groupFreeLayout struct {
+	rects    map[string]win.TargetRect
+	primary  map[string]bool // 账号键 → 是否主位
+	autoSwap bool
+	area     win.ComposeRect
+	message  string
+	dockMode bool
+	// docks 非空 = 多容器模式：摆放完成后按它建立容器外壳
+	docks []win.SolvedDock
+}
+
+// groupFreeLayoutFor 求本批自由小窗的目标矩形。
+//
+// 求解是纯计算（不碰系统窗口），调用两次也不会有副作用；groupPlannedCells 与
+// 排列主体各求一次，是为了不改变前者的签名（预览与测试都复用它）。
+func groupFreeLayoutFor(g LaunchGroup, plan groupLaunchPlan, started []Account, layout win.LayoutPlan) groupFreeLayout {
+	out := groupFreeLayout{
+		area:     freeWorkArea(layout, g),
+		dockMode: groupDockEnabled(g),
+	}
+	names := make(map[string]string, len(started))
+	present := make(map[string]bool, len(started))
+	keys := make([]string, 0, len(started))
+	for _, a := range started {
+		if a.DisplayMode == "fullscreen" {
+			continue // 全屏成员不参与排布，也不占格子
+		}
+		k := accountKey(a)
+		keys = append(keys, k)
+		names[k] = displayName(a)
+		present[k] = true
+	}
+	// 位置始终按启动槽位顺序分配：某个成员启动失败不能把后面的成员挤到它的格子。
+	ordered := make([]string, 0, len(keys))
+	for _, a := range plan.picked {
+		k := accountKey(a)
+		if present[k] {
+			ordered = append(ordered, k)
+			present[k] = false
+		}
+	}
+	accounts := composeAccountsOf(ordered, names)
+
+	var solved map[string]win.SolvedWindowRect
+	if out.dockMode {
+		out.docks, solved, out.autoSwap = solveDockTargets(g.Docks, accounts)
+	}
+	if len(solved) == 0 {
+		primary := g.PrimaryKeys
+		if len(primary) == 0 {
+			primary = defaultPrimaryKeys(ordered)
+		}
+		solved, out.message = solveFreeTargets(accounts, g.TemplateID, g.ComposeDSL,
+			g.PrimaryAspect, g.AuxAspect, primary, g.Cols, g.Rows, out.area)
+	}
+	out.rects, out.primary = solvedToRects(solved)
+	// 组级开关与容器自身的开关是"或"：任一处要求自动切主位就生效。
+	out.autoSwap = out.autoSwap || g.AutoSwapFocus
+	return out
+}
+
+// primaryPIDs 把"账号键 → 主位"翻成"pid → 主位"（框的 ★ 只认 pid）。
+func (f groupFreeLayout) primaryPIDs(byKey map[string]win.ClientCell) map[uint32]bool {
+	out := make(map[uint32]bool, len(f.primary))
+	for key := range f.primary {
+		if c, ok := byKey[key]; ok && c.PID != 0 {
+			out[c.PID] = true
+		}
+	}
+	return out
+}
+
+// freeArrangeInput 一批自由小窗排列的输入。
+type freeArrangeInput struct {
+	cells      []win.ClientCell
+	rects      []win.TargetRect
+	primary    map[uint32]bool // pid → 是否主位
+	autoSwap   bool
+	onFirst    func()           // 首个窗口就位时回调（开监控墙）
+	current    func() bool      // 世代校验：false 时立即停止
+	docks      []win.SolvedDock // 非空 = 多容器：摆完建容器外壳，不再套单窗框
+	cellsByKey map[string]win.ClientCell
+}
+
+// arrangeFreeWindows 自由小窗的统一摆放路径。
+//
+// 与"网格排列"的区别：矩形是求解出来的（模板/DSL/主位比例）而不是均分的，
+// 并且多做两件事：
+//   - 每个窗口落位时就套容器框、标主位（★ 实心/空心由 SetFramePrimary 决定）；
+//   - 摆完建立主位轮换控制器：切到辅位时按 LRU 把主位换过去。
+//
+// 尺寸上不再走"全屏启动再缩小"：这里把窗口下限放到硬下限，摆放时由 win 层的
+// SetWindowPos(SWP_NOSENDCHANGING) 绕过引擎的 1024×720 钳制。
+//
+// 多容器模式（docks 非空）不再给每个窗口套单窗框：外壳由容器窗接管
+// （dock.go 的容器挖孔 + 每格 24px 细标题条），再套一层框会变成框里套框。
+func arrangeFreeWindows(in freeArrangeInput) int {
+	if len(in.cells) == 0 || len(in.rects) < len(in.cells) {
+		return 0
+	}
+	dockMode := len(in.docks) > 0
+	win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+	if dockMode {
+		win.SetContainerFrames(false)
+		win.DropAllFrames()
+	} else {
+		win.SetContainerFrames(true)
+	}
+	recordWindowSlots(in.cells)
+	primary := in.primary
+	if primary == nil {
+		primary = map[uint32]bool{}
+	}
+	markPrimary := func(pid uint32) {
+		if dockMode {
+			return
+		}
+		win.SetFramePrimary(pid, primary[pid])
+	}
+	var first sync.Once
+	moved := win.ArrangeByRectsWithOptions(in.cells, in.rects, win.ProgressiveOptions{
+		StillValid: in.current,
+		Alive:      groupAliveFn,
+		OnPlaced: func(_ int, cell win.ClientCell, _ uintptr, _ int) {
+			// 落位就套框：等整批排完再套，中间这段时间用户看到的是裸窗，会跳一下。
+			if !dockMode && win.FramesEnabledNow() {
+				wrapFramesFor([]uint32{cell.PID})
+			}
+			markPrimary(cell.PID)
+			if in.onFirst != nil {
+				first.Do(in.onFirst)
+			}
+		},
+	})
+	if moved == 0 {
+		return 0
+	}
+	// 收尾补一遍：个别窗口可能在渐进路径里落了位却没套上框（刚落位就被引擎
+	// 重排），补套 + 补主位标记，比让用户自己发现某个窗没框便宜。
+	pids := make([]uint32, 0, len(in.cells))
+	for _, c := range in.cells {
+		if groupAliveFn(c.PID) {
+			pids = append(pids, c.PID)
+		}
+	}
+	if dockMode {
+		// 容器是完整实心底窗，游戏窗去边框后直接吸附在其上方；由 WebView2 单页容器进程承载。
+		stripClientFrames(pids)
+		win.ClearActiveFocusSwap()
+		SetWebDocks(in.docks, in.cellsByKey, in.autoSwap)
+		return moved
+	}
+	wrapFramesFor(pids)
+	for _, pid := range pids {
+		win.SetFramePrimary(pid, primary[pid])
+	}
+	registerFreeFocusSwap(in.cells, in.rects, primary, in.autoSwap)
+	return moved
+}
+
+// stripClientFrames 直接把游戏窗剥成无边框小窗，绝不创建单窗容器框（避免框里套框）。
+func stripClientFrames(pids []uint32) {
+	win.SetContainerFrames(false)
+	win.DropAllFrames()
+	if len(pids) == 0 {
+		return
+	}
+	win.StripWindowFrames(pids)
+}
+
+// registerFreeFocusSwap 建立主位轮换控制器并注册成"当前生效"。
+//
+// 换位是跨进程动作（移两个窗口 + 改两个框的主位标记），win 层只做"该换谁"的
+// 决策，动作从这里注入。没有主位、或只有一个窗口时不建控制器：那种情况下
+// LRU 没有可顶的对象，建了也换不动。
+func registerFreeFocusSwap(cells []win.ClientCell, rects []win.TargetRect, primary map[uint32]bool, autoSwap bool) {
+	slots := make([]win.SwapSlot, 0, len(cells))
+	primaryCount := 0
+	for i, c := range cells {
+		if i >= len(rects) {
+			break
+		}
+		isPrimary := primary[c.PID]
+		if isPrimary {
+			primaryCount++
+		}
+		slots = append(slots, win.SwapSlot{PID: c.PID, Rect: rects[i], IsPrimary: isPrimary})
+	}
+	if len(slots) < 2 || primaryCount == 0 {
+		win.ClearActiveFocusSwap()
+		return
+	}
+	ctrl := win.NewFocusSwapController(slots, autoSwap, func(a, b win.SwapSlot) {
+		// 互换：两个窗口各跑到对方的位置，主位身份跟着矩形一起换。
+		win.ArrangeByRects(
+			[]win.ClientCell{{PID: a.PID}, {PID: b.PID}},
+			[]win.TargetRect{a.Rect, b.Rect},
+		)
+		win.SetFramePrimary(a.PID, a.IsPrimary)
+		win.SetFramePrimary(b.PID, b.IsPrimary)
+	})
+	win.SetActiveFocusSwap(ctrl)
+}
+
+// dropAllDocks 收掉多容器/自由小窗留下的布局状态。
+//
+// 顺序有讲究：先摘主位轮换控制器（它带防抖定时器，留着会把下一批的窗口按
+// 上一批的槽位换位），再销毁容器壳。框窗由调用方的 DropAllFrames 统一销毁
+// ——不在这里删，是因为"停客户端"与"退出程序"两条路的框窗清理时机不同。
+func dropAllDocks() {
+	win.ClearActiveFocusSwap()
+	DropAllWebDocks()
+	win.DropAllDocks()
 }
 
 func validateGroupPlan(g LaunchGroup, p groupLaunchPlan) error {
@@ -377,6 +727,13 @@ func launchGroup(id string) (string, error) {
 		return "", err
 	}
 
+	// 这套组要不要走小窗容器：有窗口成员（全屏成员本来就不排），并且
+	// 组是自由小窗、组里开了小窗、或全局容器边框已开。
+	useContainer := groupWindowCount(plan) > 0 && (groupFreeEnabled(g) || loadConfig().ContainerFrameEnabled())
+	// 一批结束就把"本批走小窗容器"的标记撤掉：它是给本批建镜像/启动兜底用的，
+	// 留着会把下一次单开/副本也当成容器模式。
+	defer nextContainerFullscreen.Store(false)
+
 	hostMu.Lock()
 	defer hostMu.Unlock()
 	exe := resolveSkyPath()
@@ -409,6 +766,29 @@ func launchGroup(id string) (string, error) {
 				if err := killLauncherFn(); err != nil {
 					return err
 				}
+			}
+			// 窗口下限 / 容器开关必须在建镜像之前推给 win 层：预写设置
+			// （makeIndependentPrefs）、排列规划、套框读的都是这里的生效值。
+			if groupFreeEnabled(g) {
+				// 自由小窗：下限直接放到硬下限（120×68）。模板切出来的格子常比
+				// 配置的推荐下限还小，留 640×360 会把窗格撑爆；引擎的 1024×720
+				// 钳制由摆放时的 SWP_NOSENDCHANGING 绕过。
+				win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+				win.SetContainerFrames(true)
+			} else if g.SmallWindow {
+				// 组里显式开了小窗：不依赖全局配置，直接把这套组的下限和
+				// 容器边框打开（组是自包含的，用户在哪套组里开就在哪套里生效）
+				c := loadConfig()
+				win.SetSmallWindowFloor(true, c.SmallWindowFloorW(), c.SmallWindowFloorH())
+				win.SetContainerFrames(true)
+			} else {
+				syncSmallWindowFloor()
+				syncContainerFrames()
+			}
+			if useContainer {
+				// 容器模式标记：让启动后的兜底（EnsureWindowed）别去抢窗口样式。
+				// 注意这里不再预写全屏启动——窗口模式启动，尺寸由排列阶段压小。
+				nextContainerFullscreen.Store(true)
 			}
 			return ensureHostLocked()
 		},
@@ -448,6 +828,13 @@ func launchGroup(id string) (string, error) {
 	}
 	if plan.useRects {
 		msg += "（窗口按这套记录的位置摆放）"
+	} else if groupWindowCount(plan) > 0 && groupFreeEnabled(g) {
+		// 自由小窗：说清是模板还是多容器在管布局，别让用户以为是自动网格
+		if groupDockEnabled(g) {
+			msg += fmt.Sprintf("（多容器：%d 个容器各自求解布局）", len(g.Docks))
+		} else {
+			msg += "（自由小窗：按模板摆放，可点标题条 ★ 换主位）"
+		}
 	} else if groupWindowCount(plan) > 0 {
 		layout := groupAutoLayout(g, plan)
 		if plan.rectReason != "" {
@@ -530,6 +917,27 @@ func groupPlannedCells(g LaunchGroup, plan groupLaunchPlan, started []Account, b
 	sw := g.SmallWindow
 	layout := groupLayoutPlanFn(win.LayoutRequest{Count: count, Mode: mode, Cols: g.Cols, Rows: g.Rows, Aspect: g.Aspect, SmallWindow: &sw})
 	plan.rects = make([]win.TargetRect, len(plan.picked))
+	// 自由小窗：矩形由 Compose 求解器给（模板/DSL + 主位比例 + 容器分区）。
+	// 上面的自动规划照样跑一遍：界面消息、跑不动时的兜底都要用同一次规划结果。
+	if groupFreeEnabled(g) && count > 0 {
+		free := groupFreeLayoutFor(g, plan, started, layout)
+		if len(free.rects) > 0 {
+			at := 0
+			for i, a := range plan.picked {
+				if !present[accountKey(a)] {
+					continue
+				}
+				if r, ok := free.rects[accountKey(a)]; ok {
+					plan.rects[i] = r
+				} else if at < len(layout.Rects) {
+					// 求解漏了这个成员（账号键对不上）：退回均分格，别留一个 0 尺寸。
+					plan.rects[i] = layout.Rects[at]
+				}
+				at++
+			}
+			return groupWindowCells(plan, started, byKey)
+		}
+	}
 	at := 0
 	for i, a := range plan.picked {
 		if present[accountKey(a)] && at < len(layout.Rects) {
@@ -662,6 +1070,9 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 			if wallOpened.Load() || groupLaunchGeneration.Load() != generation {
 				return
 			}
+			if groupFreeEnabled(g) && g.WindowMode == "dock" {
+				return
+			}
 			hostMu.Lock()
 			defer hostMu.Unlock()
 			if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
@@ -710,7 +1121,16 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 			return
 		}
 
-		if g.SmallWindow {
+		if groupDockEnabled(g) {
+			// 聚合容器模式：由 WebView2 容器统一承载，禁止开启单窗自由边框。
+			win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+			win.SetContainerFrames(false)
+			win.DropAllFrames()
+		} else if groupFreeEnabled(g) {
+			// 自由小窗：下限放到硬下限（模板切出来的格子常比推荐下限还小）
+			win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+			win.SetContainerFrames(true)
+		} else if g.SmallWindow {
 			c := loadConfig()
 			win.SetSmallWindowFloor(true, c.SmallWindowFloorW(), c.SmallWindowFloorH())
 			win.SetContainerFrames(true)
@@ -720,26 +1140,56 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 		}
 
 		recordWindowSlots(cells)
-		moved := groupArrangeByRectsProgressFn(cells, rects, win.ProgressiveOptions{
-			StillValid: func() bool { return groupLaunchGeneration.Load() == generation },
-			Alive:      groupAliveFn,
-			OnPlaced: func(slot int, cell win.ClientCell, hwnd uintptr, total int) {
-				if win.FramesEnabledNow() {
-					groupWrapFramesFn([]uint32{cell.PID})
-				}
-				if total >= 1 {
-					openEarlyWall()
-				}
-			},
-		})
+		free := groupFreeEnabled(g)
+		var freeLayout groupFreeLayout
+		if free {
+			// 求解一次拿到主位集合与自动切主位开关（矩形已经在 groupPlannedCells 里算好）。
+			freeLayout = groupFreeLayoutFor(g, plan, started, groupAutoLayout(g, plan))
+		}
+		var moved int
+		if free {
+			onFirstFree := openEarlyWall
+			if len(freeLayout.docks) > 0 {
+				// WebView2 单页容器模式本身即统一监控与操作舞台，不再自动拉起独立原生监控墙。
+				onFirstFree = nil
+			}
+			moved = arrangeFreeWindows(freeArrangeInput{
+				cells:      cells,
+				rects:      rects,
+				primary:    freeLayout.primaryPIDs(byKey),
+				autoSwap:   freeLayout.autoSwap,
+				onFirst:    onFirstFree,
+				current:    func() bool { return groupLaunchGeneration.Load() == generation },
+				docks:      freeLayout.docks,
+				cellsByKey: byKey,
+			})
+		} else {
+			moved = groupArrangeByRectsProgressFn(cells, rects, win.ProgressiveOptions{
+				StillValid: func() bool { return groupLaunchGeneration.Load() == generation },
+				Alive:      groupAliveFn,
+				OnPlaced: func(slot int, cell win.ClientCell, hwnd uintptr, total int) {
+					if win.FramesEnabledNow() {
+						groupWrapFramesFn([]uint32{cell.PID})
+					}
+					if total >= 1 {
+						openEarlyWall()
+					}
+				},
+			})
+		}
 		if groupLaunchGeneration.Load() != generation {
 			return
 		}
-		hostMu.Lock()
-		if groupLaunchGeneration.Load() == generation {
-			groupRestoreZOrderFn(layers)
+		dockMode := free && len(freeLayout.docks) > 0
+		// 多容器模式下层级由容器壳管：容器窗和它的子窗格必须紧贴在一起，
+		// 再按账号层级重排会把游戏窗推到别的容器上面。
+		if !dockMode {
+			hostMu.Lock()
+			if groupLaunchGeneration.Load() == generation {
+				groupRestoreZOrderFn(layers)
+			}
+			hostMu.Unlock()
 		}
-		hostMu.Unlock()
 
 		pids := make([]uint32, 0, len(cells))
 		for _, c := range cells {
@@ -747,7 +1197,8 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 				pids = append(pids, c.PID)
 			}
 		}
-		if len(pids) > 0 && groupLaunchGeneration.Load() == generation {
+		// 自由小窗已经在 arrangeFreeWindows 里套好框/建好容器，这里只补非自由路径。
+		if !free && len(pids) > 0 && groupLaunchGeneration.Load() == generation {
 			groupWrapFramesFn(pids)
 		}
 		logf("启动组自动排列: %d/%d 个窗口已就位", moved, len(cells))

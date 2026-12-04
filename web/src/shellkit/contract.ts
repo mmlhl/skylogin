@@ -7,6 +7,10 @@
  *   - realStore.ts        真实后端绑定（正式界面用）
  * 壳本身对用哪套实现毫无感知。
  */
+import type { DockContainerConfig } from "../layout/composeLayout";
+
+// Compose 多容器类型从此处统一转出口，界面层只 import contract
+export type { DockContainerConfig } from "../layout/composeLayout";
 
 export type Channel =
   | "huawei"
@@ -226,6 +230,26 @@ export interface LaunchSlot {
 }
 
 /**
+ * 多开弹窗选「自由小窗」时透传给后端的参数。
+ *
+ * 为什么单独一个结构：其它窗口形态（跟随游戏 / 全屏）完全不需要这一层，
+ * 塞进已有的位置参数会让调用点变成一长串 undefined。
+ */
+export interface MultiLaunchFreeOptions {
+  windowMode: "free";
+  /** 内置模板 id；composeDsl 非空时以 DSL 为准 */
+  templateId?: string;
+  composeDsl?: string;
+  /** 主位 Slot 比例与辅位比例 */
+  primaryAspect?: string;
+  auxAspect?: string;
+  /** 激活辅位时是否自动换到主位 */
+  autoSwapFocus?: boolean;
+  /** 主位账号键；留空时后端把第一个账号当主位 */
+  primaryKeys?: string[];
+}
+
+/**
  * 一套启动组：可重复执行的启动配方。
  * 参数分三层：组（排列/默认值/启动行为）→ 成员（顺序/位置/覆盖）→ 账号自己。
  */
@@ -247,6 +271,28 @@ export interface LaunchGroup {
   screenH: number;
   slots: LaunchSlot[];
   updated?: string;
+
+  // ── Compose 声明式布局扩展（全部可选，旧数据缺省 = 按传统排列走）──
+  /** 窗口形态：free 自由摆位 / native 跟随游戏 / fullscreen 全屏 */
+  windowMode?: "free" | "native" | "fullscreen";
+  /** 容器形态：independent 各自独立窗口 / dock 统一容器分屏 */
+  containerMode?: "independent" | "dock";
+  /** 使用的内置/自定义模板 id（containerMode = "dock" 时生效） */
+  templateId?: string;
+  /** 自定义 Compose 布局代码（优先于 templateId） */
+  composeDsl?: string;
+  /** 激活某个窗口时自动把它换到主位 */
+  autoSwapFocus?: boolean;
+  /** 主位 Slot 比例（如 16:9 / fill） */
+  primaryAspect?: string;
+  /** 辅位 Grid 比例（如 fill / auto / 1:1 / 4:3 / 16:9） */
+  auxAspect?: string;
+  /** 主位账号键（按顺序绑定 primary Slot） */
+  primaryKeys?: string[];
+  /** 多容器配置（containerMode = "dock" 时生效） */
+  docks?: DockContainerConfig[];
+  /** 未落库的临时组（预览草稿），不参与持久化 */
+  isTemp?: boolean;
 }
 
 /** 「记住当前各窗口位置」读到的一个窗口 */
@@ -308,7 +354,8 @@ export interface CapturedRect {
    * 多开：绕过单实例限制，一次启动多个。
    * layout 为排列方案（缺省自动推荐）；size 为自定义窗口尺寸（缺省铺满格子）；
    * display："tile" 窗口平铺（默认）/ "cascade[:方案]" 堆叠 / "fullscreen" 全屏；
-   * ovMode/ovFps 为本次多开的画质/帧率覆盖（空/0 = 按各账号自己的配置）。
+   * ovMode/ovFps 为本次多开的画质/帧率覆盖（空/0 = 按各账号自己的配置）；
+   * free 只在 windowMode = "free" 时传：模板 / DSL / 主位比例交给后端求解。
    */
   multiLaunch(
     ids: string[],
@@ -317,6 +364,7 @@ export interface CapturedRect {
     display?: "tile" | "cascade" | `cascade:${string}` | "fullscreen",
     ovMode?: string,
     ovFps?: number,
+    free?: MultiLaunchFreeOptions,
   ): void;
   /** 保存某行账号自己的画质/帧率（账号级就是具体档位，无"跟随"项）。 */
   /** 保存账号级游戏设置：画质 / 帧率 / 显示方式（空/0 = 跟随游戏） */

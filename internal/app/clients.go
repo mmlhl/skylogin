@@ -638,7 +638,12 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 	// 设了"窗口启动"就必须真的是窗口：预写的 preferences.sav 有可能被游戏
 	// 在启动早期重写完（Fullscreen 丢了），所以再用窗口本身兜一次底。
 	// 只对无边框/全屏的窗口动手，正常窗口不碰。
-	if acc.DisplayMode == "windowed" {
+	//
+	// 两种情况必须收手：① 本批是小窗容器模式（尺寸由排列压小，样式已经由
+	// 容器框接管）；② 多开且容器边框已开。这两种情况下"切回带系统标题栏
+	// 的窗口"会与 SetContainerFrames 抢同一批样式，最后留下一个既不能拖
+	// 也不能排的窗口。
+	if acc.DisplayMode == "windowed" && !nextContainerFullscreen.Load() && !(multi && win.FramesEnabledNow()) {
 		go func(pid uint32, name string) {
 			if win.EnsureWindowed(pid, 30*time.Second) {
 				logf("单开：%s 的窗口已切回窗口模式（预写没生效，按窗口样式兜底）", name)
@@ -848,6 +853,19 @@ func prepareMirror(exe string, acc Account, ovMode string, ovFps int) (string, e
 // 建镜像的时候，读它就知道该写窗口还是全屏。
 var nextFullscreen atomic.Bool
 
+// nextContainerFullscreen 标记"本批多开/启动组启用了小窗容器模式"。
+//
+// 历史：早期版本为了让引擎不把窗口钳回 1024×720，会在预写设置时写全屏
+// （kUserPreference_Fullscreen=1）再靠排列缩到窗格。这条路已经取消——全屏启动
+// 会让游戏先按整屏重排一次 UI、切换时闪一下，而且退出/切场景后尺寸还会漂。
+// 现在一律按窗口模式（Fullscreen=0）启动，尺寸由窗口出现后的摆放用
+// SetWindowPos(SWP_NOSENDCHANGING) 直接压到目标值（见 internal/win/smallwin.go），
+// 引擎的 WM_WINDOWPOSCHANGING 钳制被绕过。
+//
+// 这个开关现在只表达"本批要走小窗容器"，用来让启动后的兜底不动窗口样式
+// （EnsureWindowed 会与容器框抢同一批样式），不再影响预写的 Fullscreen 值。
+var nextContainerFullscreen atomic.Bool
+
 // inMultiBatch 标记"当前正在批量建镜像"。
 //
 // 为什么需要：建镜像这件事单开（副本行）也会走，而显示方式的来源不同——
@@ -880,13 +898,16 @@ func makeIndependentPrefs(srcExe, mirrorRoot string, acc Account, ovMode string,
 	// 预写默认值：显示模式（平铺 / 堆叠 = 窗口，全屏 = 全屏）+ 画质 / 帧率。
 	// 取值优先级：多开弹窗的本次覆盖 > 账号自己的配置 > 跟随游戏（不写）。
 	//
-	// 显示方式单独处理：多开时一律听多开弹窗的（平铺/堆叠必须窗口模式，
-	// 否则窗口排不动）；只有"副本单开"这种非多开批次才用账号自己的设置。
+	// 显示方式单独处理：多开时一律听多开弹窗的（平铺 / 堆叠 / 自由小窗都必须
+	// 窗口模式，否则窗口排不动）；只有"副本单开"这种非多开批次才用账号自己的设置。
 	mode, fps := effectiveQuality(acc, ovMode, ovFps)
 	fullscreen := nextFullscreen.Load()
 	if !inMultiBatch.Load() && acc.DisplayMode != "" {
 		fullscreen = acc.DisplayMode == "fullscreen"
 	}
+	// 小窗容器模式不再"全屏启动再缩小"：窗口模式（Fullscreen=0）直接启动，
+	// 目标尺寸留给排列阶段的 SWP_NOSENDCHANGING 摆放。见 nextContainerFullscreen。
+	containerMode := nextContainerFullscreen.Load()
 	out, err := prefs.ApplyMultiDefaults(b, fullscreen, mode, fps)
 	if err != nil {
 		logf("镜像设置预写失败: %v", err)
@@ -899,6 +920,11 @@ func makeIndependentPrefs(srcExe, mirrorRoot string, acc Account, ovMode string,
 	extra := "窗口模式"
 	if fullscreen {
 		extra = "全屏"
+	}
+	// 小窗容器模式也照样是窗口模式：写全屏当手段的老做法已经取消，
+	// 日志写清"是容器模式"只是方便排查尺寸/套框问题。
+	if !fullscreen && containerMode {
+		extra = "窗口模式（小窗容器，尺寸由排列压小）"
 	}
 	if mode != "" {
 		extra += "，画质 " + mode
@@ -975,6 +1001,9 @@ func stopAccount(accountID string) error {
 		s.stopped = true
 	}
 	clientsMu.Unlock()
+	// 先拆窗格再杀进程：强杀时游戏的窗口销毁事件偶尔会漏掉（进程被
+	// 直接终止，没有正常的退出流程），留着框窗就变成一个关不掉的孤儿窗格。
+	win.DropFrameByPID(pid)
 	_ = fever.KillProcessTree(pid)
 	clientsMu.Lock()
 	delete(clients, pid)
@@ -987,6 +1016,68 @@ func stopAccount(accountID string) error {
 	}
 	clientsMu.Unlock()
 	return nil
+}
+
+// stopClientByPID 按 pid 停止一个客户端：容器边框标题条的关闭按钮（×）与
+// 监控墙格子右上角的关闭按钮共用这一条路径。
+//
+// 为什么不能两处各写一套：这两个入口拿到的都只有 pid（框窗归属、墙格子
+// 观测），没有账号；而且"关窗"这件事在容器模式下是用户能按到的唯一关闭
+// 手段，两条路径行为必须完全一致，否则会出现"墙上关得掉、框上关不掉"。
+func stopClientByPID(pid uint32) {
+	if pid == 0 {
+		return
+	}
+	// 先拆窗格：关闭按钮就是点在框上，框必须立刻消失，不能等 ±1 秒后
+	// 进程真的退出、再靠窗口销毁事件回收。多容器模式下还要把这一格的
+	// 容器成员摘掉（容器空了会整个销毁），否则会留下一个永远黑着的空窗格。
+	win.DropFrameByPID(pid)
+	win.DropDockByPID(pid)
+
+	clientsMu.Lock()
+	accID := ""
+	for id, p := range runningByAccount {
+		if p == pid {
+			accID = id
+			break
+		}
+	}
+	clientsMu.Unlock()
+	if accID != "" {
+		if err := stopAccount(accID); err == nil {
+			return
+		}
+		// 进程往往比"点关闭"先走完（玩家自己在游戏里退了、或者崩溃）：
+		// stopAccount 会因为"没在运行"直接返回错误，这里按 pid 把残留路由
+		// 收掉。不碰进程——pid 可能已被系统复用，杀它等于杀掉别人的进程。
+		dropStaleRoute(pid)
+		return
+	}
+	if fever.ProcessAlive(pid) {
+		logf("关闭未登记路由的客户端（pid=%d）", pid)
+		_ = fever.KillProcessTree(pid)
+	}
+}
+
+// dropStaleRoute 清掉一个 pid 已经退出的残留路由（clients / runningByAccount /
+// 兜底指针 / 省电记账），只动表，不动进程。
+func dropStaleRoute(pid uint32) {
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
+	if s := clients[pid]; s != nil {
+		// 标记成"用户停的"：启动看护协程的补启判断要看见这个标记
+		s.stopped = true
+	}
+	delete(clients, pid)
+	forgetPowerState(pid)
+	for id, p := range runningByAccount {
+		if p == pid {
+			delete(runningByAccount, id)
+		}
+	}
+	if fellback != nil && fellback.pid == pid {
+		fellback = nil
+	}
 }
 
 // watchMirrors 等所有客户端退出后清理镜像目录。

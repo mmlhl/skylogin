@@ -1,0 +1,1153 @@
+//go:build windows
+
+package win
+
+import (
+	"encoding/json"
+	"errors"
+	"math"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+
+	webview2 "github.com/jchv/go-webview2"
+	"golang.org/x/sys/windows"
+)
+
+// DockWebViewOptions 启动单页 WebView2 游戏容器窗口的参数。
+type DockWebViewOptions struct {
+	DockID   string
+	URL      string
+	Title    string
+	X, Y     int
+	W, H     int
+	DataRoot string
+}
+
+// DockHoleCSS 前端上报的单个槽位视口（相对容器窗口左上角，CSS 像素）。
+type DockHoleCSS struct {
+	X float64 `json:"x"`
+	Y float64 `json:"y"`
+	W float64 `json:"w"`
+	H float64 `json:"h"`
+}
+
+type dockSyncSlotPayload struct {
+	PID     uint32  `json:"pid"`
+	HWND    uint64  `json:"hwnd"`
+	Visible bool    `json:"visible"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+}
+
+type dockSyncPayload struct {
+	CssW  float64               `json:"cssW"`
+	CssH  float64               `json:"cssH"`
+	Slots []dockSyncSlotPayload `json:"slots"`
+}
+
+const (
+	dockSubclassID uintptr = 0x444F434B // "DOCK"
+	wmDestroyMsg   uintptr = 0x0002
+	sizeMinimized  uintptr = 1
+
+	dockSwShow              uintptr = 5
+	wmDockWindowPosChanging uintptr = 0x0046
+	wmDockWindowPosChanged  uintptr = 0x0047
+	gwHwndNext              uintptr = 2
+
+	dockSwpAsyncMoveOnly uintptr = swpNoSize | swpNoZOrder | swpNoActivate | swpNoSendChanging | swpAsyncWindowPos
+	dockSwpAsyncResize   uintptr = swpNoZOrder | swpNoActivate | swpNoSendChanging | swpAsyncWindowPos
+	dockSwpAsyncZOnly    uintptr = swpNoMove | swpNoSize | swpNoActivate | swpNoSendChanging | swpAsyncWindowPos
+)
+
+// WindowAlive 判断指定窗口句柄当前是否仍然存活（O(1) IsWindow 检查）。
+func WindowAlive(hwnd uintptr) bool {
+	return frameAlive(hwnd)
+}
+
+// dockWindowRectUsable 判断窗口当前尺寸或最小化状态是否可视为有效游戏主窗。
+// 最小化窗口或窄条小窗（如 57px 高侧边栏槽位）均应放行，仅过滤 0×0 或极小辅助窗。
+func dockWindowRectUsable(w, h int32, iconic bool) bool {
+	if iconic {
+		return true
+	}
+	return w >= 16 && h >= 16
+}
+
+// WindowUsableForDock 判断窗口句柄是否是该 PID 当前存活且非工具类的游戏主窗口。
+func WindowUsableForDock(hwnd uintptr, pid uint32) bool {
+	if hwnd == 0 || !frameAlive(hwnd) {
+		return false
+	}
+	if pid != 0 && wallWindowPID(hwnd) != pid {
+		return false
+	}
+	ex, _, _ := procGetWindowLongW.Call(hwnd, uintptr(gwlExStyle))
+	if ex&wsExToolWindow != 0 {
+		return false
+	}
+	if isIconic(hwnd) {
+		return true
+	}
+	if vis, _, _ := procIsWindowVisible.Call(hwnd); vis == 0 {
+		return false
+	}
+	r, ok := getWindowRect(hwnd)
+	if !ok {
+		return false
+	}
+	return dockWindowRectUsable(r.right-r.left, r.bottom-r.top, false)
+}
+
+// computeDockHolesPhysical 把前端上报的 CSS 矩形精确换算为物理像素矩形，并钳制在容器窗口范围内。
+func computeDockHolesPhysical(winW, winH int32, cssW, cssH float64, holes []DockHoleCSS) []windowRect {
+	if winW <= 0 || winH <= 0 || cssW <= 0 || cssH <= 0 || len(holes) == 0 {
+		return nil
+	}
+	scaleX := float64(winW) / cssW
+	scaleY := float64(winH) / cssH
+	out := make([]windowRect, 0, len(holes))
+	for _, h := range holes {
+		if h.W <= 0 || h.H <= 0 {
+			continue
+		}
+		l := int32(math.Round(h.X * scaleX))
+		t := int32(math.Round(h.Y * scaleY))
+		r := int32(math.Round((h.X + h.W) * scaleX))
+		b := int32(math.Round((h.Y + h.H) * scaleY))
+		if l < 0 {
+			l = 0
+		}
+		if t < 0 {
+			t = 0
+		}
+		if r > winW {
+			r = winW
+		}
+		if b > winH {
+			b = winH
+		}
+		if r-l <= 20 || b-t <= 20 {
+			continue
+		}
+		out = append(out, windowRect{left: l, top: t, right: r, bottom: b})
+	}
+	return out
+}
+
+// computeDockSlotMoveAction 比对槽位前后屏幕矩形，决定是否需要挪窗及是否涉及尺寸变化。
+// 仅位置变化时走 SWP_NOSIZE 异步平移，避免触发游戏引擎 Vulkan 交换链重建。
+func computeDockSlotMoveAction(prev, next windowRect, hasPrev bool) (needMove bool, sizeChanged bool) {
+	if hasPrev && prev == next {
+		return false, false
+	}
+	if hasPrev && (prev.right-prev.left) == (next.right-next.left) && (prev.bottom-prev.top) == (next.bottom-next.top) {
+		return true, false
+	}
+	return true, true
+}
+
+// buildDockZOrder 生成期望的容器组前序 Z 序：[leadGame(若可见), 其余可见游戏..., 容器底窗]。
+func buildDockZOrder(containerHwnd uintptr, visibleGames []uintptr, leadGame uintptr) []uintptr {
+	if containerHwnd == 0 {
+		return nil
+	}
+	out := make([]uintptr, 0, len(visibleGames)+1)
+	seen := make(map[uintptr]bool, len(visibleGames))
+	if leadGame != 0 {
+		for _, gh := range visibleGames {
+			if gh == leadGame && !seen[gh] {
+				out = append(out, gh)
+				seen[gh] = true
+				break
+			}
+		}
+	}
+	for _, gh := range visibleGames {
+		if gh != 0 && !seen[gh] {
+			out = append(out, gh)
+			seen[gh] = true
+		}
+	}
+	out = append(out, containerHwnd)
+	return out
+}
+
+// collapsedSlotRect 将折叠侧边栏中的游戏窗口矩形安全钳制在实心容器底窗内部，
+// 保持屏内渲染而不使用 -32000 离屏停放，由实心容器完全遮盖。
+func collapsedSlotRect(winRect, curGameRect windowRect) windowRect {
+	winW := winRect.right - winRect.left
+	winH := winRect.bottom - winRect.top
+	if winW <= 0 || winH <= 0 {
+		return winRect
+	}
+
+	gw := curGameRect.right - curGameRect.left
+	gh := curGameRect.bottom - curGameRect.top
+	if gw <= 20 || gh <= 20 {
+		gw = winW - 16
+		gh = winH - 16
+		if gw < 120 {
+			gw = winW
+		}
+		if gh < 68 {
+			gh = winH
+		}
+	}
+	maxW := winW - 16
+	maxH := winH - 16
+	if maxW < 120 {
+		maxW = winW
+	}
+	if maxH < 68 {
+		maxH = winH
+	}
+	if gw > maxW {
+		gw = maxW
+	}
+	if gh > maxH {
+		gh = maxH
+	}
+
+	x, y := curGameRect.left, curGameRect.top
+	if curGameRect.right <= curGameRect.left || curGameRect.bottom <= curGameRect.top ||
+		x < winRect.left || y < winRect.top || x+gw > winRect.right || y+gh > winRect.bottom {
+		x = winRect.left + (winW-gw)/2
+		y = winRect.top + (winH-gh)/2
+	}
+	return windowRect{left: x, top: y, right: x + gw, bottom: y + gh}
+}
+
+// dockZOrderMatches 判断实际 GW_HWNDNEXT 采样链是否已与期望顺序一致。
+func dockZOrderMatches(actualChain, expected []uintptr) bool {
+	if len(expected) <= 1 || len(actualChain) < len(expected) {
+		return false
+	}
+	for i := range expected {
+		if actualChain[i] != expected[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func safeDockDirName(id string) string {
+	var b strings.Builder
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		} else {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "default"
+	}
+	return b.String()
+}
+
+type dockAttachedSlot struct {
+	pid      uint32
+	hwnd     uintptr
+	localRc  windowRect // 相对容器左上角的物理像素矩形
+	screenRc windowRect // 上次下发的屏幕物理矩形（用于脏比对与防漂移回夹）
+	visible  bool       // true=吸附在容器上方；false=折叠态藏在容器正下方
+	stripped bool       // 已检查并剥离非客户区标题栏
+}
+
+type dockHostRuntime struct {
+	mu              sync.Mutex
+	hwnd            uintptr
+	wv              webview2.WebView
+	coverMode       bool
+	minimized       bool
+	dragBusy        bool
+	inInternalZSync atomic.Bool
+	slots           []dockAttachedSlot
+	byHwnd          map[uintptr]int
+	activeGame      uintptr
+	lastFocusedPID  uint32
+	lastWinX        int32
+	lastWinY        int32
+	lastWinW        int32
+	lastWinH        int32
+}
+
+var (
+	activeDockHostMu sync.Mutex
+	activeDockHost   *dockHostRuntime
+)
+
+func rectDriftExceeds(actual, target windowRect, tol int32) bool {
+	return abs32(actual.left-target.left) > tol ||
+		abs32(actual.top-target.top) > tol ||
+		abs32((actual.right-actual.left)-(target.right-target.left)) > tol ||
+		abs32((actual.bottom-actual.top)-(target.bottom-target.top)) > tol
+}
+
+func isTopmostWindow(h uintptr) bool {
+	if h == 0 {
+		return false
+	}
+	ex, _, _ := procGetWindowLongW.Call(h, gwlExStyle)
+	return ex&wsExTopmost != 0
+}
+
+func nonTopmostInsertAnchor(containerHwnd uintptr) uintptr {
+	cur := prevWindowOf(containerHwnd)
+	for steps := 0; cur != 0 && steps < 64; steps++ {
+		if !isTopmostWindow(cur) {
+			return cur
+		}
+		cur = prevWindowOf(cur)
+	}
+	return 0 // HWND_TOP
+}
+
+func visibleNextWindow(h uintptr) uintptr {
+	cur := h
+	for steps := 0; steps < 64; steps++ {
+		nxt, _, _ := procGetWindow.Call(cur, gwHwndNext)
+		if nxt == 0 {
+			return 0
+		}
+		if vis, _, _ := procIsWindowVisible.Call(nxt); vis != 0 {
+			return nxt
+		}
+		cur = nxt
+	}
+	return 0
+}
+
+func (rt *dockHostRuntime) visibleAndCollapsedListsLocked() (visible, collapsed []uintptr) {
+	visible = make([]uintptr, 0, len(rt.slots))
+	collapsed = make([]uintptr, 0, len(rt.slots))
+	for _, sl := range rt.slots {
+		if sl.hwnd == 0 || !frameAlive(sl.hwnd) {
+			continue
+		}
+		if sl.visible {
+			visible = append(visible, sl.hwnd)
+		} else {
+			collapsed = append(collapsed, sl.hwnd)
+		}
+	}
+	return visible, collapsed
+}
+
+func isGroupFrontmost(containerHwnd uintptr, visibleGames []uintptr) bool {
+	if len(visibleGames) == 0 {
+		return false
+	}
+	inVis := make(map[uintptr]bool, len(visibleGames)+1)
+	for _, gh := range visibleGames {
+		inVis[gh] = true
+	}
+	inVis[containerHwnd] = true
+
+	// 从最上层可见游戏窗往上追溯，若其上方没有其它非置顶可见窗口，则整组已在最前。
+	top := visibleGames[0]
+	for _, gh := range visibleGames {
+		// 找整组最靠前的窗口作为参考点
+		cur := prevWindowOf(gh)
+		foundAbove := false
+		for steps := 0; cur != 0 && steps < 32; steps++ {
+			if inVis[cur] {
+				foundAbove = true
+				break
+			}
+			cur = prevWindowOf(cur)
+		}
+		if !foundAbove {
+			top = gh
+			break
+		}
+	}
+	cur := prevWindowOf(top)
+	for steps := 0; cur != 0 && steps < 32; steps++ {
+		if !inVis[cur] {
+			if vis, _, _ := procIsWindowVisible.Call(cur); vis != 0 && !isTopmostWindow(cur) {
+				if r, ok := getWindowRect(cur); ok && (r.right-r.left) > 1 && (r.bottom-r.top) > 1 {
+					return false
+				}
+			}
+		}
+		cur = prevWindowOf(cur)
+	}
+	return true
+}
+
+func checkZOrderChainAligned(expected []uintptr) bool {
+	if len(expected) <= 1 {
+		return true
+	}
+	chain := make([]uintptr, 0, len(expected))
+	cur := expected[0]
+	chain = append(chain, cur)
+	for i := 1; i < len(expected); i++ {
+		nxt := visibleNextWindow(cur)
+		if nxt == 0 {
+			return false
+		}
+		chain = append(chain, nxt)
+		cur = nxt
+	}
+	return dockZOrderMatches(chain, expected)
+}
+
+func (rt *dockHostRuntime) syncAttachedZOrder(leadGame uintptr, fromForeground bool) {
+	rt.mu.Lock()
+	hwnd := rt.hwnd
+	cover := rt.coverMode
+	minimized := rt.minimized
+	if hwnd == 0 || cover || minimized {
+		rt.mu.Unlock()
+		return
+	}
+	vis, col := rt.visibleAndCollapsedListsLocked()
+	if leadGame == 0 {
+		leadGame = rt.activeGame
+	}
+	rt.mu.Unlock()
+
+	expectedFront := buildDockZOrder(hwnd, vis, leadGame)
+	if len(expectedFront) == 0 {
+		return
+	}
+	fullExpected := make([]uintptr, 0, len(expectedFront)+len(col))
+	fullExpected = append(fullExpected, expectedFront...)
+	fullExpected = append(fullExpected, col...)
+
+	if checkZOrderChainAligned(fullExpected) {
+		return
+	}
+
+	visOrdered := expectedFront[:len(expectedFront)-1]
+	rt.inInternalZSync.Store(true)
+	defer rt.inInternalZSync.Store(false)
+
+	if fromForeground && leadGame != 0 {
+		// 路径 A：leadGame 刚成为前台且已位于 Z 序最前；把容器同步放到 leadGame 正下方，
+		// 其余可见游戏按逆序以 leadGame 为固定锚点异步插入（落在 leadGame 与容器之间）。
+		_, _, _ = procSetWindowPos.Call(hwnd, leadGame, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+		for i := len(visOrdered) - 1; i >= 0; i-- {
+			gh := visOrdered[i]
+			if gh != leadGame {
+				_, _, _ = procSetWindowPos.Call(gh, leadGame, 0, 0, 0, 0, dockSwpAsyncZOnly)
+			}
+		}
+	} else {
+		// 路径 B：以容器 hwnd 为基准，绝不把 hwnd 插到异步游戏窗后面；
+		// 从容器上方的稳定锚点起，按逆序把所有可见游戏全部插在 anchor 与 hwnd 之间。
+		anchor := nonTopmostInsertAnchor(hwnd)
+		for i := len(visOrdered) - 1; i >= 0; i-- {
+			_, _, _ = procSetWindowPos.Call(visOrdered[i], anchor, 0, 0, 0, 0, dockSwpAsyncZOnly)
+		}
+	}
+
+	for i := len(col) - 1; i >= 0; i-- {
+		_, _, _ = procSetWindowPos.Call(col[i], hwnd, 0, 0, 0, 0, dockSwpAsyncZOnly)
+	}
+}
+
+func (rt *dockHostRuntime) setCoverMode(active bool, notifyJS bool) {
+	rt.mu.Lock()
+	changed := rt.coverMode != active
+	rt.coverMode = active
+	hwnd := rt.hwnd
+	wv := rt.wv
+	activeGame := rt.activeGame
+	rt.mu.Unlock()
+
+	if hwnd == 0 {
+		return
+	}
+	if active {
+		if changed {
+			// Cover Mode：仅本进程 1 次本地 SetWindowPos 将实心容器盖到最前，0 跨进程调用。
+			anchor := nonTopmostInsertAnchor(hwnd)
+			rt.inInternalZSync.Store(true)
+			_, _, _ = procSetWindowPos.Call(hwnd, anchor, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+			rt.inInternalZSync.Store(false)
+		}
+	} else {
+		rt.syncAttachedZOrder(activeGame, false)
+	}
+	if notifyJS && wv != nil {
+		flag := "false"
+		if active {
+			flag = "true"
+		}
+		wv.Dispatch(func() {
+			wv.Eval("window.__dockSetNativeMotion && window.__dockSetNativeMotion(" + flag + ")")
+		})
+	}
+}
+
+// releaseAllTracked 容器关闭或宿主退出时，确保不会留下因容器最小化而被最小化的游戏窗。
+func (rt *dockHostRuntime) releaseAllTracked() {
+	rt.mu.Lock()
+	minimized := rt.minimized
+	hwnds := make([]uintptr, 0, len(rt.slots))
+	for _, sl := range rt.slots {
+		if sl.hwnd != 0 {
+			hwnds = append(hwnds, sl.hwnd)
+		}
+	}
+	rt.mu.Unlock()
+
+	if !minimized {
+		return
+	}
+	for _, gh := range hwnds {
+		if frameAlive(gh) && isIconic(gh) {
+			wallShowWindowAsync.Call(gh, swRestore)
+		}
+	}
+}
+
+func (rt *dockHostRuntime) syncSlots(payloadJSON string) {
+	var p dockSyncPayload
+	if err := json.Unmarshal([]byte(payloadJSON), &p); err != nil {
+		return
+	}
+
+	rt.mu.Lock()
+	hwnd := rt.hwnd
+	minimized := rt.minimized
+	cover := rt.coverMode
+	activeGame := rt.activeGame
+	oldSlots := make(map[uintptr]dockAttachedSlot, len(rt.slots))
+	for _, sl := range rt.slots {
+		oldSlots[sl.hwnd] = sl
+	}
+	rt.mu.Unlock()
+
+	if hwnd == 0 || p.CssW < 100 || p.CssH < 100 {
+		return
+	}
+	// 优先以客户区物理坐标 (ClientToScreen + GetClientRect) 对齐 WebView2 的 innerWidth/innerHeight，
+	// 避免无边框/DWM 阴影或异步切换导致 GetWindowRect 与实际 WebView2 客户区产生像素偏差。
+	var wr windowRect
+	var cr windowRect
+	var origin point
+	if r1, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); r1 != 0 && cr.right > cr.left && cr.bottom > cr.top {
+		if r2, _, _ := procClientToScreen.Call(hwnd, uintptr(unsafe.Pointer(&origin))); r2 != 0 {
+			wr = windowRect{
+				left:   origin.X,
+				top:    origin.Y,
+				right:  origin.X + cr.right,
+				bottom: origin.Y + cr.bottom,
+			}
+		}
+	}
+	if wr.right <= wr.left || wr.bottom <= wr.top {
+		var ok bool
+		wr, ok = getWindowRect(hwnd)
+		if !ok {
+			return
+		}
+	}
+	winW, winH := wr.right-wr.left, wr.bottom-wr.top
+	if winW <= 0 || winH <= 0 {
+		return
+	}
+
+	type resolvedSlot struct {
+		hwnd uintptr
+		pid  uint32
+		hole DockHoleCSS
+		vis  bool
+		prev dockAttachedSlot
+		hasP bool
+	}
+	resolved := make([]resolvedSlot, 0, len(p.Slots))
+	visHolesCSS := make([]DockHoleCSS, 0, len(p.Slots))
+	visIdx := make([]int, 0, len(p.Slots))
+
+	for _, sl := range p.Slots {
+		gh := uintptr(sl.HWND)
+		if gh == 0 || !WindowUsableForDock(gh, sl.PID) {
+			gh = MainWindowOfPID(sl.PID)
+		}
+		if gh == 0 || !frameAlive(gh) {
+			continue
+		}
+		prev, hasP := oldSlots[gh]
+		if !hasP {
+			// 首次纳管时复核一次最大主窗口，避免把 MPAY_LOGIN_NOTICE 模态框误当成游戏主窗。
+			if mainH := MainWindowOfPID(sl.PID); mainH != 0 && mainH != gh && WindowUsableForDock(mainH, sl.PID) {
+				gh = mainH
+				prev, hasP = oldSlots[gh]
+			}
+		}
+		rs := resolvedSlot{
+			hwnd: gh,
+			pid:  sl.PID,
+			hole: DockHoleCSS{X: sl.X, Y: sl.Y, W: sl.W, H: sl.H},
+			vis:  sl.Visible && sl.W > 20 && sl.H > 20,
+			prev: prev,
+			hasP: hasP,
+		}
+		idx := len(resolved)
+		resolved = append(resolved, rs)
+		if rs.vis {
+			visHolesCSS = append(visHolesCSS, rs.hole)
+			visIdx = append(visIdx, idx)
+		}
+	}
+
+	physHoles := computeDockHolesPhysical(winW, winH, p.CssW, p.CssH, visHolesCSS)
+	visHoleByIdx := make(map[int]windowRect, len(physHoles))
+	for i, hole := range physHoles {
+		if i < len(visIdx) {
+			visHoleByIdx[visIdx[i]] = hole
+		}
+	}
+
+	newSlots := make([]dockAttachedSlot, 0, len(resolved))
+	newByHwnd := make(map[uintptr]int, len(resolved))
+
+	for i, rs := range resolved {
+		stripped := rs.hasP && rs.prev.stripped
+		if !stripped {
+			if hasNonClientFrame(rs.hwnd) {
+				forceFullscreenStyle(rs.hwnd)
+			}
+			stripped = true
+		}
+
+		hole, hasHole := visHoleByIdx[i]
+		if rs.vis && hasHole && (hole.right-hole.left) > 20 && (hole.bottom-hole.top) > 20 {
+			targetScreen := windowRect{
+				left:   wr.left + hole.left,
+				top:    wr.top + hole.top,
+				right:  wr.left + hole.right,
+				bottom: wr.top + hole.bottom,
+			}
+			if !minimized {
+				if isIconic(rs.hwnd) {
+					wallShowWindowAsync.Call(rs.hwnd, swRestore)
+				}
+				needMove, sizeChanged := computeDockSlotMoveAction(rs.prev.screenRc, targetScreen, rs.hasP && rs.prev.visible)
+				gw := targetScreen.right - targetScreen.left
+				gh := targetScreen.bottom - targetScreen.top
+				if needMove {
+					if sizeChanged {
+						_, _, _ = procSetWindowPos.Call(rs.hwnd, 0, uintptr(targetScreen.left), uintptr(targetScreen.top), uintptr(gw), uintptr(gh), dockSwpAsyncResize)
+					} else {
+						_, _, _ = procSetWindowPos.Call(rs.hwnd, 0, uintptr(targetScreen.left), uintptr(targetScreen.top), 0, 0, dockSwpAsyncMoveOnly)
+					}
+				} else if cur, okG := getWindowRect(rs.hwnd); okG && rectDriftExceeds(cur, targetScreen, 4) {
+					// 若游戏引擎自弹回默认尺寸，异步吸回目标吸附矩形
+					_, _, _ = procSetWindowPos.Call(rs.hwnd, 0, uintptr(targetScreen.left), uintptr(targetScreen.top), uintptr(gw), uintptr(gh), dockSwpAsyncResize)
+				}
+			}
+			newByHwnd[rs.hwnd] = len(newSlots)
+			newSlots = append(newSlots, dockAttachedSlot{
+				pid:      rs.pid,
+				hwnd:     rs.hwnd,
+				localRc:  hole,
+				screenRc: targetScreen,
+				visible:  true,
+				stripped: stripped,
+			})
+			continue
+		}
+
+		// 折叠或隐藏槽位：不踢去 -32000，钳制在实心容器背后保持渲染
+		curRect := rs.prev.screenRc
+		if gRect, okG := getWindowRect(rs.hwnd); okG {
+			curRect = gRect
+		}
+		targetCol := collapsedSlotRect(wr, curRect)
+		if !minimized {
+			needMove, sizeChanged := computeDockSlotMoveAction(rs.prev.screenRc, targetCol, rs.hasP && !rs.prev.visible)
+			if needMove || !rs.hasP || rs.prev.visible {
+				gw := targetCol.right - targetCol.left
+				gh := targetCol.bottom - targetCol.top
+				if sizeChanged || !rs.hasP {
+					_, _, _ = procSetWindowPos.Call(rs.hwnd, 0, uintptr(targetCol.left), uintptr(targetCol.top), uintptr(gw), uintptr(gh), dockSwpAsyncResize)
+				} else {
+					_, _, _ = procSetWindowPos.Call(rs.hwnd, 0, uintptr(targetCol.left), uintptr(targetCol.top), 0, 0, dockSwpAsyncMoveOnly)
+				}
+			}
+		}
+		newByHwnd[rs.hwnd] = len(newSlots)
+		newSlots = append(newSlots, dockAttachedSlot{
+			pid:      rs.pid,
+			hwnd:     rs.hwnd,
+			localRc:  windowRect{left: targetCol.left - wr.left, top: targetCol.top - wr.top, right: targetCol.right - wr.left, bottom: targetCol.bottom - wr.top},
+			screenRc: targetCol,
+			visible:  false,
+			stripped: stripped,
+		})
+	}
+
+	rt.mu.Lock()
+	rt.slots = newSlots
+	rt.byHwnd = newByHwnd
+	rt.lastWinX = wr.left
+	rt.lastWinY = wr.top
+	rt.lastWinW = winW
+	rt.lastWinH = winH
+	rt.mu.Unlock()
+
+	if !cover && !minimized {
+		rt.syncAttachedZOrder(activeGame, false)
+	}
+}
+
+// panAttachedGames 仅平移所有已吸附和折叠的游戏窗口（SWP_NOSIZE | SWP_ASYNCWINDOWPOS），不触发缩放重绘。
+func (rt *dockHostRuntime) panAttachedGames(newWinX, newWinY int32) {
+	rt.mu.Lock()
+	if len(rt.slots) == 0 || rt.minimized {
+		rt.lastWinX = newWinX
+		rt.lastWinY = newWinY
+		rt.mu.Unlock()
+		return
+	}
+	dx := newWinX - rt.lastWinX
+	dy := newWinY - rt.lastWinY
+	if dx == 0 && dy == 0 {
+		rt.mu.Unlock()
+		return
+	}
+	type panItem struct {
+		hwnd uintptr
+		x    int32
+		y    int32
+	}
+	items := make([]panItem, 0, len(rt.slots))
+	winW, winH := rt.lastWinW, rt.lastWinH
+	for i := range rt.slots {
+		sl := &rt.slots[i]
+		if sl.hwnd == 0 {
+			continue
+		}
+		var tx, ty int32
+		if sl.visible {
+			tx = newWinX + sl.localRc.left
+			ty = newWinY + sl.localRc.top
+		} else {
+			colRc := collapsedSlotRect(
+				windowRect{left: newWinX, top: newWinY, right: newWinX + winW, bottom: newWinY + winH},
+				windowRect{left: sl.screenRc.left + dx, top: sl.screenRc.top + dy, right: sl.screenRc.right + dx, bottom: sl.screenRc.bottom + dy},
+			)
+			tx, ty = colRc.left, colRc.top
+			sl.localRc = windowRect{
+				left: tx - newWinX, top: ty - newWinY,
+				right: tx - newWinX + (colRc.right - colRc.left), bottom: ty - newWinY + (colRc.bottom - colRc.top),
+			}
+		}
+		w := sl.screenRc.right - sl.screenRc.left
+		h := sl.screenRc.bottom - sl.screenRc.top
+		sl.screenRc = windowRect{left: tx, top: ty, right: tx + w, bottom: ty + h}
+		items = append(items, panItem{hwnd: sl.hwnd, x: tx, y: ty})
+	}
+	rt.lastWinX = newWinX
+	rt.lastWinY = newWinY
+	rt.mu.Unlock()
+
+	for _, it := range items {
+		if frameAlive(it.hwnd) {
+			_, _, _ = procSetWindowPos.Call(it.hwnd, 0, uintptr(it.x), uintptr(it.y), 0, 0, dockSwpAsyncMoveOnly)
+		}
+	}
+}
+
+func (rt *dockHostRuntime) startDrag() {
+	rt.mu.Lock()
+	if rt.dragBusy || rt.hwnd == 0 {
+		rt.mu.Unlock()
+		return
+	}
+	rt.dragBusy = true
+	h := rt.hwnd
+	wv := rt.wv
+	rt.mu.Unlock()
+
+	go func() {
+		restoredFromZoom := false
+		defer func() {
+			rt.mu.Lock()
+			rt.dragBusy = false
+			activeGame := rt.activeGame
+			rt.mu.Unlock()
+
+			rt.syncAttachedZOrder(activeGame, false)
+			if restoredFromZoom && wv != nil {
+				wv.Dispatch(func() {
+					wv.Eval("window.__dockOnDragEnd && window.__dockOnDragEnd()")
+				})
+			}
+		}()
+
+		if z, _, _ := procIsZoomed.Call(h); z != 0 {
+			restoredFromZoom = true
+			procShowWindow.Call(h, swRestore)
+			time.Sleep(40 * time.Millisecond)
+		}
+		var pt point
+		if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+			return
+		}
+		var wr windowRect
+		if r, _, _ := procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&wr))); r == 0 {
+			return
+		}
+		dx, dy := pt.X-wr.left, pt.Y-wr.top
+		lastX, lastY := wr.left, wr.top
+
+		for {
+			time.Sleep(7 * time.Millisecond)
+			if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8000 == 0 {
+				return
+			}
+			if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+				return
+			}
+			nx, ny := pt.X-dx, pt.Y-dy
+			if nx == lastX && ny == lastY {
+				continue
+			}
+			procSetWindowPos.Call(h, 0, uintptr(nx), uintptr(ny), 0, 0, swpNoSize|swpNoZOrder|swpNoActivate)
+			rt.panAttachedGames(nx, ny)
+			lastX, lastY = nx, ny
+		}
+	}()
+}
+
+var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, idSubclass, refData uintptr) uintptr {
+	activeDockHostMu.Lock()
+	rt := activeDockHost
+	activeDockHostMu.Unlock()
+
+	if rt != nil && rt.hwnd == hwnd {
+		switch msg {
+		case wmDockWindowPosChanging:
+			if lparam != 0 {
+				wp := (*frameWindowPos)(unsafe.Pointer(lparam))
+				if wp.flags&swpNoZOrder == 0 && wp.hwndInsertAfter == 0 {
+					rt.mu.Lock()
+					cover := rt.coverMode
+					minimized := rt.minimized
+					vis, _ := rt.visibleAndCollapsedListsLocked()
+					rt.mu.Unlock()
+					if !cover && !minimized && len(vis) > 0 && isGroupFrontmost(hwnd, vis) {
+						wp.hwndInsertAfter = vis[len(vis)-1]
+					}
+				}
+			}
+		case wmDockWindowPosChanged:
+			if lparam != 0 && !rt.inInternalZSync.Load() {
+				wp := (*frameWindowPos)(unsafe.Pointer(lparam))
+				rt.mu.Lock()
+				dragBusy := rt.dragBusy
+				cover := rt.coverMode
+				minimized := rt.minimized
+				prevX, prevY := rt.lastWinX, rt.lastWinY
+				prevW, prevH := rt.lastWinW, rt.lastWinH
+				activeGame := rt.activeGame
+				rt.mu.Unlock()
+
+				if !dragBusy && !cover && !minimized {
+					moved := wp.flags&swpNoMove == 0 && (wp.x != prevX || wp.y != prevY)
+					sameSize := wp.flags&swpNoSize != 0 || (wp.cx == prevW && wp.cy == prevH)
+					if moved && sameSize {
+						rt.panAttachedGames(wp.x, wp.y)
+					}
+					if wp.flags&swpNoZOrder == 0 {
+						rt.syncAttachedZOrder(activeGame, false)
+					}
+				}
+			}
+		case wmFrameEnterSizeMove:
+			rt.setCoverMode(true, true)
+		case wmFrameExitSizeMove:
+			rt.setCoverMode(false, true)
+		case wmSizeWin:
+			if wparam == sizeMinimized {
+				rt.mu.Lock()
+				rt.minimized = true
+				hwnds := make([]uintptr, 0, len(rt.slots))
+				for _, sl := range rt.slots {
+					if sl.hwnd != 0 {
+						hwnds = append(hwnds, sl.hwnd)
+					}
+				}
+				rt.mu.Unlock()
+				for _, gh := range hwnds {
+					if frameAlive(gh) {
+						wallShowWindowAsync.Call(gh, wallSwShowMinNoActive)
+					}
+				}
+			} else {
+				rt.mu.Lock()
+				wasMin := rt.minimized
+				rt.minimized = false
+				hwnds := make([]uintptr, 0, len(rt.slots))
+				for _, sl := range rt.slots {
+					if sl.hwnd != 0 {
+						hwnds = append(hwnds, sl.hwnd)
+					}
+				}
+				wv := rt.wv
+				rt.mu.Unlock()
+				if wasMin {
+					for _, gh := range hwnds {
+						if frameAlive(gh) && isIconic(gh) {
+							wallShowWindowAsync.Call(gh, swRestore)
+						}
+					}
+					if wv != nil {
+						wv.Dispatch(func() {
+							wv.Eval("window.__dockOnNativeRestore && window.__dockOnNativeRestore()")
+						})
+					}
+				}
+			}
+		case wmDestroyMsg:
+			rt.releaseAllTracked()
+		}
+	}
+	r, _, _ := procDefSubclassProc.Call(hwnd, msg, wparam, lparam)
+	return r
+})
+
+var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, _idChild, _thread, _time uintptr) uintptr {
+	if event != EvSystemForeground || idObject != objidWindow || fgHwnd == 0 {
+		return 0
+	}
+	activeDockHostMu.Lock()
+	rt := activeDockHost
+	activeDockHostMu.Unlock()
+	if rt == nil {
+		return 0
+	}
+
+	rt.mu.Lock()
+	idx, ok := rt.byHwnd[fgHwnd]
+	if !ok || idx < 0 || idx >= len(rt.slots) {
+		rt.mu.Unlock()
+		return 0
+	}
+	sl := rt.slots[idx]
+	cover := rt.coverMode
+	minimized := rt.minimized
+	hwnd := rt.hwnd
+	wv := rt.wv
+	lastFocused := rt.lastFocusedPID
+	rt.activeGame = fgHwnd
+	if sl.pid != 0 {
+		rt.lastFocusedPID = sl.pid
+	}
+	rt.coverMode = false
+	rt.mu.Unlock()
+
+	if minimized || hwnd == 0 {
+		return 0
+	}
+	if cover && wv != nil {
+		wv.Dispatch(func() {
+			wv.Eval("window.__dockCloseMenus && window.__dockCloseMenus()")
+		})
+	}
+	if sl.visible {
+		if cur, okG := getWindowRect(fgHwnd); okG && rectDriftExceeds(cur, sl.screenRc, 4) {
+			gw := sl.screenRc.right - sl.screenRc.left
+			gh := sl.screenRc.bottom - sl.screenRc.top
+			if gw > 20 && gh > 20 {
+				_, _, _ = procSetWindowPos.Call(fgHwnd, 0, uintptr(sl.screenRc.left), uintptr(sl.screenRc.top), uintptr(gw), uintptr(gh), dockSwpAsyncResize)
+			}
+		}
+	}
+	rt.syncAttachedZOrder(fgHwnd, true)
+	if wv != nil && sl.pid != 0 && sl.pid != lastFocused {
+		wv.Dispatch(func() {
+			wv.Eval("window.__dockOnGameFocused && window.__dockOnGameFocused(" + formatUint32(sl.pid) + ")")
+		})
+	}
+	return 0
+})
+
+func formatUint32(v uint32) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
+}
+
+// OpenDockWebView 以独立进程运行单个 IDEA 式 WebView2 完整实心容器窗口。
+func OpenDockWebView(opts DockWebViewOptions) error {
+	if opts.URL == "" {
+		return errors.New("OpenDockWebView 缺少 URL")
+	}
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	_, _ = enterPhysicalPixels()
+
+	w, h := opts.W, opts.H
+	if w < 480 {
+		w = 1280
+	}
+	if h < 320 {
+		h = 760
+	}
+	title := opts.Title
+	if title == "" {
+		title = "游戏容器"
+	}
+
+	rt := &dockHostRuntime{
+		byHwnd: map[uintptr]int{},
+	}
+	activeDockHostMu.Lock()
+	activeDockHost = rt
+	activeDockHostMu.Unlock()
+	defer func() {
+		rt.releaseAllTracked()
+		activeDockHostMu.Lock()
+		if activeDockHost == rt {
+			activeDockHost = nil
+		}
+		activeDockHostMu.Unlock()
+	}()
+
+	// 父进程退出看护：主界面关闭或崩溃时恢复最小化游戏并退出，绝不残留孤儿进程。
+	if ppid := os.Getppid(); ppid > 0 {
+		go func(parentPID int) {
+			if ph, err := windows.OpenProcess(windows.SYNCHRONIZE, false, uint32(parentPID)); err == nil {
+				defer windows.CloseHandle(ph)
+				_, _ = windows.WaitForSingleObject(ph, windows.INFINITE)
+				rt.releaseAllTracked()
+				os.Exit(0)
+			}
+		}(ppid)
+	}
+
+	dataPath := filepath.Join(filepath.Clean(opts.DataRoot), "webview-dock", safeDockDirName(opts.DockID))
+	wv := webview2.NewWithOptions(webview2.WebViewOptions{
+		Debug:     false,
+		DataPath:  dataPath,
+		AutoFocus: true,
+		WindowOptions: webview2.WindowOptions{
+			Title:  title,
+			Width:  uint(w),
+			Height: uint(h),
+			Center: false,
+		},
+	})
+	if wv == nil {
+		return errors.New("创建 WebView2 容器窗口失败")
+	}
+	defer wv.Destroy()
+
+	hwnd := uintptr(wv.Window())
+	rt.mu.Lock()
+	rt.hwnd = hwnd
+	rt.wv = wv
+	rt.lastWinX = int32(opts.X)
+	rt.lastWinY = int32(opts.Y)
+	rt.lastWinW = int32(w)
+	rt.lastWinH = int32(h)
+	rt.mu.Unlock()
+
+	applyDarkFrame(hwnd)
+	MakeBorderless(hwnd)
+	// 强制显式显示并精准落位，避免 STARTUPINFO 或初始样式导致窗口隐身或 WebView2 视口未对齐无边框客户区。
+	procShowWindow.Call(hwnd, dockSwShow)
+	procSetWindowPos.Call(hwnd, 0, uintptr(int32(opts.X)), uintptr(int32(opts.Y)), uintptr(int32(w)), uintptr(int32(h)), swpShowWindow)
+	var cr windowRect
+	if ret, _, _ := procGetClientRect.Call(hwnd, uintptr(unsafe.Pointer(&cr))); ret != 0 && cr.right > 0 && cr.bottom > 0 {
+		lp := uintptr(uint32(cr.right)&0xFFFF | uint32(cr.bottom)<<16)
+		procPostMessageW.Call(hwnd, wmSizeWin, 0 /*SIZE_RESTORED*/, lp)
+	}
+	// 严禁给 WebView2 设 WM_SETICON（会导致 2~3 秒后静默崩溃），图标由内嵌 rsrc.syso 提供。
+	procSetWindowSubclass.Call(hwnd, dockHostSubclassCb, dockSubclassID, 0)
+
+	fgHook, _, _ := procSetWinEventHook.Call(EvSystemForeground, EvSystemForeground, 0, dockHostFgHookCb, 0, 0, 0)
+	if fgHook != 0 {
+		defer procUnhookWinEvent.Call(fgHook)
+	}
+
+	_ = wv.Bind("__dockStartDrag", func() {
+		rt.startDrag()
+	})
+	_ = wv.Bind("__dockSetCover", func(active bool) {
+		rt.setCoverMode(active, false)
+	})
+	_ = wv.Bind("__dockSetMotion", func(active bool) {
+		rt.setCoverMode(active, false)
+	})
+	_ = wv.Bind("__dockSyncSlots", func(payloadJSON string) {
+		rt.syncSlots(payloadJSON)
+	})
+	_ = wv.Bind("__dockFocusGame", func(pid uint32) {
+		rt.mu.Lock()
+		var target uintptr
+		for _, sl := range rt.slots {
+			if sl.pid == pid {
+				target = sl.hwnd
+				break
+			}
+		}
+		rt.mu.Unlock()
+		if target == 0 || !frameAlive(target) {
+			target = MainWindowOfPID(pid)
+		}
+		if target == 0 || !frameAlive(target) {
+			return
+		}
+		dockProcSetForeground.Call(target)
+	})
+	_ = wv.Bind("__dockControl", func(action string) {
+		switch action {
+		case "min":
+			rt.mu.Lock()
+			rt.minimized = true
+			hwnds := make([]uintptr, 0, len(rt.slots))
+			for _, sl := range rt.slots {
+				if sl.hwnd != 0 {
+					hwnds = append(hwnds, sl.hwnd)
+				}
+			}
+			rt.mu.Unlock()
+			for _, gh := range hwnds {
+				if frameAlive(gh) {
+					wallShowWindowAsync.Call(gh, wallSwShowMinNoActive)
+				}
+			}
+			procShowWindow.Call(hwnd, swMinimize)
+		case "max":
+			if z, _, _ := procIsZoomed.Call(hwnd); z != 0 {
+				procShowWindow.Call(hwnd, swRestore)
+			} else {
+				procShowWindow.Call(hwnd, swMaximize)
+			}
+		case "close":
+			rt.releaseAllTracked()
+			procPostMessageW.Call(hwnd, wmClose, 0, 0)
+		}
+	})
+
+	wv.Navigate(opts.URL)
+	wv.Run()
+	return nil
+}

@@ -84,6 +84,15 @@ func main() {
 	uilessFake := flag.Bool("uiless-fake-api", false, "把服务地址指到本地假服务器，看 DLL 发什么")
 	uilessPlatform := flag.String("uiless-platform", "", "ticket 模式登录成功后，顺手调 SetUserPlatform（ad / ios / hm）")
 	loginTimeout := flag.Int("timeout", 0, "登录窗等待秒数（0 = 默认 5 分钟）")
+	dockWindow := flag.Bool("dock-window", false, "以独立 WebView2 单页游戏容器子进程运行")
+	dockID := flag.String("dock-id", "", "容器子进程 id")
+	dockURL := flag.String("dock-url", "", "容器页面 URL")
+	dockTitle := flag.String("dock-title", "游戏容器", "容器窗口标题")
+	dockX := flag.Int("dock-x", 80, "容器窗口 X")
+	dockY := flag.Int("dock-y", 60, "容器窗口 Y")
+	dockW := flag.Int("dock-w", 1280, "容器窗口宽")
+	dockH := flag.Int("dock-h", 760, "容器窗口高")
+	dockData := flag.String("dock-data", "", "容器 WebView2 数据根目录")
 	flag.Parse()
 
 	// 定时探测模式：不开界面、不弹窗，测完就退出
@@ -151,6 +160,22 @@ func main() {
 	}
 	if *mpaylogin {
 		runMpayLogin(*skyDir, *skin, *game, *out, *logPath, *centerX, *centerY, *dataPath, *noLogout, *qrOnly, time.Duration(*loginTimeout)*time.Second)
+		return
+	}
+	if *dockWindow {
+		if err := win.OpenDockWebView(win.DockWebViewOptions{
+			DockID:   *dockID,
+			URL:      *dockURL,
+			Title:    *dockTitle,
+			X:        *dockX,
+			Y:        *dockY,
+			W:        *dockW,
+			H:        *dockH,
+			DataRoot: *dockData,
+		}); err != nil {
+			fmt.Fprintln(os.Stderr, "容器窗口失败:", err)
+			os.Exit(1)
+		}
 		return
 	}
 

@@ -221,6 +221,12 @@ func arrangeWhenReady(cols, rows, w, h int, mode string) {
 			StillValid: func() bool { return groupLaunchGeneration.Load() == generation },
 			Alive:      arrangeAliveFn,
 			OnPlaced: func(slot int, cell win.ClientCell, hwnd uintptr, placed int) {
+				// 每个窗口一落位就贴合套框：等整批排完再套，中间这段时间
+				// 先到位的窗口是"带系统标题栏的裸窗"，用户会看到一波跳变；
+				// 而且框要按游戏窗的最终矩形算外框，越早套越不会错位。
+				if win.FramesEnabledNow() {
+					arrangeWrapFramesFn([]uint32{cell.PID})
+				}
 				if placed >= 1 {
 					openEarlyWall()
 				}

@@ -449,7 +449,20 @@ func forceFullscreenStyle(h uintptr) {
 	next := (style &^ (wsCaption | wsThickFrame | wsSysMenu)) | wsPopup
 	_, _, _ = procSetWindowLongPtrW.Call(h, gwlStyle, next)
 	_, _, _ = procSetWindowPos.Call(h, 0, 0, 0, 0, 0,
-		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
+		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpNoSendChanging|swpFrameChanged)
+}
+
+// StripWindowFrames 直接剥离指定客户端主窗的非客户区标题栏与边框，不创建单窗容器框。
+func StripWindowFrames(pids []uint32) {
+	for _, pid := range pids {
+		if pid == 0 {
+			continue
+		}
+		h := MainWindowOfPID(pid)
+		if h != 0 && hasNonClientFrame(h) {
+			forceFullscreenStyle(h)
+		}
+	}
 }
 
 // getWindowRect 读窗口矩形。
@@ -1346,10 +1359,17 @@ func progressivePlaceWithLayers(cells []ClientCell, plan []windowRect, wa window
 			// 都不会触发——结果就是"全屏窗口被缩小成格子，但没有标题栏"。
 			// 判据也换成 hasNonClientFrame（眼睛能不能看到边框），而不是
 			// 盖不盖满屏：看着像全屏的无边框窗口才是要处理的那种。
-			if !st[i].done && unfullscreen && !hasNonClientFrame(h) {
-				exitFullscreen(h)
-				if h2 := MainWindowOfPID(c.PID); h2 != 0 {
-					h = h2
+			if !st[i].done && unfullscreen {
+				needStyleFix := !hasNonClientFrame(h)
+				if framesEnabledNow() {
+					// 容器边框开启时反过来：带标题栏的才需要去边框（由框接管手势）
+					needStyleFix = hasNonClientFrame(h)
+				}
+				if needStyleFix {
+					exitFullscreen(h)
+					if h2 := MainWindowOfPID(c.PID); h2 != 0 {
+						h = h2
+					}
 				}
 			}
 			st[i].r = placeWindow(h, plan[i], wa)

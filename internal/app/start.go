@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	"skylogin/internal/fever"
 	"skylogin/internal/mpay"
 	"skylogin/internal/profile"
+	"skylogin/internal/web"
 	"skylogin/internal/win"
 )
 
@@ -493,30 +495,201 @@ func rollAfterMultiLaunch(list []Account) {
 	}()
 }
 
-// launchManyLayout 多开。display = "fullscreen" 预写全屏、不做窗口排列，
-// 窗口出来后自动开监控墙；"cascade" 窗口级联堆叠（文件窗式错开）；
-// 其余（"tile"/空）窗口模式 + 渐进式网格平铺，cols/rows 生效；
-// w/h > 0 为自定义窗口尺寸（0 = 铺满格子 / 引擎最小尺寸）。
+// multiLaunchPlan 一次多开的内部计划：多开弹窗的全部参数都收在这里，
+// 执行路径（传统网格 / 自由小窗）只读它，函数签名就不会越加越长。
+type multiLaunchPlan struct {
+	ids                      []string
+	cols, rows, w, h         int
+	display, ovMode          string
+	ovFps                    int
+	free                     bool
+	templateID, composeDSL   string
+	primaryAspect, auxAspect string
+	autoSwapFocus            bool
+	primaryKeys              []string
+}
+
+// launchManyLayout 多开（旧签名入口，行为与历史版本一致）。
+// display = "fullscreen" 预写全屏、不做窗口排列，窗口出来后自动开监控墙；
+// "cascade" 窗口级联堆叠（文件窗式错开）；其余（"tile"/空）窗口模式 + 渐进式
+// 网格平铺，cols/rows 生效；w/h > 0 为自定义窗口尺寸（0 = 铺满格子 / 引擎最小尺寸）。
 func launchManyLayout(ids []string, cols, rows, w, h int, display string, ovMode string, ovFps int) (string, error) {
-	fullscreen := display == "fullscreen"
+	return launchManyPlan(multiLaunchPlan{
+		ids: ids, cols: cols, rows: rows, w: w, h: h,
+		display: display, ovMode: ovMode, ovFps: ovFps,
+	})
+}
+
+// launchManyOptions 是 /api/launch-multi 的正式入口：windowMode = "free" 走
+// 自由小窗（Compose 求解 + 主位轮换），其余沿用传统网格，行为不变。
+func launchManyOptions(o web.MultiLaunchOptions) (string, error) {
+	free := strings.EqualFold(strings.TrimSpace(o.WindowMode), "free")
+	p := multiLaunchPlan{
+		ids: o.IDs, cols: o.Cols, rows: o.Rows, w: o.W, h: o.H,
+		display: o.Display, ovMode: o.QualityMode, ovFps: o.QualityFps,
+		free:          free,
+		templateID:    o.TemplateID,
+		composeDSL:    o.ComposeDSL,
+		primaryAspect: o.PrimaryAspect,
+		auxAspect:     o.AuxAspect,
+		autoSwapFocus: o.AutoSwapFocus,
+		primaryKeys:   o.PrimaryKeys,
+	}
+	if free {
+		// 自由小窗没有"排列方式"可言：显示的矩形由模板决定，
+		// 让 display 为空可以避免下游再套一层网格规划。
+		p.display = ""
+	}
+	return launchManyPlan(p)
+}
+
+// launchManyPlan 多开的统一执行：停/建镜像/拉起都由 launchMany 负责，
+// 这里只管"拉起前的显示方式"与"拉起后的摆放方式"。
+func launchManyPlan(p multiLaunchPlan) (string, error) {
+	fullscreen := p.display == "fullscreen" && !p.free
 	nextFullscreen.Store(fullscreen)
 	defer nextFullscreen.Store(false)
+	// 容器模式（小窗容器 / 自由小窗）：显示方式仍是"窗口"，容器框接管样式，
+	// 尺寸由摆放阶段用 SWP_NOSENDCHANGING 压到目标值。
+	containerFS := !fullscreen && (p.free || loadConfig().ContainerFrameEnabled())
+	nextContainerFullscreen.Store(containerFS)
+	defer nextContainerFullscreen.Store(false)
+	if p.free {
+		// 窗口模式启动（不再预写全屏再缩小）：下限放到硬下限，容器框打开，
+		// 让模板切出来的小格子真的能落位。
+		win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+		win.SetContainerFrames(true)
+	} else {
+		// 非自由小窗：把 win 层的下限 / 容器开关拉回配置的生效值。
+		// 每批都要同步一次——上一批自由小窗把下限压到过硬下限，不同步回来
+		// 这一批的网格规划会按 120×68 算格子，窗口全变小。
+		syncSmallWindowFloor()
+		syncContainerFrames()
+	}
 	// 多开初始化本批自动进入状态，并与渐进排列、早期监控墙并发协同
-	armAutoEnterBatch(len(ids))
-	msg, err := launchMany(ids, ovMode, ovFps)
+	armAutoEnterBatch(len(p.ids))
+	msg, err := launchMany(p.ids, p.ovMode, p.ovFps)
 	if err != nil {
 		// 没启动起来就没有"窗口稳定"可言，直接放行，别让等待方干等
 		releaseAutoEnterBatch()
 		return msg, err
 	}
-	groupLaunchGeneration.Add(1)
+	generation := groupLaunchGeneration.Add(1)
 	if fullscreen {
 		arrangeWhenReady(0, 0, 0, 0, "fullscreen")
 		return msg + "（专注全屏：通过监控墙或 Alt+Tab 切换）", nil
 	}
-	info := win.CurrentLayoutPlan(win.LayoutRequest{Count: len(runningPids()), Mode: display, Cols: cols, Rows: rows, W: w, H: h})
-	arrangeWhenReady(cols, rows, w, h, info.Mode)
+	if p.free {
+		return msg + "（" + arrangeManyFreeWhenReady(p, generation) + "）", nil
+	}
+	info := win.CurrentLayoutPlan(win.LayoutRequest{Count: len(runningPids()), Mode: p.display, Cols: p.cols, Rows: p.rows, W: p.w, H: p.h})
+	arrangeWhenReady(p.cols, p.rows, p.w, p.h, info.Mode)
 	return msg + "（" + info.Message + "）", nil
+}
+
+// batchWindowKeys 取本批客户端的窗口（按启动顺序）与对应账号键。
+//
+// 自由小窗要按账号键对矩形：求解结果带的是 accountKey，不能只按进程顺序硬套。
+func batchWindowKeys() ([]win.ClientCell, []string) {
+	clientsMu.Lock()
+	type entry struct {
+		pid uint32
+		key string
+		seq int64
+	}
+	list := make([]entry, 0, len(runningByAccount))
+	for key, pid := range runningByAccount {
+		if pid == 0 || !fever.ProcessAlive(pid) {
+			continue
+		}
+		var seq int64
+		if s := clients[pid]; s != nil {
+			seq = s.seq
+		}
+		list = append(list, entry{pid: pid, key: key, seq: seq})
+	}
+	clientsMu.Unlock()
+	sort.Slice(list, func(i, j int) bool { return list[i].seq < list[j].seq })
+	labels := clientLabels()
+	cells := make([]win.ClientCell, 0, len(list))
+	keys := make([]string, 0, len(list))
+	for _, e := range list {
+		cells = append(cells, win.ClientCell{PID: e.pid, Label: labels[e.pid]})
+		keys = append(keys, e.key)
+	}
+	return cells, keys
+}
+
+// arrangeManyFreeWhenReady 多开弹窗选"自由小窗"时的摆放：模板/DSL 求解矩形，
+// 逐窗落位、套框、标主位，并建立主位轮换控制器。
+//
+// 与启动组路径共用同一套执行件（arrangeFreeWindows / solveFreeTargets），
+// 差别只在参数来源：这里全部来自本次多开弹窗，不落盘。
+func arrangeManyFreeWhenReady(p multiLaunchPlan, generation uint64) string {
+	cells, keys := batchWindowKeys()
+	if len(cells) == 0 {
+		releaseAutoEnterBatch()
+		return "没有窗口可排列"
+	}
+	primary := p.primaryKeys
+	if len(primary) == 0 {
+		// 多开弹窗没有"主位槽"的概念，默认把第一个账号当主位
+		primary = defaultPrimaryKeys(keys)
+	}
+	area := freeWorkArea(win.CurrentLayoutPlan(win.LayoutRequest{Count: len(cells)}), LaunchGroup{})
+	names := make(map[string]string, len(cells))
+	labels := clientLabels()
+	for i, k := range keys {
+		names[k] = labels[cells[i].PID]
+	}
+	solved, solveMsg := solveFreeTargets(composeAccountsOf(keys, names), p.templateID, p.composeDSL,
+		p.primaryAspect, p.auxAspect, primary, p.cols, p.rows, area)
+	rectsByKey, primaryKeys := solvedToRects(solved)
+	rects := make([]win.TargetRect, 0, len(cells))
+	primaryPIDs := make(map[uint32]bool, len(cells))
+	for i, k := range keys {
+		if r, ok := rectsByKey[k]; ok {
+			rects = append(rects, r)
+		} else {
+			// 求解漏了这个成员：留一份保守的默认格（右上角 1/4 屏），
+			// 总比把窗口留在原地和别的窗口重叠好。
+			rects = append(rects, win.TargetRect{X: area.X + area.W/2, Y: area.Y, W: area.W / 2, H: area.H / 2})
+		}
+		if primaryKeys[k] {
+			primaryPIDs[cells[i].PID] = true
+		}
+	}
+	go func() {
+		defer releaseAutoEnterBatch()
+		go watchLaunchCrashes(cells, generation)
+		moved := arrangeFreeWindows(freeArrangeInput{
+			cells:    cells,
+			rects:    rects,
+			primary:  primaryPIDs,
+			autoSwap: p.autoSwapFocus,
+			onFirst: func() {
+				// 首个窗口就位就尝试开墙：与启动组一致的"早开墙"语义
+				go func() {
+					hostMu.Lock()
+					defer hostMu.Unlock()
+					if groupLaunchGeneration.Load() == generation {
+						autoOpenWall()
+					}
+				}()
+			},
+			current: func() bool { return groupLaunchGeneration.Load() == generation },
+		})
+		if moved == 0 {
+			logf("自由小窗：窗口没排动（全屏切不回窗口模式或权限不足），详见上面的诊断")
+			return
+		}
+		logf("自由小窗：%d/%d 个窗口已按模板就位", moved, len(cells))
+	}()
+	msg := fmt.Sprintf("自由小窗：%d 个窗口按模板摆放", len(cells))
+	if solveMsg != "" {
+		msg += "（" + solveMsg + "）"
+	}
+	return msg
 }
 
 // precheckLaunchable 判断这批账号现在能不能启动，并把能出票的票带回来当预签票。

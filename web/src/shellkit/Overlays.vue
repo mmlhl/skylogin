@@ -10,9 +10,18 @@ import {
   MessageSquare,
   KeyRound,
   LayoutGrid,
+  SlidersHorizontal,
+  ArrowRight,
+  Star,
 } from "lucide-vue-next";
-import type { LauncherStore } from "./contract";
+import type { LauncherStore, LaunchGroup } from "./contract";
 import LaunchGroups from "../components/LaunchGroups.vue";
+import LayoutMiniThumb from "../components/LayoutMiniThumb.vue";
+import {
+  BUILTIN_TEMPLATES,
+  QUICK_MULTI_TEMPLATE_IDS,
+  solveComposeLayout,
+} from "../layout/composeLayout";
 import { demoUi } from "./ui";
 import { channelLabel, fmtRun, layoutLabel } from "./contract";
 import { useLayoutPlan } from "../composables/useLayoutPlan";
@@ -67,22 +76,58 @@ function confirmAdd() {
   demoUi.addOpen = false;
 }
 
+const DEFAULT_COMPACT_TPL =
+  BUILTIN_TEMPLATES.find((t) => t.id === "compact-grid") ?? BUILTIN_TEMPLATES[0];
+const quickMultiTemplates = computed(() =>
+  QUICK_MULTI_TEMPLATE_IDS.map((id) => BUILTIN_TEMPLATES.find((t) => t.id === id)).filter(
+    (t): t is (typeof BUILTIN_TEMPLATES)[number] => !!t,
+  ),
+);
+
 /* ---- 多开 ---- */
 const picked = ref<string[]>([]);
 const chosenMode = ref("");
+const multiWinMode = ref<"free" | "native" | "fullscreen">("free");
+const multiTplId = ref<string>(DEFAULT_COMPACT_TPL.id);
+const multiAuxAspect = ref<"fill" | "auto" | "1:1" | "16:9">("fill");
+const multiCols = ref(0);
+const multiRows = ref(0);
 const submitting = ref(false);
 const multiError = ref("");
 const previewAccounts = computed(() =>
   store.accounts.filter((a) => picked.value.includes(a.id) && !a.running),
 );
+const activeMultiTpl = computed(
+  () => BUILTIN_TEMPLATES.find((t) => t.id === multiTplId.value) ?? DEFAULT_COMPACT_TPL,
+);
 const layoutRequest = computed(() => ({
   count: demoUi.multiOpen ? previewAccounts.value.length : 0,
-  mode: chosenMode.value,
+  mode: multiWinMode.value === "fullscreen" ? "fullscreen" : chosenMode.value,
+  smallWindow: multiWinMode.value === "free",
+  cols: multiCols.value,
+  rows: multiRows.value,
 }));
 const planner = useLayoutPlan(store, layoutRequest);
 const layoutPlan = planner.result;
 const planLoading = planner.loading;
 const planError = planner.error;
+const freeScreen = computed(() => ({
+  w: layoutPlan.value?.screenW || 2560,
+  h: layoutPlan.value?.screenH || 1440,
+  workArea: layoutPlan.value?.workArea ?? { x: 0, y: 0, w: 2560, h: 1390 },
+}));
+const freeSolved = computed(() =>
+  solveComposeLayout({
+    dsl: activeMultiTpl.value.dsl,
+    accounts: previewAccounts.value.map((a) => ({ accountKey: a.id, name: shownName(a) })),
+    primaryKeys: previewAccounts.value[0] ? [previewAccounts.value[0].id] : [],
+    workArea: freeScreen.value.workArea,
+    colsOverride: activeMultiTpl.value.supportsGridOverride ? multiCols.value : 0,
+    rowsOverride: activeMultiTpl.value.supportsGridOverride ? multiRows.value : 0,
+    primaryAspect: "16:9",
+    auxAspect: multiAuxAspect.value,
+  }),
+);
 const shownName = (a: (typeof store.accounts)[number]) =>
   store.maskAll ? a.maskedName : a.name;
 function previewRectStyle(r: {
@@ -129,6 +174,10 @@ watch(
           .filter((a) => a.current || (!a.running && a.cred === "ok"))
           .map((a) => a.id);
     chosenMode.value = "";
+    multiWinMode.value = "free";
+    multiTplId.value = BUILTIN_TEMPLATES[0].id;
+    multiCols.value = 0;
+    multiRows.value = 0;
     multiError.value = "";
     const d = store.multiDefaults();
     qMode.value = d.qualityMode;
@@ -207,6 +256,57 @@ function pickAutoEnterSlot(ms: number) {
   );
 }
 
+function goToGroupFineTune() {
+  const accs = previewAccounts.value.length
+    ? previewAccounts.value
+    : store.accounts.filter((a) => picked.value.includes(a.id));
+  const draft: LaunchGroup = {
+    id: `temp-${Date.now()}`,
+    name: `临时组合（${accs.length} 个账号）`,
+    layout: multiWinMode.value === "fullscreen" ? "fullscreen" : "tile",
+    cols: multiCols.value,
+    rows: multiRows.value,
+    aspect: "16:9",
+    defMode: qMode.value,
+    defFps: qFps.value,
+    defDisplay: multiWinMode.value === "fullscreen" ? "fullscreen" : "windowed",
+    stopFirst: true,
+    autoWall: true,
+    smallWindow: multiWinMode.value === "free",
+    windowMode: multiWinMode.value,
+    containerMode: "independent",
+    templateId: activeMultiTpl.value.id,
+    composeDsl: activeMultiTpl.value.dsl,
+    autoSwapFocus: activeMultiTpl.value.supportsAutoSwap,
+    // 比例必须和这次多开用的一致：草稿组要能原样复现弹窗里的画面，
+    // 主位固定 16:9（游戏画面比例），辅位跟随用户选的档位。
+    primaryAspect: "16:9",
+    auxAspect: multiAuxAspect.value,
+    primaryKeys: accs[0] ? [accs[0].id] : [],
+    docks: [],
+    gapSec: 0,
+    screenW: freeScreen.value.w,
+    screenH: freeScreen.value.h,
+    isTemp: true,
+    slots: accs.map((a, i) => ({
+      accountKey: a.id,
+      name: a.name,
+      mode: "",
+      fps: 0,
+      display: "",
+      autoEnter: autoEnterMulti.value,
+      disabled: false,
+      x: 0,
+      y: 0,
+      w: 0,
+      h: 0,
+      hasRect: false,
+      zOrder: i + 1,
+    })),
+  };
+  demoUi.openGroupsWithDraft(draft);
+}
+
 async function confirmMulti() {
   if (!toLaunch.value || submitting.value) return;
   submitting.value = true;
@@ -222,6 +322,19 @@ async function confirmMulti() {
       plan.mode,
       qMode.value,
       qFps.value,
+      // 自由小窗：把模板 / 比例 / 自动切主位一起交给后端，由它求解矩形并套容器框；
+      // 其它形态不传，后端仍按传统网格排列。
+      multiWinMode.value === "free"
+        ? {
+            windowMode: "free",
+            templateId: activeMultiTpl.value.id,
+            composeDsl: activeMultiTpl.value.dsl,
+            primaryAspect: "16:9",
+            auxAspect: multiAuxAspect.value,
+            autoSwapFocus: activeMultiTpl.value.supportsAutoSwap,
+            primaryKeys: ordered.slice(0, 1),
+          }
+        : undefined,
     );
     demoUi.multiOpen = false;
   } catch (e) {
@@ -425,64 +538,220 @@ function confirmRename() {
       </div>
 
       <p class="mlabel">
-        窗口安排<em class="mrec">按实际可用桌面和游戏最小窗口推荐</em>
+        窗口安排
+        <em class="mrec">{{
+          multiWinMode === "free"
+            ? "不限尺寸紧贴排布"
+            : multiWinMode === "native"
+              ? "保留原生 1024×720 经典排列"
+              : "全屏启动，靠监控墙切换"
+        }}</em>
       </p>
-      <div class="layout-choices">
+      <div class="segs" style="margin-bottom: 10px">
         <button
-          v-for="option in layoutPlan?.options || []"
-          :key="option.id"
-          :class="{ on: layoutPlan?.mode === option.id }"
-          :disabled="!option.enabled || submitting"
-          :title="option.reason || option.description"
-          @click="chosenMode = option.id"
+          type="button"
+          :class="{ on: multiWinMode === 'free' }"
+          @click="multiWinMode = 'free'; chosenMode = ''"
         >
-          <b
-            >{{ option.label
-            }}<em v-if="layoutPlan?.recommendedMode === option.id">推荐</em></b
-          ><span>{{ option.description }}</span
-          ><small v-if="!option.enabled">{{ option.reason }}</small>
+          自由小窗
+        </button>
+        <button
+          type="button"
+          :class="{ on: multiWinMode === 'native' }"
+          @click="multiWinMode = 'native'; chosenMode = ''"
+        >
+          原生窗口（传统）
+        </button>
+        <button
+          type="button"
+          :class="{ on: multiWinMode === 'fullscreen' }"
+          @click="multiWinMode = 'fullscreen'; chosenMode = 'fullscreen'"
+        >
+          专注全屏
         </button>
       </div>
-      <p v-if="planLoading" class="mhint" role="status">正在更新窗口安排…</p>
-      <p v-if="planError || multiError" class="plan-warning" role="alert">
-        {{ planError || multiError }}
-        <button @click="planner.retry">重试</button>
-      </p>
-      <p v-else-if="layoutPlan?.reason" class="plan-warning">
-        {{ layoutPlan.reason }}
-      </p>
-      <div v-if="layoutPlan && !planLoading" class="multi-preview-row">
-        <div
-          class="multi-canvas"
-          :style="{
-            aspectRatio: layoutPlan.screenW + '/' + layoutPlan.screenH,
-          }"
-        >
-          <div
-            v-for="(r, i) in layoutPlan.rects"
-            :key="i"
-            class="multi-window"
-            :style="previewRectStyle(r)"
-            :title="
-              (previewAccounts[i] ? shownName(previewAccounts[i]) : '') +
-              ' · 层级 ' +
-              (r.zOrder || i + 1)
-            "
+
+      <!-- 自由小窗预设模板 + 简易行列 + 紧贴预览 -->
+      <template v-if="multiWinMode === 'free'">
+        <div class="multi-tpl-grid">
+          <button
+            v-for="t in quickMultiTemplates"
+            :key="t.id"
+            type="button"
+            class="multi-tpl-card"
+            :class="{ on: multiTplId === t.id }"
+            @click="multiTplId = t.id"
           >
-            <b>{{ i + 1 }}</b>
+            <LayoutMiniThumb
+              :dsl="t.dsl"
+              :count="Math.max(toLaunch || 8, 8)"
+              :cols="t.supportsGridOverride ? multiCols : 0"
+              :rows="t.supportsGridOverride ? multiRows : 0"
+              primary-aspect="16:9"
+              :aux-aspect="multiAuxAspect"
+            />
+            <b>{{ t.name }}</b>
+            <span>{{ t.tagline }}</span>
+          </button>
+        </div>
+
+        <div class="multi-grid-bar">
+          <span class="sizehint" style="flex: none">辅窗比例</span>
+          <div class="segs">
+            <button type="button" :class="{ on: multiAuxAspect === 'fill' }" @click="multiAuxAspect = 'fill'">铺满容器</button>
+            <button type="button" :class="{ on: multiAuxAspect === 'auto' }" @click="multiAuxAspect = 'auto'">按数量</button>
+            <button type="button" :class="{ on: multiAuxAspect === '1:1' }" @click="multiAuxAspect = '1:1'">1:1</button>
+            <button type="button" :class="{ on: multiAuxAspect === '16:9' }" @click="multiAuxAspect = '16:9'">16:9</button>
           </div>
-          <p v-if="layoutPlan.mode === 'fullscreen'">
-            专注操作一个账号<br />其他账号后台运行
+        </div>
+
+        <div v-if="activeMultiTpl.supportsGridOverride" class="multi-grid-bar">
+          <span class="sizehint" style="flex: none">行列预设</span>
+          <div class="segs">
+            <button
+              type="button"
+              :class="{ on: multiCols === 0 && multiRows === 0 }"
+              @click="multiCols = 0; multiRows = 0"
+            >
+              自动
+            </button>
+            <button
+              type="button"
+              :class="{ on: multiCols === 2 && multiRows === 2 }"
+              @click="multiCols = 2; multiRows = 2"
+            >
+              2×2
+            </button>
+            <button
+              type="button"
+              :class="{ on: multiCols === 3 && multiRows === 2 }"
+              @click="multiCols = 3; multiRows = 2"
+            >
+              3×2
+            </button>
+            <button
+              type="button"
+              :class="{ on: multiCols === 4 && multiRows === 2 }"
+              @click="multiCols = 4; multiRows = 2"
+            >
+              4×2
+            </button>
+          </div>
+          <label class="multi-cr-inp">
+            <span>列</span>
+            <input v-model.number="multiCols" type="number" min="0" max="8" />
+            <span>× 行</span>
+            <input v-model.number="multiRows" type="number" min="0" max="8" />
+          </label>
+        </div>
+
+        <div class="multi-preview-row">
+          <div
+            class="multi-canvas"
+            :style="{
+              aspectRatio: freeScreen.w + '/' + freeScreen.h,
+            }"
+          >
+            <div
+              v-for="(w, i) in freeSolved.windows"
+              :key="w.accountKey"
+              class="multi-window"
+              :class="{ primary: w.isPrimary }"
+              :style="{
+                left: `${(w.outerX / freeScreen.w) * 100}%`,
+                top: `${(w.outerY / freeScreen.h) * 100}%`,
+                width: `${(w.outerW / freeScreen.w) * 100}%`,
+                height: `${(w.outerH / freeScreen.h) * 100}%`,
+                zIndex: i + 1,
+              }"
+              :title="`${w.slotLabel} · ${w.w}×${w.h}`"
+            >
+              <Star v-if="w.isPrimary" class="mstar" />
+              <b>{{ i + 1 }}</b>
+            </div>
+          </div>
+          <p class="mhint">
+            工作区 {{ freeScreen.workArea.w }}×{{ freeScreen.workArea.h }}<br />
+            当前方案：{{ activeMultiTpl.name }}<br />
+            {{
+              activeMultiTpl.supportsAutoSwap
+                ? "第 1 号默认主窗，其余紧密补齐"
+                : toLaunch === 1
+                  ? "单窗口居中，无多余黑缝"
+                  : "紧密拼装，无多余空隙"
+            }}
           </p>
         </div>
-        <p class="mhint">
-          可用桌面 {{ layoutPlan.workArea.w }}×{{ layoutPlan.workArea.h
-          }}<br />最小窗口 {{ layoutPlan.minW }}×{{ layoutPlan.minH }}<br />{{
-            toLaunch === 1
-              ? "单窗口居中，不强行铺满。"
-              : "数字为启动顺序；遮挡时用监控墙切换。"
-          }}
+      </template>
+
+      <!-- 原生窗口（传统）或 专注全屏 -->
+      <template v-else>
+        <div v-if="multiWinMode === 'native'" class="layout-choices">
+          <button
+            v-for="option in (layoutPlan?.options || []).filter((o) => o.id !== 'fullscreen')"
+            :key="option.id"
+            :class="{ on: layoutPlan?.mode === option.id }"
+            :disabled="!option.enabled || submitting"
+            :title="option.reason || option.description"
+            @click="chosenMode = option.id"
+          >
+            <b
+              >{{ option.label
+              }}<em v-if="layoutPlan?.recommendedMode === option.id">推荐</em></b
+            ><span>{{ option.description }}</span
+            ><small v-if="!option.enabled">{{ option.reason }}</small>
+          </button>
+        </div>
+        <p v-if="planLoading" class="mhint" role="status">正在更新窗口安排…</p>
+        <p v-if="planError || multiError" class="plan-warning" role="alert">
+          {{ planError || multiError }}
+          <button @click="planner.retry">重试</button>
         </p>
+        <p v-else-if="layoutPlan?.reason" class="plan-warning">
+          {{ layoutPlan.reason }}
+        </p>
+        <div v-if="layoutPlan && !planLoading" class="multi-preview-row">
+          <div
+            class="multi-canvas"
+            :style="{
+              aspectRatio: layoutPlan.screenW + '/' + layoutPlan.screenH,
+            }"
+          >
+            <div
+              v-for="(r, i) in layoutPlan.rects"
+              :key="i"
+              class="multi-window"
+              :style="previewRectStyle(r)"
+              :title="
+                (previewAccounts[i] ? shownName(previewAccounts[i]) : '') +
+                ' · 层级 ' +
+                (r.zOrder || i + 1)
+              "
+            >
+              <b>{{ i + 1 }}</b>
+            </div>
+            <p v-if="layoutPlan.mode === 'fullscreen'">
+              专注操作一个账号<br />其他账号后台运行
+            </p>
+          </div>
+          <p class="mhint">
+            可用桌面 {{ layoutPlan.workArea.w }}×{{ layoutPlan.workArea.h
+            }}<br />最小窗口 {{ layoutPlan.minW }}×{{ layoutPlan.minH }}<br />{{
+              toLaunch === 1
+                ? "单窗口居中，不强行铺满。"
+                : "数字为启动顺序；遮挡时用监控墙切换。"
+            }}
+          </p>
+        </div>
+      </template>
+
+      <!-- 引导到启动组精细配置（临时组，不保存不落盘） -->
+      <div class="multi-group-guide">
+        <SlidersHorizontal />
+        <span>含全部 15 套监控墙 / L形 / 多容器方案与全屏画布，支持整箱拖动、自动切主位与 Compose 自定义</span>
+        <button type="button" class="guide-btn" @click="goToGroupFineTune">
+          去启动组精细配置 <ArrowRight />
+        </button>
       </div>
       <p v-if="toLaunch >= 5" class="mhint">
         账号较多时，标题与画面无法同时全部展开，建议配合监控墙使用。
@@ -582,7 +851,9 @@ function confirmRename() {
           {{
             submitting
               ? "正在确认布局…"
-              : `一起启动（${toLaunch} · ${layoutPlan ? layoutLabel(layoutPlan.mode) : "等待规划"}）`
+              : multiWinMode === "free"
+                ? `一起启动（${toLaunch} · ${activeMultiTpl.name}）`
+                : `一起启动（${toLaunch} · ${layoutPlan ? layoutLabel(layoutPlan.mode) : "等待规划"}）`
           }}
         </button>
       </div>
@@ -814,6 +1085,8 @@ function confirmRename() {
 }
 .multi-window {
   position: absolute;
+  box-sizing: border-box;
+  overflow: hidden;
   border: 1px solid #a58c69;
   background: #29251f;
 }
@@ -1389,5 +1662,114 @@ function confirmRename() {
 }
 .scheme:not(.on) {
   opacity: 0.55;
+}
+.multi-tpl-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.multi-tpl-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+  color: #a29d92;
+  text-align: left;
+  cursor: pointer;
+}
+.multi-tpl-card.on {
+  border-color: rgba(227, 194, 138, 0.72);
+  background: rgba(227, 194, 138, 0.08);
+  color: #f4f2ef;
+}
+.multi-tpl-card b {
+  font-size: 12px;
+  color: #f4f2ef;
+}
+.multi-tpl-card span {
+  font-size: 11px;
+  line-height: 1.3;
+  color: #8f8a80;
+}
+.multi-grid-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.multi-cr-inp {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  font-size: 11px;
+  color: #8f8a80;
+}
+.multi-cr-inp input {
+  width: 44px;
+  height: 26px;
+  padding: 0 6px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 6px;
+  background: rgba(255, 255, 255, 0.04);
+  color: inherit;
+  font-size: 12px;
+  text-align: center;
+}
+.multi-window.primary {
+  border-color: rgba(227, 194, 138, 0.85);
+  background: rgba(227, 194, 138, 0.22);
+}
+.multi-window .mstar {
+  width: 9px;
+  height: 9px;
+  color: #e3c28a;
+  fill: #e3c28a;
+  margin-right: 2px;
+}
+.multi-group-guide {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border: 1px dashed rgba(227, 194, 138, 0.35);
+  border-radius: 8px;
+  background: rgba(227, 194, 138, 0.05);
+  font-size: 12px;
+  color: #c9c6c0;
+}
+.multi-group-guide > svg {
+  width: 14px;
+  height: 14px;
+  color: #e3c28a;
+  flex: none;
+}
+.multi-group-guide > span {
+  flex: 1;
+  min-width: 0;
+}
+.guide-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 10px;
+  border: 1px solid rgba(227, 194, 138, 0.55);
+  border-radius: 6px;
+  background: rgba(227, 194, 138, 0.12);
+  color: #e3c28a;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.guide-btn svg {
+  width: 12px;
+  height: 12px;
 }
 </style>

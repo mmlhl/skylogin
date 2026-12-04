@@ -133,40 +133,6 @@ async function toggleLauncher(v: boolean) {
   if (r.ok === false) message.error(r.message || "保存失败");
 }
 
-/* ---- 小窗口模式：突破引擎 1024×720 的窗口下限 ---- */
-async function toggleSmallWindow(v: boolean) {
-  const r = await api.saveSettings({ smallWindow: v });
-  if (r.ok === false) message.error(r.message || "保存失败");
-  else if (v) message.success("已开启小窗口：下次排列生效");
-}
-
-// 下限输入（后端回显；保存时夹进 [320×180, 1024×720) 再交 Go 钳制兜底）
-const floorW = ref(640);
-const floorH = ref(360);
-watch(
-  () => [s.value.smallWindowMinW, s.value.smallWindowMinH] as const,
-  ([w, h]) => {
-    floorW.value = w || 640;
-    floorH.value = h || 360;
-  },
-  { immediate: true },
-);
-
-async function saveSmallFloor() {
-  const clampW = Math.max(320, Math.min(1023, Math.round(floorW.value || 640)));
-  const clampH = Math.max(180, Math.min(719, Math.round(floorH.value || 360)));
-  const r = await api.saveSettings({ smallWindowMinW: clampW, smallWindowMinH: clampH });
-  if (r.ok === false) message.error(r.message || "保存失败");
-  else message.success(`已更新最小窗口 ${clampW}×${clampH}`);
-}
-
-// 容器边框：即时生效（开=给现有客户端套框，关=解框恢复系统标题栏）
-async function toggleContainerFrame(v: boolean) {
-  const r = await api.saveSettings({ containerFrame: v });
-  if (r.ok === false) message.error(r.message || "保存失败");
-  else if (v) message.success("已开启容器边框");
-}
-
 // 启动期绑 P 核：下一批客户端生效（混合架构上防止启动阶段被 E 核拖到超时）
 async function togglePinPCores(v: boolean) {
   const r = await api.saveSettings({ pinPCores: v });
@@ -408,25 +374,6 @@ async function doImport() {
           <button class="act" @click="pickMirrorDir">修改</button>
         </div>
         <p v-if="!s.mirrorSameVolume" class="note warn">{{ `当前不在同一磁盘：会复制一份约 ${s.mirrorSizeText}，占用真实空间。` }}</p>
-        <div class="row">
-          <span class="key">允许小窗口 <span class="iinfo" title="游戏引擎把窗口下限锁在 1024×720，普通摆放比它小的格子会被弹回。开启后摆放改用带 SWP_NOSENDCHANGING 的方式绕过拦截，实测可压到 64×36 仍完整渲染（画面整体缩放，不裁剪）。平铺容量按下面的最小窗口算，2K 屏 640×360 能铺 4 列。建议别低于 640×360：再小游戏内 UI 布局失效、鼠标点不中控件。注意：手动拖动/缩放小窗口后，引擎会把尺寸恢复成限制值——再点一次排列（或监控墙顶栏「重排」）即可恢复；登录器不会在后台反复改窗口，避免闪烁。">i</span></span>
-          <span class="val dim">突破 1024×720 下限，多开摆得更密</span>
-          <input type="checkbox" class="switch" :checked="s.smallWindow" @change="toggleSmallWindow(($event.target as HTMLInputElement).checked)" />
-        </div>
-        <div class="row" v-if="s.smallWindow">
-          <span class="key">最小窗口</span>
-          <span class="val">
-            <input v-model.number="floorW" class="inp num" type="number" min="320" max="1023" step="10" />
-            ×
-            <input v-model.number="floorH" class="inp num" type="number" min="180" max="719" step="10" />
-          </span>
-          <button class="act" @click="saveSmallFloor">应用</button>
-        </div>
-        <div class="row" v-if="s.smallWindow">
-          <span class="key">容器边框 <span class="iinfo" title="给小窗口套上登录器自己的标题栏和外框：中间挖空正对游戏画面，点击、键鼠直接落到游戏，玩法不受影响。拖标题条/边框由登录器接管（游戏窗只动位置，或走绕过引擎限制的缩放路径）——拖动永远不会再弹回 1024×720。开启后游戏窗口会去掉系统标题栏；关闭开关会恢复。">i</span></span>
-          <span class="val dim">标题栏由登录器提供，拖动不再弹回</span>
-          <input type="checkbox" class="switch" :checked="s.containerFrame" @change="toggleContainerFrame(($event.target as HTMLInputElement).checked)" />
-        </div>
         <div class="row">
           <span class="key">启动期绑 P 核 <span class="iinfo" title="混合架构 CPU（12 代以后的 Intel）里，E 核单线程吞吐只有 P 核的四成。游戏启动阶段（登记 + 一次约 1.1GB 的加载）有内部时限，被排到 E 核上的实例会拖到超时后自己退出——现场表现就是「多开掉几个」。开启后：启动瞬间把每个客户端绑到 P 核（实例多时每实例独占一个线程），30 秒后自动解绑，进游戏后照常用满所有核。关闭则完全按系统默认调度（排查问题时可关掉做对照）。">i</span></span>
           <span class="val dim">混合架构防掉号；30 秒后自动解绑</span>
@@ -718,7 +665,8 @@ async function doImport() {
 }
 .key {
   flex: none;
-  width: 84px;
+  width: 108px;
+  white-space: nowrap;
   font-size: 12px;
   color: var(--faint);
 }
@@ -789,7 +737,7 @@ async function doImport() {
   background: var(--on);
 }
 
-/* 数字输入（最小窗口尺寸）：窄框、去步进箭头，和 .sel 一个质感 */
+/* 数字输入框：窄框、去步进箭头（开发者调试的数据目录输入沿用 .inp 质感） */
 .inp.num {
   width: 74px;
   height: 26px;

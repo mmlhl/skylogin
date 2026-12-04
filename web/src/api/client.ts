@@ -12,7 +12,11 @@
  *   - types.ts：补上返回结构
  */
 import type { ApiResult, AppState, GameUpdateView, GroupView } from "./types";
-import type { LayoutRequest, LayoutPlan } from "../shellkit/contract";
+import type {
+  LayoutRequest,
+  LayoutPlan,
+  MultiLaunchFreeOptions,
+} from "../shellkit/contract";
 
 /** 通用请求：自动带 JSON 头、自动解析、失败抛错 */
 async function request<T = ApiResult>(
@@ -101,7 +105,8 @@ export const api = {
   launch: () => request("/api/launch", { method: "POST" }),
 
   /** 多开：每个账号起一个客户端；带 cols/rows 时窗口就绪后渐进平铺；w/h 自定义窗口尺寸；
-   *  display "cascade" = 窗口堆叠（文件窗式错开），"fullscreen" = 全屏（不排列，切换靠监控墙） */
+   *  display "cascade" = 窗口堆叠（文件窗式错开），"fullscreen" = 全屏（不排列，切换靠监控墙）；
+   *  free 只在 windowMode === "free" 时透传：后端按模板/DSL 求解矩形并套容器框。 */
   launchMulti: (
     ids: string[],
     layout?: { cols: number; rows: number },
@@ -109,6 +114,7 @@ export const api = {
     display?: "tile" | "cascade" | `cascade:${string}` | "fullscreen",
     qualityMode?: string,
     qualityFps?: number,
+    free?: MultiLaunchFreeOptions,
   ) =>
     request("/api/launch-multi", {
       method: "POST",
@@ -121,6 +127,14 @@ export const api = {
         display: display && display !== "tile" ? display : undefined,
         qualityMode,
         qualityFps,
+        // 自由小窗：只有窗口形态是 free 时才带这一层参数，其它模式后端仍走传统网格
+        windowMode: free?.windowMode,
+        templateId: free?.templateId,
+        composeDsl: free?.composeDsl,
+        primaryAspect: free?.primaryAspect,
+        auxAspect: free?.auxAspect,
+        autoSwapFocus: free?.autoSwapFocus,
+        primaryKeys: free?.primaryKeys,
       }),
     }),
 

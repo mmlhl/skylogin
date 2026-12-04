@@ -354,4 +354,38 @@ export interface GroupView {
   /** 有几个槽位的账号已经不存在了 */
   missing?: number;
   updated?: string;
+  // ── Compose 声明式布局扩展（可选，旧数据缺省 = 传统排列）──
+  /** 窗口形态：free 自由摆位 / native 跟随游戏 / fullscreen 全屏 */
+  windowMode?: "free" | "native" | "fullscreen";
+  /** 容器形态：independent 各自独立窗口 / dock 统一容器分屏 */
+  containerMode?: "independent" | "dock";
+  /** 使用的内置/自定义模板 id */
+  templateId?: string;
+  /** 自定义 Compose 布局代码（优先于 templateId） */
+  composeDsl?: string;
+  /** 激活某个窗口时自动把它换到主位 */
+  autoSwapFocus?: boolean;
+  /** 主位 Slot 比例 */
+  primaryAspect?: string;
+  /** 辅位 Grid 比例 */
+  auxAspect?: string;
+  /** 主位账号键（按顺序绑定 primary Slot） */
+  primaryKeys?: string[];
+  /** 多容器配置 */
+  docks?: {
+    id: string;
+    name: string;
+    monitor: "primary" | "secondary" | "custom";
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    templateId?: string;
+    composeDsl?: string;
+    autoSwapFocus?: boolean;
+    primaryKeys?: string[];
+    accountKeys: string[];
+  }[];
+  /** 未落库的临时组（预览草稿） */
+  isTemp?: boolean;
 }

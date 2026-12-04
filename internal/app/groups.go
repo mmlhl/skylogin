@@ -27,6 +27,7 @@ import (
 
 	"skylogin/internal/secretfile"
 	"skylogin/internal/web"
+	"skylogin/internal/win"
 )
 
 // groupsMu 串行化启动组文件的读-改-写（和账号文件同一个理由：整文件覆盖写）。
@@ -59,14 +60,18 @@ type GroupSlot struct {
 }
 
 // LaunchGroup 一套启动组。
+//
+// 自由小窗相关的字段（WindowMode / ContainerMode / TemplateID / ComposeDSL …）
+// 是"声明式布局"那一层的参数：它们决定窗口怎么切成矩形、谁是主位，
+// 传统字段（Layout / Cols / Rows / SmallWindow）继续服务旧界面与旧数据。
 type LaunchGroup struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
-	Layout      string `json:"layout"` // tile / cascade:cols / cascade:rows / fullscreen
-	Cols        int    `json:"cols"`
-	Rows        int    `json:"rows"`
-	Aspect      string `json:"aspect,omitempty"`
-	DefMode     string `json:"def_mode,omitempty"`
+	Layout  string `json:"layout"` // tile / cascade:cols / cascade:rows / fullscreen
+	Cols    int    `json:"cols"`
+	Rows    int    `json:"rows"`
+	Aspect  string `json:"aspect,omitempty"`
+	DefMode string `json:"def_mode,omitempty"`
 	DefFps  int    `json:"def_fps,omitempty"`
 	DefDisp string `json:"def_display,omitempty"`
 	// 启动行为
@@ -74,6 +79,23 @@ type LaunchGroup struct {
 	NoAutoWall  bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
 	SmallWindow bool `json:"small_window,omitempty"`
 	GapSec      int  `json:"gap_sec,omitempty"`
+	// 窗口形态：free = 自由小窗（Compose 求解）／native = 跟随游戏／fullscreen = 全屏。
+	// 旧数据只有 small_window，没有这个字段；normalizeGroup 会把它推成 free。
+	WindowMode string `json:"window_mode,omitempty"`
+	// 容器形态：independent = 每个窗口各自独立／dock = 多容器分屏（按 Docks 切区域）
+	ContainerMode string `json:"container_mode,omitempty"`
+	// 模板 id 与自定义 DSL：DSL 优先，为空时按模板 id 查内置模板
+	TemplateID string `json:"template_id,omitempty"`
+	ComposeDSL string `json:"compose_dsl,omitempty"`
+	// 激活某个窗口时是否自动把它换成主位
+	AutoSwapFocus bool `json:"auto_swap_focus,omitempty"`
+	// 主位 Slot 比例与辅位 Grid 比例
+	PrimaryAspect string `json:"primary_aspect,omitempty"`
+	AuxAspect     string `json:"aux_aspect,omitempty"`
+	// 主位账号键（按顺序绑定模板里的 primary Slot）
+	PrimaryKeys []string `json:"primary_keys,omitempty"`
+	// 多容器模式下每个容器的区域与账号分配
+	Docks []win.DockContainerConfig `json:"docks,omitempty"`
 	// 内存里的当前屏幕尺寸（保存时记下，启动时对一对就知道位置还作不作数）
 	ScreenW int         `json:"screen_w,omitempty"`
 	ScreenH int         `json:"screen_h,omitempty"`
@@ -115,6 +137,28 @@ func normalizeGroup(g LaunchGroup) LaunchGroup {
 	default:
 		g.Aspect = ""
 	}
+	// 窗口形态：认不出来的一律退回空（= 跟随传统排列），旧数据按 small_window 推。
+	switch g.WindowMode {
+	case "free", "native", "fullscreen":
+	case "":
+		if g.SmallWindow {
+			g.WindowMode = "free"
+		}
+	default:
+		g.WindowMode = ""
+		if g.SmallWindow {
+			g.WindowMode = "free"
+		}
+	}
+	// SmallWindow 与窗口形态保持同源：窗口下限、容器边框、自动布局规划还在读它，
+	// 让它跟着 WindowMode 走，两条路才不会一个开小窗一个不开。
+	g.SmallWindow = g.WindowMode == "free"
+	g.ContainerMode = normalizeContainerMode(g.ContainerMode, g.Docks)
+	g.TemplateID = strings.TrimSpace(g.TemplateID)
+	g.PrimaryAspect = normalizePrimaryAspect(g.PrimaryAspect)
+	g.AuxAspect = normalizeAuxAspect(g.AuxAspect)
+	g.PrimaryKeys = normalizeComposeKeys(g.PrimaryKeys)
+	g.Docks = normalizeDocks(g.Docks)
 	if !validQualityModes[g.DefMode] {
 		g.DefMode = ""
 	}
@@ -169,6 +213,117 @@ func normalizeGroup(g LaunchGroup) LaunchGroup {
 	return g
 }
 
+// normalizeContainerMode 容器形态的容错：认不出来的按独立窗口处理；
+// "分了容器但一个容器配置都没有"也退回独立窗口——否则这批窗口无处可摆。
+func normalizeContainerMode(mode string, docks []win.DockContainerConfig) string {
+	switch mode {
+	case "dock":
+		if len(docks) == 0 {
+			return "independent"
+		}
+		return "dock"
+	case "independent":
+		return "independent"
+	default:
+		return "independent"
+	}
+}
+
+// normalizePrimaryAspect 主位比例只认引擎与前端都支持的那几档，其余按"跟随模板"（空串）。
+func normalizePrimaryAspect(v string) string {
+	switch v {
+	case "fill", "16:9", "16:10", "4:3", "1:1":
+		return v
+	}
+	return ""
+}
+
+// normalizeAuxAspect 辅位比例多支持两个"按数量 / 自动"档。
+func normalizeAuxAspect(v string) string {
+	switch v {
+	case "fill", "auto", "1:1", "4:3", "16:9", "16:10":
+		return v
+	}
+	return ""
+}
+
+// normalizeComposeKeys 去空白、去空串、保序去重；全空时返回 nil（下游按"没有主位绑定"处理）。
+func normalizeComposeKeys(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, k := range in {
+		k = strings.TrimSpace(k)
+		if k == "" || seen[k] {
+			continue
+		}
+		seen[k] = true
+		out = append(out, k)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// normalizeDocks 收拾多容器配置：补 id / 名字、认显示器标识、清掉没有成员的容器。
+//
+// 宽高缺失（<=0）时保留 0：SolveDocksLayout 会把这种容器铺满对应显示器的
+// 完整工作区，比在这里瞎猜一个尺寸靠谱。
+func normalizeDocks(in []win.DockContainerConfig) []win.DockContainerConfig {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]win.DockContainerConfig, 0, len(in))
+	used := make(map[string]bool, len(in))
+	for i, d := range in {
+		d.ID = strings.TrimSpace(d.ID)
+		if d.ID == "" {
+			d.ID = fmt.Sprintf("dock-%d", i+1)
+		}
+		if used[d.ID] {
+			continue // 重复 id 会让"按 id 找容器"乱掉，直接丢掉后来的
+		}
+		used[d.ID] = true
+		d.Name = strings.TrimSpace(d.Name)
+		if d.Name == "" {
+			d.Name = fmt.Sprintf("容器 %d", i+1)
+		}
+		switch d.Monitor {
+		case "primary", "secondary", "custom":
+		default:
+			d.Monitor = "primary"
+		}
+		if d.X < 0 {
+			d.X = 0
+		}
+		if d.Y < 0 {
+			d.Y = 0
+		}
+		if d.W < 0 {
+			d.W = 0
+		}
+		if d.H < 0 {
+			d.H = 0
+		}
+		d.TemplateID = strings.TrimSpace(d.TemplateID)
+		d.PrimaryAspect = normalizePrimaryAspect(d.PrimaryAspect)
+		d.AuxAspect = normalizeAuxAspect(d.AuxAspect)
+		d.PrimaryKeys = normalizeComposeKeys(d.PrimaryKeys)
+		d.AccountKeys = normalizeComposeKeys(d.AccountKeys)
+		if len(d.AccountKeys) == 0 {
+			continue // 没有成员的容器摆出来只是一块空壳
+		}
+		out = append(out, d)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
 // normalizeSlotZOrders 只改层级数字，不改槽位顺序；启动顺序仍由原数组决定。
 func normalizeSlotZOrders(slots []GroupSlot) {
 	order := make([]int, len(slots))
@@ -207,8 +362,18 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 		NoAutoWall:  !p.AutoWall,
 		SmallWindow: p.SmallWindow,
 		GapSec:      p.GapSec,
-		ScreenW:    p.ScreenW,
-		ScreenH:    p.ScreenH,
+		// 自由小窗 / 多容器这一层的参数：整份落盘，缺一个下次启动就走回传统排列
+		WindowMode:    p.WindowMode,
+		ContainerMode: p.ContainerMode,
+		TemplateID:    p.TemplateID,
+		ComposeDSL:    p.ComposeDSL,
+		AutoSwapFocus: p.AutoSwapFocus,
+		PrimaryAspect: p.PrimaryAspect,
+		AuxAspect:     p.AuxAspect,
+		PrimaryKeys:   append([]string(nil), p.PrimaryKeys...),
+		Docks:         append([]win.DockContainerConfig(nil), p.Docks...),
+		ScreenW:       p.ScreenW,
+		ScreenH:       p.ScreenH,
 	}
 	for _, s := range p.Slots {
 		g.Slots = append(g.Slots, GroupSlot{
@@ -293,27 +458,54 @@ func groupsView() []map[string]any {
 			})
 		}
 		out = append(out, map[string]any{
-			"id":         g.ID,
-			"name":       g.Name,
+			"id":          g.ID,
+			"name":        g.Name,
 			"layout":      g.Layout,
 			"cols":        g.Cols,
 			"rows":        g.Rows,
 			"aspect":      g.Aspect,
 			"defMode":     g.DefMode,
-			"defFps":     g.DefFps,
-			"defDisplay": g.DefDisp,
+			"defFps":      g.DefFps,
+			"defDisplay":  g.DefDisp,
 			"stopFirst":   g.StopFirst,
 			"autoWall":    !g.NoAutoWall,
 			"smallWindow": g.SmallWindow,
 			"gapSec":      g.GapSec,
-			"screenW":    g.ScreenW,
-			"screenH":    g.ScreenH,
-			"slots":      slots,
-			"missing":    missing,
-			"updated":    fmtStamp(g.UpdatedAt),
+			// 自由小窗 / 多容器：前端草稿组与正式组是同一套字段，必须整份下发，
+			// 否则"打开组 → 微调 → 保存"会把模板、主位比例悄悄丢掉。
+			"windowMode":    g.WindowMode,
+			"containerMode": g.ContainerMode,
+			"templateId":    g.TemplateID,
+			"composeDsl":    g.ComposeDSL,
+			"autoSwapFocus": g.AutoSwapFocus,
+			"primaryAspect": g.PrimaryAspect,
+			"auxAspect":     g.AuxAspect,
+			"primaryKeys":   keysOrEmpty(g.PrimaryKeys),
+			"docks":         docksOrEmpty(g.Docks),
+			"screenW":       g.ScreenW,
+			"screenH":       g.ScreenH,
+			"slots":         slots,
+			"missing":       missing,
+			"updated":       fmtStamp(g.UpdatedAt),
 		})
 	}
 	return out
+}
+
+// keysOrEmpty 让 JSON 里永远是数组而不是 null：前端拿到 null 会静默变成 undefined。
+func keysOrEmpty(keys []string) []string {
+	if keys == nil {
+		return []string{}
+	}
+	return keys
+}
+
+// docksOrEmpty 同上：null 会让界面把"没有容器"错当成"后端不支持"。
+func docksOrEmpty(docks []win.DockContainerConfig) []win.DockContainerConfig {
+	if docks == nil {
+		return []win.DockContainerConfig{}
+	}
+	return docks
 }
 
 // nextGroupID 必须在 groupsMu 内使用：删除组后列表长度会回退，不能拿长度作为唯一序号。

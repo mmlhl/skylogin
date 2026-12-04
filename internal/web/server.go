@@ -43,11 +43,13 @@ type LoginState struct {
 
 // Hooks 是业务回调集合，由 app 层注入，避免 web 包反向依赖。
 type Hooks struct {
-	OnLogin         func(*huawei.Client, *huawei.ScanCode, *huawei.ScanReply) (string, string, error)
-	Accounts        func() []map[string]any
-	Start           func() (string, error)
-	StartMany       func(ids []string) (string, error)
-	StartManyLayout func(ids []string, cols, rows, w, h int, display string, ovMode string, ovFps int) (string, error)
+	OnLogin   func(*huawei.Client, *huawei.ScanCode, *huawei.ScanReply) (string, string, error)
+	Accounts  func() []map[string]any
+	Start     func() (string, error)
+	StartMany func(ids []string) (string, error)
+	// StartManyLayout 多开并自动排列。参数结构里同时带着传统网格参数与
+	// 自由小窗参数；WindowMode 为空 = 传统网格，行为与旧版完全一致。
+	StartManyLayout func(o MultiLaunchOptions) (string, error)
 	Arrange         func(cols, rows, w, h int) error
 	WallToggle      func() (string, error)
 	// WindowControl 主窗口按钮动作：min / max（最大化与还原切换）/ close。
@@ -162,6 +164,14 @@ type Hooks struct {
 	SaveShell              func(shell int) error
 	LoadShell              func() int
 	MouseState             func() map[string]any // 诊断：多开时鼠标占用与仲裁状态
+
+	// WebView2 单页容器控制面回调
+	DockState          func(dockID string) (any, bool)
+	DockSaveLayout     func(dockID, layoutJSON string) error
+	DockDetach         func(sourceDockID string, pids []uint32, title string, rect win.TargetRect) (string, error)
+	DockMerge          func(sourceDockID, targetDockID, targetSide string) error
+	DockCloseGame      func(dockID string, pid uint32) error
+	DockCloseContainer func(dockID string, stopGames bool) error
 }
 
 // GroupSlotPayload / GroupPayload 是启动组的传输结构。
@@ -185,23 +195,63 @@ type GroupSlotPayload struct {
 }
 
 // GroupPayload 一套启动组。
+//
+// 自由小窗 / 多容器那一层的字段（windowMode … docks）是声明式布局的参数，
+// 刻意与磁盘结构同名不同形：这里一律 camelCase 对齐前端，磁盘上是 snake_case。
 type GroupPayload struct {
-	ID          string             `json:"id"`
-	Name        string             `json:"name"`
-	Layout      string             `json:"layout"`
-	Cols        int                `json:"cols"`
-	Rows        int                `json:"rows"`
-	Aspect      string             `json:"aspect,omitempty"`
-	DefMode     string             `json:"defMode"`
-	DefFps      int                `json:"defFps"`
-	DefDisplay  string             `json:"defDisplay"`
-	StopFirst   bool               `json:"stopFirst"`
-	AutoWall    bool               `json:"autoWall"`
-	SmallWindow bool               `json:"smallWindow"`
-	GapSec      int                `json:"gapSec"`
-	ScreenW     int                `json:"screenW"`
-	ScreenH     int                `json:"screenH"`
-	Slots       []GroupSlotPayload `json:"slots"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Layout      string `json:"layout"`
+	Cols        int    `json:"cols"`
+	Rows        int    `json:"rows"`
+	Aspect      string `json:"aspect,omitempty"`
+	DefMode     string `json:"defMode"`
+	DefFps      int    `json:"defFps"`
+	DefDisplay  string `json:"defDisplay"`
+	StopFirst   bool   `json:"stopFirst"`
+	AutoWall    bool   `json:"autoWall"`
+	SmallWindow bool   `json:"smallWindow"`
+	GapSec      int    `json:"gapSec"`
+	// 窗口形态：free 自由小窗 / native 跟随游戏 / fullscreen 全屏
+	WindowMode string `json:"windowMode"`
+	// 容器形态：independent 各自独立 / dock 多容器分屏
+	ContainerMode string                    `json:"containerMode"`
+	TemplateID    string                    `json:"templateId"`
+	ComposeDSL    string                    `json:"composeDsl"`
+	AutoSwapFocus bool                      `json:"autoSwapFocus"`
+	PrimaryAspect string                    `json:"primaryAspect"`
+	AuxAspect     string                    `json:"auxAspect"`
+	PrimaryKeys   []string                  `json:"primaryKeys"`
+	Docks         []win.DockContainerConfig `json:"docks"`
+	ScreenW       int                       `json:"screenW"`
+	ScreenH       int                       `json:"screenH"`
+	Slots         []GroupSlotPayload        `json:"slots"`
+}
+
+// MultiLaunchOptions 一次多开请求的完整参数。
+//
+// 为什么用结构体而不是继续加长参数表：多开弹窗现在要透传自由小窗这一层的
+// 参数（模板 / DSL / 主位比例 / 自动切主位），再往下加只会让调用点无法阅读。
+// 老调用方（不带任何新字段）行为完全不变：WindowMode 为空即走传统网格。
+type MultiLaunchOptions struct {
+	IDs     []string
+	Cols    int
+	Rows    int
+	W       int
+	H       int
+	Display string // 空 / "tile" = 平铺；"cascade[:方案]" = 堆叠；"fullscreen" = 全屏
+	// 本次多开的画质 / 帧率覆盖（空 / 0 = 跟随各账号自己的配置）
+	QualityMode string
+	QualityFps  int
+	// 自由小窗：WindowMode = "free" 时按 Compose 模板求解矩形
+	WindowMode    string
+	TemplateID    string
+	ComposeDSL    string
+	PrimaryAspect string
+	AuxAspect     string
+	AutoSwapFocus bool
+	// PrimaryKeys 为空时由后端把第一个账号当主位
+	PrimaryKeys []string
 }
 
 // Server 是对外的本地 Web 服务。
@@ -327,6 +377,7 @@ func (s *Server) Handler() http.Handler {
 	// 多开：一次启动多个客户端，每个账号一个。
 	// 带 cols/rows 时，窗口就绪后由后端自动按网格排列（正方形网格，保持画面比例）；
 	// w/h 是自定义窗口尺寸（0 = 铺满格子）。
+	// windowMode = "free" 时改走自由小窗：模板 / DSL / 主位比例由后端求解矩形。
 	mux.HandleFunc("/api/launch-multi", func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			IDs     []string `json:"ids"`
@@ -338,18 +389,47 @@ func (s *Server) Handler() http.Handler {
 			// QualityMode/QualityFps 是多开弹窗里选的"本次覆盖"；空/0 = 按各账号自己的配置
 			QualityMode string `json:"qualityMode"`
 			QualityFps  int    `json:"qualityFps"`
+			// 自由小窗（全部可选）：窗口形态与声明式布局参数
+			WindowMode    string   `json:"windowMode"`
+			TemplateID    string   `json:"templateId"`
+			ComposeDSL    string   `json:"composeDsl"`
+			PrimaryAspect string   `json:"primaryAspect"`
+			AuxAspect     string   `json:"auxAspect"`
+			AutoSwapFocus bool     `json:"autoSwapFocus"`
+			PrimaryKeys   []string `json:"primaryKeys"`
 		}
-		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body)
+		// 布局 DSL 可能比请求体里其它字段大得多，上限放宽到 256 KB
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<18)).Decode(&body)
+		opts := MultiLaunchOptions{
+			IDs:           body.IDs,
+			Cols:          body.Cols,
+			Rows:          body.Rows,
+			W:             body.W,
+			H:             body.H,
+			Display:       body.Display,
+			QualityMode:   body.QualityMode,
+			QualityFps:    body.QualityFps,
+			WindowMode:    strings.ToLower(strings.TrimSpace(body.WindowMode)),
+			TemplateID:    strings.TrimSpace(body.TemplateID),
+			ComposeDSL:    body.ComposeDSL,
+			PrimaryAspect: body.PrimaryAspect,
+			AuxAspect:     body.AuxAspect,
+			AutoSwapFocus: body.AutoSwapFocus,
+			PrimaryKeys:   body.PrimaryKeys,
+		}
 		var msg string
 		var err error
-		if body.Display != "" || (body.Cols >= 1 && body.Rows >= 1) {
+		// 只有"真的要排列"的请求才走排列路径；纯启动保持旧行为（不排窗口）。
+		arrange := opts.Display != "" || (opts.Cols >= 1 && opts.Rows >= 1) ||
+			opts.WindowMode != "" || opts.TemplateID != "" || opts.ComposeDSL != ""
+		if arrange {
 			if s.hooks.StartManyLayout != nil {
-				msg, err = s.hooks.StartManyLayout(body.IDs, body.Cols, body.Rows, body.W, body.H, body.Display, body.QualityMode, body.QualityFps)
+				msg, err = s.hooks.StartManyLayout(opts)
 			} else {
-				msg, err = s.hooks.StartMany(body.IDs)
+				msg, err = s.hooks.StartMany(opts.IDs)
 			}
 		} else {
-			msg, err = s.hooks.StartMany(body.IDs)
+			msg, err = s.hooks.StartMany(opts.IDs)
 		}
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
@@ -1227,6 +1307,145 @@ func (s *Server) Handler() http.Handler {
 			res["ok"] = true
 		}
 		writeJSON(w, res)
+	})
+
+	// —— WebView2 单页容器 API ——
+	mux.HandleFunc("/api/dock/state", func(w http.ResponseWriter, r *http.Request) {
+		dockID := strings.TrimSpace(r.URL.Query().Get("id"))
+		if dockID == "" || s.hooks.DockState == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "缺少容器 id"})
+			return
+		}
+		st, ok := s.hooks.DockState(dockID)
+		if !ok {
+			writeJSON(w, map[string]any{"ok": false, "message": "容器不存在或已关闭"})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "dock": st})
+	})
+
+	mux.HandleFunc("/api/dock/layout", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID     string `json:"dockId"`
+			LayoutJSON string `json:"layoutJson"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockSaveLayout == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockSaveLayout(body.DockID, body.LayoutJSON); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/dock/detach", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			SourceDockID string         `json:"sourceDockId"`
+			PIDs         []uint32       `json:"pids"`
+			Title        string         `json:"title"`
+			Rect         win.TargetRect `json:"rect"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockDetach == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		newID, err := s.hooks.DockDetach(body.SourceDockID, body.PIDs, body.Title, body.Rect)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "dockId": newID})
+	})
+
+	mux.HandleFunc("/api/dock/merge", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			SourceDockID string `json:"sourceDockId"`
+			TargetDockID string `json:"targetDockId"`
+			TargetSide   string `json:"targetSide"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockMerge == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockMerge(body.SourceDockID, body.TargetDockID, body.TargetSide); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/dock/close-game", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID string `json:"dockId"`
+			PID    uint32 `json:"pid"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockCloseGame == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockCloseGame(body.DockID, body.PID); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/dock/close-container", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID    string `json:"dockId"`
+			StopGames bool   `json:"stopGames"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockCloseContainer == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockCloseContainer(body.DockID, body.StopGames); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
 	})
 
 	return mux
