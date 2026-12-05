@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
@@ -193,6 +194,42 @@ func TestMaskDisplay(t *testing.T) {
 	for in, want := range cases {
 		if got := maskDisplay(in); got != want {
 			t.Fatalf("maskDisplay(%q) = %q，期望 %q", in, got, want)
+		}
+	}
+}
+
+// workspace：整份排列从文件读出来原样下发（文件 = docks json 里 layoutJson 那种结构）。
+func TestParseCtlWorkspace(t *testing.T) {
+	layout := `{"dockId":"dock-1","centerSlots":[{"accountKey":"k1"}],"sidebars":{"top":{"slots":[{"accountKey":"k2"}],"weights":[1]}}}`
+	path := filepath.Join(t.TempDir(), "ws.json")
+	if err := os.WriteFile(path, []byte(layout), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reqs, err := parseCtl("workspace", []string{"dock-1", path})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(reqs) != 1 || reqs[0].Method != http.MethodPost || reqs[0].Path != "/api/ctl/dock-cmd" {
+		t.Fatalf("workspace 应解析成 1 条 POST /api/ctl/dock-cmd: %+v", reqs)
+	}
+	var want any
+	_ = json.Unmarshal([]byte(`{"dockId":"dock-1","cmd":{"op":"workspace","ws":`+layout+`}}`), &want)
+	if got := ctlBody(t, reqs[0]); !reflect.DeepEqual(got, want) {
+		t.Fatalf("workspace 请求体不对:\n got %#v\nwant %v", got, want)
+	}
+
+	// 参数个数不对 / 文件读不到 / 不是排列 JSON
+	bad := filepath.Join(t.TempDir(), "bad.json")
+	if err := os.WriteFile(bad, []byte(`{"foo":1}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range [][]string{
+		{"dock-1"},
+		{"dock-1", filepath.Join(t.TempDir(), "nope.json")},
+		{"dock-1", bad},
+	} {
+		if _, err := parseCtl("workspace", args); err == nil {
+			t.Fatalf("workspace %v 应报错", args)
 		}
 	}
 }

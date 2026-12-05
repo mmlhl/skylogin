@@ -255,6 +255,24 @@ func parseCtl(verb string, args []string) ([]ctlRequest, error) {
 		}
 		return dockCmdRequests(args[0], map[string]any{"op": verb}), nil
 
+	case "workspace":
+		// 整份排列一起下发：文件内容就是 docks json 里 layoutJson 那种结构（槽位按账号键
+		// 对上当前窗口，pid 不必一致），效果同逐个 slot / side / weights，适合备份后还原
+		if len(args) != 2 {
+			return nil, fmt.Errorf("workspace 需要 2 个参数：<容器id> <排列JSON文件>")
+		}
+		raw, err := os.ReadFile(args[1])
+		if err != nil {
+			return nil, fmt.Errorf("读不到排列文件: %w", err)
+		}
+		var probe struct {
+			CenterSlots []json.RawMessage `json:"centerSlots"`
+		}
+		if err := json.Unmarshal(raw, &probe); err != nil || probe.CenterSlots == nil {
+			return nil, fmt.Errorf("排列文件不是合法的排列 JSON（应为带 centerSlots 数组的对象）")
+		}
+		return dockCmdRequests(args[0], map[string]any{"op": "workspace", "ws": json.RawMessage(raw)}), nil
+
 	case "merge":
 		// 把脱离出去的容器合回来（顶栏「合并」菜单被游戏画面挡住时的备用入口）
 		if len(args) < 2 || len(args) > 3 {
@@ -320,7 +338,7 @@ func ctlUsage() string {
   ping                                      打印登录器地址、进程号、版本
   groups [json]                             列出全部启动组（json = 原样打印接口 JSON）
   launch <组id>                             按启动组拉起客户端
-  docks [json]                              列出容器与槽位实测状态
+  docks [json]                              列出容器与槽位实测状态（窗口不在自己格子里时标「偏移Npx」）
   dock-rect <容器id 或 *> <x> <y> <w> <h>    改容器窗口矩形（物理像素）
   preset <容器id> <auto|top|right|dual|grid>  切换容器预设
   slot <容器id> <pid> <center|top|right|left|bottom>  把窗口挪到指定区域
@@ -328,6 +346,7 @@ func ctlUsage() string {
   weights <容器id> <side> <w1,w2,…>          改侧边栏槽位比例
   save <容器id 或 *>                        把当前排列写回启动组（同容器页「保存」）
   reset <容器id 或 *>                       放弃手动调整，回到启动时 / 上次保存的排列
+  workspace <容器id> <json文件>             整份排列一起下发（同 docks json 的 layoutJson 格式）
   merge <源容器id> <目标容器id> [top|right|left|bottom]  把脱离出去的容器合回来
   close <容器id 或 *> [stop=0|1]             关容器（默认连游戏一起停）
   stop                                       停掉全部客户端`
@@ -459,7 +478,7 @@ func runOneCtlRequest(client *http.Client, url, target string, req ctlRequest) e
 		if msg == "" {
 			msg = "指令执行失败"
 		}
-		return fmt.Errorf("%s", msg)
+		return fmt.Errorf("%s", maskDisplay(msg))
 	}
 	line := printCtlResult(req.Path, url, out)
 	if target != "" {
@@ -487,10 +506,10 @@ func printCtlResult(path, url string, out map[string]any) string {
 		if msg == "" {
 			msg = "启动指令已受理"
 		}
-		return msg
+		return maskDisplay(msg)
 	}
 	if msg, _ := out["message"].(string); msg != "" {
-		return msg
+		return maskDisplay(msg)
 	}
 	return "完成"
 }
@@ -588,7 +607,12 @@ func formatCtlDocks(docks []any) string {
 			if anyBool(s["isPrimary"]) {
 				b.WriteString(" 主位")
 			}
-			fmt.Fprintf(&b, " %s %s", ctlRectText(s["rect"]), maskDisplay(label))
+			fmt.Fprintf(&b, " %s", ctlRectText(s["rect"]))
+			// 页面报了期望位置、实测却对不上（超过 4px）：窗口没待在自己的格子里
+			if drift := anyInt(s["drift"]); drift > 4 {
+				fmt.Fprintf(&b, " 偏移%dpx", drift)
+			}
+			fmt.Fprintf(&b, " %s", maskDisplay(label))
 		}
 	}
 	return b.String()
@@ -604,11 +628,13 @@ func ctlRectText(v any) string {
 	return fmt.Sprintf("%d,%d %dx%d", x, y, w, h)
 }
 
-// anyInt JSON 数字转 int（解码后是 float64）。
+// anyInt 数字转 int：JSON 解码后是 float64，进程内直接塞进 map 的 int 也认。
 func anyInt(v any) int {
 	switch n := v.(type) {
 	case float64:
 		return int(n)
+	case int:
+		return n
 	}
 	return 0
 }

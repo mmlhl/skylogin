@@ -172,6 +172,7 @@ type Hooks struct {
 	DockSaveLayout     func(dockID, layoutJSON string, persist bool) error
 	DockSetPreset      func(dockID, preset string) error
 	DockSetAutoSwap    func(dockID string, on bool) error
+	DockSaveSlots      func(dockID, viewportJSON string) error
 	DockDetach         func(sourceDockID string, pids []uint32, title string, rect win.TargetRect) (string, error)
 	DockMerge          func(sourceDockID, targetDockID, targetSide string) error
 	DockCloseGame      func(dockID string, pid uint32) error
@@ -1420,6 +1421,32 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		if err := s.hooks.DockSetAutoSwap(body.DockID, body.On); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	// 容器页每次同步槽位后报上来的「页面上各槽位的矩形」：只存内存，给 --ctl docks
+	// 算每个窗口的期望位置和偏移。
+	mux.HandleFunc("/api/dock/slots", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID   string          `json:"dockId"`
+			Viewport json.RawMessage `json:"viewport"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.DockID == "" || len(body.Viewport) == 0 {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockSaveSlots == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockSaveSlots(body.DockID, string(body.Viewport)); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}

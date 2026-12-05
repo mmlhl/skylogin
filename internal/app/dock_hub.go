@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"sort"
@@ -29,6 +30,23 @@ type WebDockPeer struct {
 	Count int    `json:"count"`
 }
 
+// WebDockSlotRect 容器页上报的单个槽位矩形（CSS 像素，相对页面左上角）。
+type WebDockSlotRect struct {
+	PID     uint32  `json:"pid"`
+	Visible bool    `json:"visible"`
+	X       float64 `json:"x"`
+	Y       float64 `json:"y"`
+	W       float64 `json:"w"`
+	H       float64 `json:"h"`
+}
+
+// WebDockViewport 容器页最近一次同步槽位时的页面尺寸和各槽位矩形。
+type WebDockViewport struct {
+	CssW  float64           `json:"cssW"`
+	CssH  float64           `json:"cssH"`
+	Slots []WebDockSlotRect `json:"slots"`
+}
+
 // WebDockRecord 单个 WebView2 单页容器的运行时状态。
 type WebDockRecord struct {
 	ID         string         `json:"id"`
@@ -42,9 +60,11 @@ type WebDockRecord struct {
 	LayoutJSON string `json:"layoutJson,omitempty"`
 	// LiveJSON 页面最新排列的内存快照（不落盘、不写回启动组），只给 --ctl docks 报区域用。
 	// 手动调整在点「保存」之前只进这里，不能冲掉 LayoutJSON。
-	LiveJSON  string `json:"-"`
-	MergeHint string `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
-	Version   int64  `json:"version"`
+	LiveJSON string `json:"-"`
+	// Viewport 页面最近一次同步的槽位矩形（只存内存）：--ctl docks 用它算期望位置和偏移。
+	Viewport  WebDockViewport `json:"-"`
+	MergeHint string          `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
+	Version   int64           `json:"version"`
 	// GroupID 是哪套启动组拉起的；手工脱离出来的容器为空。
 	GroupID string `json:"groupId,omitempty"`
 	// Preset 容器预设：auto/top/right/dual/grid/custom；空 = auto。
@@ -184,6 +204,7 @@ func buildWebDockSlots(sd win.SolvedDock, cellsByKey map[string]win.ClientCell) 
 func cloneWebDockRecord(r *WebDockRecord) WebDockRecord {
 	cp := *r
 	cp.Slots = append([]WebDockSlot(nil), r.Slots...)
+	cp.Viewport.Slots = append([]WebDockSlotRect(nil), r.Viewport.Slots...)
 	return cp
 }
 
@@ -320,6 +341,29 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 	if persist && groupID != "" {
 		writeBackDockLayout(groupID, dockID, layoutJSON, "custom")
 	}
+	return nil
+}
+
+// SaveWebDockSlots 记下容器页最近一次同步的槽位矩形（只存内存，不落盘）：--ctl docks
+// 拿它算每个窗口的期望位置和偏移，窗口叠在一起 / 空一格时能直接看出是谁没到位。
+func SaveWebDockSlots(dockID, viewportJSON string) error {
+	if len(viewportJSON) > dockLayoutJSONLimit {
+		return nil
+	}
+	var vp WebDockViewport
+	if err := json.Unmarshal([]byte(viewportJSON), &vp); err != nil {
+		return fmt.Errorf("槽位矩形不是合法 JSON")
+	}
+	if len(vp.Slots) > 64 {
+		vp.Slots = vp.Slots[:64]
+	}
+	dockHubMu.Lock()
+	defer dockHubMu.Unlock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		return fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	rec.Viewport = vp
 	return nil
 }
 
@@ -489,7 +533,54 @@ var (
 		return r, ok
 	}
 	dockWinRectFn = win.WebDockWindowRect
+	// 容器客户区（页面就铺在这块上面）：把页面矩形换算成屏幕坐标的基准
+	dockClientRectFn = win.WebDockClientRect
 )
+
+// dockExpectRect 页面上报的槽位 CSS 矩形 → 屏幕物理矩形。算法与容器进程吸附窗口时一致
+// （按客户区 / 页面尺寸分别缩放，再钳制在客户区内）；不可见的、退化成 20px 以内的
+// 矩形没有期望位置。
+func dockExpectRect(vp WebDockViewport, client win.TargetRect, s WebDockSlotRect) (win.TargetRect, bool) {
+	if !s.Visible || vp.CssW < 100 || vp.CssH < 100 || client.W <= 0 || client.H <= 0 || s.W <= 20 || s.H <= 20 {
+		return win.TargetRect{}, false
+	}
+	clamp := func(v, lo, hi int) int {
+		if v < lo {
+			return lo
+		}
+		if v > hi {
+			return hi
+		}
+		return v
+	}
+	sx := float64(client.W) / vp.CssW
+	sy := float64(client.H) / vp.CssH
+	l := clamp(int(math.Round(s.X*sx)), 0, client.W)
+	t := clamp(int(math.Round(s.Y*sy)), 0, client.H)
+	r := clamp(int(math.Round((s.X+s.W)*sx)), 0, client.W)
+	b := clamp(int(math.Round((s.Y+s.H)*sy)), 0, client.H)
+	if r-l <= 20 || b-t <= 20 {
+		return win.TargetRect{}, false
+	}
+	return win.TargetRect{X: client.X + l, Y: client.Y + t, W: r - l, H: b - t}, true
+}
+
+// rectDriftPx 两个矩形 x / y / 宽 / 高 四项差值里最大的那个绝对值（像素）。
+func rectDriftPx(a, b win.TargetRect) int {
+	abs := func(v int) int {
+		if v < 0 {
+			return -v
+		}
+		return v
+	}
+	d := abs(a.X - b.X)
+	for _, v := range []int{abs(a.Y - b.Y), abs(a.W - b.W), abs(a.H - b.H)} {
+		if v > d {
+			d = v
+		}
+	}
+	return d
+}
 
 // ListWebDocks 给 --ctl docks 用的容器清单：静态记录 + 实测窗口矩形，按容器 id 排序。
 func ListWebDocks() []map[string]any {
@@ -523,11 +614,16 @@ func ListWebDocks() []map[string]any {
 		} else {
 			item["winRect"] = nil
 		}
+		// 页面的实时排列（手动调整过、还没保存的就是它；没调整过时为空）
+		item["liveJson"] = rec.LiveJSON
 		// 区域优先看页面的最新快照；预设排列没保存过也能报出来
 		zones := dockSlotZones(rec.LiveJSON)
 		if len(zones) == 0 {
 			zones = dockSlotZones(rec.LayoutJSON)
 		}
+		// 期望位置 = 页面上报的矩形换算到屏幕；偏移 = 实测和期望差的最大值（像素）
+		client, hasClient := dockClientRectFn(rec.ID)
+		vp := rec.Viewport
 		slots := make([]map[string]any, 0, len(rec.Slots))
 		for _, sl := range rec.Slots {
 			entry := map[string]any{
@@ -539,10 +635,24 @@ func ListWebDocks() []map[string]any {
 				"alive":      sl.Alive,
 				"zone":       zones[sl.PID],
 			}
-			if r, ok := dockSlotRectFn(sl.PID); ok {
-				entry["rect"] = map[string]any{"x": r.X, "y": r.Y, "w": r.W, "h": r.H}
+			measured, hasMeasured := dockSlotRectFn(sl.PID)
+			if hasMeasured {
+				entry["rect"] = map[string]any{"x": measured.X, "y": measured.Y, "w": measured.W, "h": measured.H}
 			} else {
 				entry["rect"] = nil
+			}
+			if hasClient {
+				for i := range vp.Slots {
+					if vs := &vp.Slots[i]; vs.PID == sl.PID {
+						if ex, ok := dockExpectRect(vp, client, *vs); ok {
+							entry["expect"] = map[string]any{"x": ex.X, "y": ex.Y, "w": ex.W, "h": ex.H}
+							if hasMeasured {
+								entry["drift"] = rectDriftPx(measured, ex)
+							}
+						}
+						break
+					}
+				}
 			}
 			slots = append(slots, entry)
 		}

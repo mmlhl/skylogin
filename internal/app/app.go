@@ -342,6 +342,7 @@ func RunUI(title string) error {
 		DockSaveLayout:     SaveWebDockLayout,
 		DockSetPreset:      SetWebDockPreset,
 		DockSetAutoSwap:    SetWebDockAutoSwap,
+		DockSaveSlots:      SaveWebDockSlots,
 		DockDetach:         DetachWebDock,
 		DockMerge:          MergeWebDock,
 		DockCloseGame:      CloseWebDockGame,

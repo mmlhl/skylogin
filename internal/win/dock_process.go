@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"unsafe"
 )
 
 // WebDockProcessOpts 启动独立 WebView2 容器子进程的参数。
@@ -143,4 +144,29 @@ func WebDockWindowRect(dockID string) (TargetRect, bool) {
 	}
 	r, _, ok := WindowRectOfPID(uint32(pid))
 	return r, ok
+}
+
+// WebDockClientRect 容器窗口客户区的屏幕矩形（物理像素）。容器进程吸附游戏窗口时
+// 用的就是这块区域（ClientToScreen + GetClientRect）；--ctl docks 算期望位置要用同一
+// 基准，拿带边框的窗口矩形去算会偏。
+func WebDockClientRect(dockID string) (TargetRect, bool) {
+	pid, ok := WebDockProcessPID(dockID)
+	if !ok || pid <= 0 {
+		return TargetRect{}, false
+	}
+	g, _ := enterPhysicalPixels()
+	defer g.restore()
+	h := MainWindowOfPID(uint32(pid))
+	if h == 0 {
+		return TargetRect{}, false
+	}
+	var cr windowRect
+	var origin point
+	if r1, _, _ := procGetClientRect.Call(h, uintptr(unsafe.Pointer(&cr))); r1 == 0 || cr.right <= cr.left || cr.bottom <= cr.top {
+		return TargetRect{}, false
+	}
+	if r2, _, _ := procClientToScreen.Call(h, uintptr(unsafe.Pointer(&origin))); r2 == 0 {
+		return TargetRect{}, false
+	}
+	return TargetRect{X: int(origin.X), Y: int(origin.Y), W: int(cr.right - cr.left), H: int(cr.bottom - cr.top)}, true
 }
