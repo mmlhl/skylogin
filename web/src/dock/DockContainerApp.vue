@@ -443,6 +443,8 @@ import {
   type DockWorkspaceState,
   type DockZoneId,
 } from "./dockState";
+import { buildPresetWorkspace, normalizePresetId, type BuiltinPreset, type PresetId } from "./presetLayout";
+import { refitWorkspace, shouldRestoreLayout } from "./dockPresetApply";
 
 type PeerDock = { id: string; name: string; count: number };
 
@@ -460,6 +462,8 @@ declare global {
     __dockOnNativeRestore?: () => void;
     __dockCloseMenus?: () => void;
     __dockOnGameFocused?: (pid: number) => void;
+    __dockSetWindowRect?: (x: number, y: number, w: number, h: number) => Promise<void> | void;
+    __dockRebuildPreset?: (preset: string) => Promise<void> | void;
   }
 }
 
@@ -483,6 +487,21 @@ let lastSyncSig = "";
 let syncTimer: number | null = null;
 let pollTimer: number | null = null;
 let ro: ResizeObserver | null = null;
+/** 当前生效的预设 id；用户手动调整过或恢复了记住的排列后变 custom */
+let currentPreset: PresetId = "auto";
+/** 预设排出来、且用户还没手动调过 = true（此时容器拉伸会自动按预设重排） */
+let pristine = false;
+/** 最近一次轮询的 cmdSeq，用于识别新指令 */
+let lastCmdSeq = 0;
+/** 自动切主位进行中：applyWorkspace 期间不持久化 */
+let autoSwapping = false;
+/** 最近一次轮询拿到的远端槽位，供 workspace 指令 reconcile 用 */
+let lastRemoteSlots: DockSlotItem[] = [];
+/** 容器拉伸后的预设重排防抖定时器 */
+let refitTimer: number | null = null;
+/** 上次按预设构建时的可排区域尺寸，尺寸没变就不重排 */
+let lastPresetW = 0;
+let lastPresetH = 0;
 
 const totalSlotCount = computed(() => {
   let n = ws.value.centerSlots.length;
@@ -494,6 +513,15 @@ const totalSlotCount = computed(() => {
 
 const centerGridStyle = computed(() => {
   const n = ws.value.centerSlots.length;
+  const centerCols = ws.value.centerCols;
+  if (centerCols > 0 && n > 0) {
+    const cols = Math.min(centerCols, n);
+    const rows = Math.ceil(n / cols);
+    return {
+      gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
+      gridTemplateRows: `repeat(${rows}, minmax(0, 1fr))`,
+    };
+  }
   if (n <= 1) return { gridTemplateColumns: "1fr", gridTemplateRows: "1fr" };
   if (n === 2) return { gridTemplateColumns: "1fr 1fr", gridTemplateRows: "1fr" };
   if (n <= 4) return { gridTemplateColumns: "1fr 1fr", gridTemplateRows: "1fr 1fr" };
@@ -603,9 +631,19 @@ function focusGame(pid: number) {
   window.__dockFocusGame?.(pid);
 }
 
-async function applyWorkspace(next: DockWorkspaceState, forceSync = false) {
+/** 用户手动调过排列：不再是纯预设排列，拉伸后也不自动重排 */
+function markManuallyAdjusted() {
+  pristine = false;
+  currentPreset = "custom";
+}
+
+async function applyWorkspace(next: DockWorkspaceState, forceSync = false, persist = true) {
   ws.value = next;
-  persistLayout();
+  const doPersist = persist && !autoSwapping;
+  if (doPersist) {
+    markManuallyAdjusted();
+  }
+  persistLayout(doPersist);
   await nextTick();
   performSyncSlots(forceSync);
 }
@@ -662,6 +700,7 @@ function startSidebarResize(side: DockSide, ev: PointerEvent) {
     window.removeEventListener("pointerup", onUp);
     inMotion.value = false;
     setCover(false);
+    markManuallyAdjusted();
     persistLayout();
     await nextTick();
     performSyncSlots();
@@ -705,6 +744,7 @@ function startSlotResize(side: DockSide, index: number, axis: "x" | "y", ev: Poi
     window.removeEventListener("pointerup", onUp);
     inMotion.value = false;
     setCover(false);
+    markManuallyAdjusted();
     persistLayout();
     await nextTick();
     performSyncSlots();
@@ -818,16 +858,149 @@ function allMockSlots(): DockSlotItem[] {
   return out;
 }
 
-function persistLayout() {
-  if (isMock) return;
+function persistLayout(persist = true) {
+  if (isMock || !persist) return;
   fetch("/api/dock/layout", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       dockId: ws.value.dockId,
       layoutJson: JSON.stringify(ws.value),
+      persist,
     }),
   }).catch(() => {});
+}
+
+const VALID_ZONES: readonly DockZoneId[] = ["center", "top", "right", "left", "bottom"];
+
+function asDockSide(v: unknown): DockSide | null {
+  return v === "left" || v === "right" || v === "top" || v === "bottom" ? v : null;
+}
+
+/**
+ * 指令通道（规格 W2 §2.1）：解析后端放进轮询状态里的命令并执行。
+ * moveSlot / resizeSidebar / setWeights / workspace 视为用户动作（applyWorkspace 里
+ * 会置 pristine=false、currentPreset="custom" 并持久化）；setRect 只调原生桥、不改排列。
+ * 未知 op、解析失败：console.warn 后忽略。
+ */
+async function runDockCommand(json: string) {
+  let cmd: Partial<Record<string, unknown>>;
+  try {
+    cmd = JSON.parse(json) as Partial<Record<string, unknown>>;
+  } catch {
+    console.warn("[dock] cmd 解析失败，忽略:", json);
+    return;
+  }
+  if (!cmd || typeof cmd !== "object") {
+    console.warn("[dock] cmd 不是对象，忽略:", json);
+    return;
+  }
+  switch (cmd.op) {
+    case "setRect": {
+      const { x, y, w, h } = cmd;
+      if (
+        typeof x === "number" && Number.isFinite(x) &&
+        typeof y === "number" && Number.isFinite(y) &&
+        typeof w === "number" && Number.isFinite(w) &&
+        typeof h === "number" && Number.isFinite(h)
+      ) {
+        window.__dockSetWindowRect?.(x, y, w, h);
+      } else {
+        console.warn("[dock] setRect 参数非法，忽略:", json);
+      }
+      return;
+    }
+    case "moveSlot": {
+      const pid = Number(cmd.pid);
+      const zone = cmd.zone;
+      if (!Number.isFinite(pid) || typeof zone !== "string" || !VALID_ZONES.includes(zone as DockZoneId)) {
+        console.warn("[dock] moveSlot 参数非法，忽略:", json);
+        return;
+      }
+      await applyWorkspace(moveSlotToZone(ws.value, pid, zone as DockZoneId), true);
+      return;
+    }
+    case "resizeSidebar": {
+      const side = asDockSide(cmd.side);
+      const sizePx = Number(cmd.sizePx);
+      if (!side || !Number.isFinite(sizePx) || !ws.value.sidebars[side]) {
+        console.warn("[dock] resizeSidebar 参数非法，忽略:", json);
+        return;
+      }
+      await applyWorkspace(resizeSidebar(ws.value, side, sizePx), true);
+      return;
+    }
+    case "setWeights": {
+      const side = asDockSide(cmd.side);
+      const pane = side ? ws.value.sidebars[side] : undefined;
+      if (!side || !pane || !Array.isArray(cmd.weights)) {
+        console.warn("[dock] setWeights 参数非法 / 侧边栏不存在，忽略:", json);
+        return;
+      }
+      await applyWorkspace(
+        {
+          ...ws.value,
+          sidebars: {
+            ...ws.value.sidebars,
+            [side]: { ...pane, weights: normalizeWeights(pane.slots.length, cmd.weights as number[]) },
+          },
+        },
+        true,
+      );
+      return;
+    }
+    case "workspace": {
+      const incoming = cmd.ws as DockWorkspaceState | undefined;
+      if (!incoming || !Array.isArray(incoming.centerSlots)) {
+        console.warn("[dock] workspace 指令缺少合法 ws，忽略:", json);
+        return;
+      }
+      await applyWorkspace(reconcileRemoteSlots(incoming, lastRemoteSlots), true);
+      return;
+    }
+    default:
+      console.warn("[dock] 未知 cmd op，忽略:", cmd.op);
+  }
+}
+
+/**
+ * 外部改了预设（规格 W2 §2.2）：用「当前视觉顺序 + 当前主位」按新预设重建，
+ * 不持久化，pristine 置 true。mock 模式经 window.__dockRebuildPreset 也能调。
+ */
+async function rebuildByPreset(preset: BuiltinPreset) {
+  lastPresetW = window.innerWidth - 2;
+  lastPresetH = window.innerHeight - 36;
+  ws.value = refitWorkspace(ws.value, preset, lastPresetW, lastPresetH);
+  currentPreset = preset;
+  pristine = true;
+  await nextTick();
+  performSyncSlots(true);
+}
+
+/** 容器拉伸后的预设重排（规格 W2 §4）：仅纯预设排列响应，防抖 250ms；拖动 / 原生缩放中不排。 */
+function schedulePresetRefit() {
+  if (currentPreset === "custom" || !pristine || inMotion.value) return;
+  if (refitTimer !== null) {
+    window.clearTimeout(refitTimer);
+  }
+  refitTimer = window.setTimeout(() => {
+    refitTimer = null;
+    void refitPreset();
+  }, 250);
+}
+
+/** 用当前窗口尺寸重算两条栏厚度；尺寸没变就不重排；不改 currentPreset / pristine、不持久化。 */
+async function refitPreset() {
+  if (currentPreset === "custom" || !pristine || inMotion.value) return;
+  const preset: BuiltinPreset = currentPreset;
+  const w = window.innerWidth - 2;
+  const h = window.innerHeight - 36;
+  if (w === lastPresetW && h === lastPresetH) return;
+  lastPresetW = w;
+  lastPresetH = h;
+  ws.value = refitWorkspace(ws.value, preset, w, h);
+  await nextTick();
+  performSyncSlots(true);
 }
 
 function scheduleSyncSlots(delayMs = 50, force = false) {
@@ -911,23 +1084,6 @@ function performSyncSlots(force = false) {
   window.__dockSyncSlots(JSON.stringify(payload));
 }
 
-function fitInitialSidebarSizes(state: DockWorkspaceState): DockWorkspaceState {
-  const vw = Math.max(480, window.innerWidth || 1280);
-  const vh = Math.max(320, window.innerHeight || 760);
-  const maxX = Math.max(150, Math.round(vw * 0.24));
-  const maxY = Math.max(120, Math.round(vh * 0.25));
-  let next = state;
-  for (const side of allSides) {
-    const sb = next.sidebars[side];
-    if (!sb) continue;
-    const cap = side === "left" || side === "right" ? maxX : maxY;
-    if (sb.sizePx > cap) {
-      next = resizeSidebar(next, side, cap);
-    }
-  }
-  return next;
-}
-
 function hasSlotHwndChanged(remoteSlots: DockSlotItem[]): boolean {
   const localByPid = new Map<number, number>();
   for (const sl of allMockSlots()) {
@@ -948,35 +1104,55 @@ async function refreshRemoteState() {
     if (!data?.ok || !data.dock) return;
     const d = data.dock;
     otherDocks.value = Array.isArray(d.otherDocks) ? d.otherDocks : [];
+    const remoteSlots: DockSlotItem[] = Array.isArray(d.slots) ? d.slots : [];
+    lastRemoteSlots = remoteSlots;
+
+    // 指令通道：放在 lastVersion === 0 分支之前，首轮也能收到命令
+    if ((d.cmdSeq ?? 0) !== lastCmdSeq) {
+      lastCmdSeq = d.cmdSeq ?? 0;
+      if (d.cmd) void runDockCommand(d.cmd);
+    }
+
     if (lastVersion === 0) {
       lastVersion = d.version || 1;
-      if (d.layoutJson) {
-        try {
-          const parsed = JSON.parse(d.layoutJson) as DockWorkspaceState;
-          ws.value = reconcileRemoteSlots(parsed, d.slots || []);
-          await nextTick();
-          performSyncSlots(true);
-          scheduleSyncSlots(350, true);
-          return;
-        } catch {
-          // ignore malformed saved layout
-        }
-      }
-      ws.value = fitInitialSidebarSizes(
-        buildInitialWorkspace(
-          d.templateId || "l_top_right",
-          d.slots || [],
+      if (shouldRestoreLayout(d.preset, d.layoutJson, remoteSlots.map((s) => s.accountKey))) {
+        // 恢复记住的排列（d.preset === "custom"，槽位集合与远端完全一致）
+        const parsed = JSON.parse(d.layoutJson as string) as DockWorkspaceState;
+        ws.value = reconcileRemoteSlots(parsed, remoteSlots);
+        currentPreset = "custom";
+      } else {
+        // 其余情况：按预设引擎排（preset 为 custom 但没恢复成功时回退 auto）
+        const preset = normalizePresetId(d.preset);
+        const builtin: BuiltinPreset = preset === "custom" ? "auto" : preset;
+        ws.value = buildPresetWorkspace(
+          builtin,
+          remoteSlots,
           d.id,
           d.name,
-          Boolean(d.autoSwap)
-        )
-      );
+          Boolean(d.autoSwap),
+          window.innerWidth - 2,
+          window.innerHeight - 36
+        );
+        currentPreset = builtin;
+        pristine = true;
+        lastPresetW = window.innerWidth - 2;
+        lastPresetH = window.innerHeight - 36;
+      }
       await nextTick();
       performSyncSlots(true);
       scheduleSyncSlots(350, true);
       return;
     }
-    const remoteSlots: DockSlotItem[] = Array.isArray(d.slots) ? d.slots : [];
+
+    // 预设被外部改了（规格 W2 §2.2）：用新预设重建，不持久化
+    if (d.preset) {
+      const remotePreset = normalizePresetId(d.preset);
+      if (remotePreset !== currentPreset && remotePreset !== "custom") {
+        await rebuildByPreset(remotePreset);
+        return;
+      }
+    }
+
     if ((d.version || 0) !== lastVersion || hasSlotHwndChanged(remoteSlots)) {
       lastVersion = d.version || lastVersion;
       const existingPids = new Set(allMockSlots().map((s) => s.pid));
@@ -1009,7 +1185,19 @@ function loadMockWorkspace() {
     { pid: 1007, hwnd: 1007, accountKey: "a7", label: "小号 · 晨岛", isPrimary: false, alive: true },
     { pid: 1008, hwnd: 1008, accountKey: "a8", label: "小号 · 伊甸", isPrimary: false, alive: true },
   ];
-  ws.value = buildInitialWorkspace("l_top_right", mockSlots, "dock-mock", "IDEA 游戏工作台", true);
+  ws.value = buildPresetWorkspace(
+    "auto",
+    mockSlots,
+    "dock-mock",
+    "IDEA 游戏工作台",
+    true,
+    window.innerWidth - 2,
+    window.innerHeight - 36
+  );
+  currentPreset = "auto";
+  pristine = true;
+  lastPresetW = window.innerWidth - 2;
+  lastPresetH = window.innerHeight - 36;
   otherDocks.value = [{ id: "dock-peer-1", name: "副屏容器", count: 2 }];
 }
 
@@ -1026,14 +1214,21 @@ onMounted(async () => {
   };
   window.__dockOnNativeResize = () => {
     scheduleSyncSlots(30);
+    schedulePresetRefit();
   };
   window.__dockOnNativeRestore = () => {
     scheduleSyncSlots(40, true);
+    schedulePresetRefit();
   };
   window.__dockCloseMenus = () => {
     if (openMenu.value) {
       openMenu.value = "";
     }
+  };
+  window.__dockRebuildPreset = (preset: string) => {
+    const p = normalizePresetId(preset);
+    if (p === "custom") return;
+    void rebuildByPreset(p);
   };
   window.__dockOnGameFocused = (pid: number) => {
     focusedPid.value = pid;
@@ -1041,13 +1236,21 @@ onMounted(async () => {
       return;
     }
     if (ws.value.autoSwap && ws.value.centerSlots[0]?.pid !== pid) {
-      onSwapPrimary(pid);
+      // 自动切主位：只存内存，不写回启动组（persist = false）
+      // applyWorkspace 在首个 await 前同步调 persistLayout，这里的标志位覆盖到它即可
+      autoSwapping = true;
+      try {
+        onSwapPrimary(pid);
+      } finally {
+        autoSwapping = false;
+      }
     }
   };
 
   ro = new ResizeObserver(() => {
     if (!inMotion.value) {
       scheduleSyncSlots(30);
+      schedulePresetRefit();
     }
   });
   ro.observe(document.documentElement);
@@ -1058,13 +1261,14 @@ onMounted(async () => {
     performSyncSlots(true);
   } else {
     await refreshRemoteState();
-    pollTimer = window.setInterval(refreshRemoteState, 3000);
+    pollTimer = window.setInterval(refreshRemoteState, 1000);
   }
 });
 
 onBeforeUnmount(() => {
   if (syncTimer !== null) window.clearTimeout(syncTimer);
   if (pollTimer !== null) window.clearInterval(pollTimer);
+  if (refitTimer !== null) window.clearTimeout(refitTimer);
   ro?.disconnect();
 });
 </script>
