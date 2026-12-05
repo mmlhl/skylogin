@@ -552,6 +552,46 @@ export function swapSlotWithPrimary(state: DockWorkspaceState, pid: number): Doc
   return state;
 }
 
+/**
+ * 已保存的排列里记的是上次那批进程的 pid，而 pid 每次启动都会变。按账号键把槽位换成
+ * 这次的（所在区域、顺序、权重、折叠、栏厚都原样保留），再交给 reconcileRemoteSlots
+ * 对账——直接对账的话一个 pid 都对不上，会被全部当成新窗口扔进主区。
+ * 账号键对不上的槽位原样保留，由对账按「已退出」移除。
+ */
+export function remapSavedLayoutSlots(
+  state: DockWorkspaceState,
+  remoteSlots: DockSlotItem[],
+): DockWorkspaceState {
+  const byKey = new Map<string, DockSlotItem>();
+  for (const slot of remoteSlots) {
+    if (slot.accountKey) {
+      byKey.set(slot.accountKey, slot);
+    }
+  }
+  const remap = (slots: DockSlotItem[]): DockSlotItem[] =>
+    slots.map((slot) => {
+      const latest = byKey.get(slot.accountKey);
+      if (!latest) return slot;
+      return {
+        ...slot,
+        pid: latest.pid,
+        hwnd: latest.hwnd,
+        label: latest.label,
+        isPrimary: latest.isPrimary,
+        alive: latest.alive,
+      };
+    });
+
+  const nextSidebars = cloneSidebars(state.sidebars);
+  for (const side of ALL_SIDES) {
+    const pane = nextSidebars[side];
+    if (pane) {
+      nextSidebars[side] = { ...pane, slots: remap(pane.slots) };
+    }
+  }
+  return { ...state, centerSlots: remap(state.centerSlots), sidebars: nextSidebars };
+}
+
 /** 与远端最新槽位列表对账：更新已有槽位、移除已退出槽位、追加新槽位到 centerSlots，同时保留用户侧边栏位置/折叠/尺寸 */
 export function reconcileRemoteSlots(
   state: DockWorkspaceState,

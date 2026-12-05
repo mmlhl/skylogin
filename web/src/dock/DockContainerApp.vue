@@ -159,7 +159,7 @@
                     <button class="danger" title="关闭该游戏" @click="onCloseGame(slot)">✕</button>
                   </div>
                 </div>
-                <div class="slot-viewport" :ref="(el) => setViewportRef(slot.pid, el)">
+                <div class="slot-viewport" :data-slot-pid="slot.pid">
                   <div v-if="inMotion" class="slot-placeholder">
                     <div class="ph-badge">{{ slot.isPrimary ? '主视口' : '顶部栏' }}</div>
                     <div class="ph-name">{{ slot.label }}</div>
@@ -241,7 +241,7 @@
                       <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                     </div>
                   </div>
-                  <div class="slot-viewport" :ref="(el) => setViewportRef(slot.pid, el)">
+                  <div class="slot-viewport" :data-slot-pid="slot.pid">
                     <div v-if="inMotion" class="slot-placeholder">
                       <div class="ph-badge">左侧栏</div>
                       <div class="ph-name">{{ slot.label }}</div>
@@ -292,7 +292,7 @@
                   <button class="danger" title="关闭该游戏" @click="onCloseGame(slot)">✕</button>
                 </div>
               </div>
-              <div class="slot-viewport" :ref="(el) => setViewportRef(slot.pid, el)">
+              <div class="slot-viewport" :data-slot-pid="slot.pid">
                 <div v-if="inMotion" class="slot-placeholder center">
                   <div class="ph-badge" :class="{ primary: slot.isPrimary }">
                     {{ slot.isPrimary ? '★ 主控视口' : '主画布窗口' }}
@@ -355,7 +355,7 @@
                       <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                     </div>
                   </div>
-                  <div class="slot-viewport" :ref="(el) => setViewportRef(slot.pid, el)">
+                  <div class="slot-viewport" :data-slot-pid="slot.pid">
                     <div v-if="inMotion" class="slot-placeholder">
                       <div class="ph-badge">右侧栏</div>
                       <div class="ph-name">{{ slot.label }}</div>
@@ -436,7 +436,7 @@
                     <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                   </div>
                 </div>
-                <div class="slot-viewport" :ref="(el) => setViewportRef(slot.pid, el)">
+                <div class="slot-viewport" :data-slot-pid="slot.pid">
                   <div v-if="inMotion" class="slot-placeholder">
                     <div class="ph-badge">底部栏</div>
                     <div class="ph-name">{{ slot.label }}</div>
@@ -494,6 +494,7 @@ import {
   moveSlotToZone,
   normalizeWeights,
   reconcileRemoteSlots,
+  remapSavedLayoutSlots,
   removeSidebar,
   resizeSidebar,
   setSidebarWeightMode,
@@ -548,12 +549,12 @@ const inMotion = ref(false);
 const openMenu = ref<"" | "addSidebar" | "mergeDock">("");
 const focusedPid = ref<number>(0);
 const slotSizes = ref<Record<number, { w: number; h: number }>>({});
-const viewportMap = new Map<number, HTMLElement>();
 const mountedAt = Date.now();
 let lastVersion = 0;
 let lastSyncSig = "";
 let syncTimer: number | null = null;
 let pollTimer: number | null = null;
+let healTimer: number | null = null;
 let ro: ResizeObserver | null = null;
 /** 当前生效的预设 id；用户手动调整过或恢复了记住的排列后变 custom */
 let currentPreset: PresetId = "auto";
@@ -651,12 +652,21 @@ function sideIcon(side: DockSide): string {
   }
 }
 
-function setViewportRef(pid: number, el: unknown) {
-  if (el instanceof HTMLElement) {
-    viewportMap.set(pid, el);
-  } else {
-    viewportMap.delete(pid);
+/**
+ * 每个槽位的画面元素上带 data-slot-pid，同步前直接从 DOM 里现查。
+ * 以前用函数 ref 记在一张表里：窗口从主区挪到顶栏时，顶栏在模板里排在主区前面，
+ * 顶栏先渲染（新元素的 ref 先登记），主区后卸载（旧元素的空 ref 再把登记删掉），
+ * 这个窗口就从表里丢了，被当成「不可见」留在原地——两个窗口叠在一起、另一格空着。
+ */
+function collectViewportRects(): Map<number, DOMRect> {
+  const out = new Map<number, DOMRect>();
+  for (const el of document.querySelectorAll<HTMLElement>(".slot-viewport[data-slot-pid]")) {
+    const pid = Number(el.dataset.slotPid);
+    if (pid) {
+      out.set(pid, el.getBoundingClientRect());
+    }
   }
+  return out;
 }
 
 function slotSizeLabel(pid: number): string {
@@ -786,6 +796,9 @@ async function resetLayout() {
   // 恢复后按远端最新槽位对一遍账：期间退出的窗口不复活、新来的窗口不丢
   const remote = lastRemoteSlots.length > 0 ? lastRemoteSlots : allMockSlots();
   const restored = reconcileRemoteSlots(cloneWorkspace(savedWs), remote);
+  // 「自动切主位」开关不跟着排列走，以页面当前值为准（点开关时会写回容器记录 / 启动组）：
+  // 否则启动后关掉的开关，一点「重置」又自己亮回去
+  restored.autoSwap = ws.value.autoSwap;
   currentPreset = savedPreset;
   pristine = savedPristine;
   dirty.value = false;
@@ -1140,7 +1153,11 @@ async function runDockCommand(json: string) {
         console.warn("[dock] workspace 指令缺少合法 ws，忽略:", json);
         return;
       }
-      await applyWorkspace(reconcileRemoteSlots(incoming, lastRemoteSlots), true);
+      // 外部给的排列里 pid 可能是别的批次的，同样先按账号键换成本次槽位
+      const next = reconcileRemoteSlots(remapSavedLayoutSlots(incoming, lastRemoteSlots), lastRemoteSlots);
+      // 「自动切主位」开关以页面当前值为准，不采用下发排列里带的
+      next.autoSwap = ws.value.autoSwap;
+      await applyWorkspace(next, true);
       return;
     }
     default:
@@ -1207,11 +1224,11 @@ function performSyncSlots(force = false) {
   if (inMotion.value) return;
   const visibleMap = new Map<number, DOMRect>();
   const nextSizes: Record<number, { w: number; h: number }> = {};
+  const viewportRects = collectViewportRects();
 
   for (const sl of ws.value.centerSlots) {
-    const el = viewportMap.get(sl.pid);
-    if (el) {
-      const r = el.getBoundingClientRect();
+    const r = viewportRects.get(sl.pid);
+    if (r) {
       visibleMap.set(sl.pid, r);
       nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
     }
@@ -1220,9 +1237,8 @@ function performSyncSlots(force = false) {
     const sb = ws.value.sidebars[s];
     if (!sb || sb.collapsed) continue;
     for (const sl of sb.slots) {
-      const el = viewportMap.get(sl.pid);
-      if (el) {
-        const r = el.getBoundingClientRect();
+      const r = viewportRects.get(sl.pid);
+      if (r) {
         visibleMap.set(sl.pid, r);
         nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
       }
@@ -1270,8 +1286,29 @@ function performSyncSlots(force = false) {
   if (!force && sig === lastSyncSig) {
     return;
   }
+  const changed = sig !== lastSyncSig;
   lastSyncSig = sig;
   window.__dockSyncSlots(JSON.stringify(payload));
+  if (changed) {
+    reportSlotRects(payload);
+  }
+}
+
+/**
+ * 把这次同步的槽位矩形报给启动器（只存内存）：--ctl docks 用它算每个窗口的期望位置和
+ * 偏移，窗口叠在一起 / 空一格时能直接看出是谁没到位。只在矩形变了的时候报
+ * （兜底对位每 2 秒强制同步一次，多数时候没有变化）。
+ */
+function reportSlotRects(payload: { cssW: number; cssH: number; slots: unknown[] }) {
+  if (isMock) return;
+  fetch("/api/dock/slots", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      dockId: ws.value.dockId,
+      viewport: { cssW: payload.cssW, cssH: payload.cssH, slots: payload.slots },
+    }),
+  }).catch(() => {});
 }
 
 function hasSlotHwndChanged(remoteSlots: DockSlotItem[]): boolean {
@@ -1311,8 +1348,10 @@ async function refreshRemoteState() {
         const parsed = JSON.parse(d.layoutJson as string) as DockWorkspaceState;
         // 自动切主位以容器记录为准（页面里点过开关会写回它），排列快照里的不作数
         parsed.autoSwap = Boolean(d.autoSwap);
-        ws.value = reconcileRemoteSlots(parsed, remoteSlots);
+        // 快照里是上次那批进程的 pid：先按账号键换成这次的，否则对账时全被当成新窗口扔进主区
+        ws.value = reconcileRemoteSlots(remapSavedLayoutSlots(parsed, remoteSlots), remoteSlots);
         currentPreset = "custom";
+        persistLayout(false); // 只存内存，让 --ctl docks 启动后就能报出区域
       } else {
         // 其余情况：按预设引擎排（preset 为 custom 但没恢复成功时回退 auto）
         const preset = normalizePresetId(d.preset);
@@ -1466,12 +1505,17 @@ onMounted(async () => {
   } else {
     await refreshRemoteState();
     pollTimer = window.setInterval(refreshRemoteState, 1000);
+    // 兜底对位：每 2 秒按当前页面强制同步一次。窗口都在位时这次同步什么都不做；
+    // 哪一次同步没生效（窗口被游戏自己挪回去、刚才还不可用没纳管）最多 2 秒自动吸回，
+    // 不用等下一次排列变化，更不用用户去拖一下分隔条来触发。
+    healTimer = window.setInterval(() => performSyncSlots(true), 2000);
   }
 });
 
 onBeforeUnmount(() => {
   if (syncTimer !== null) window.clearTimeout(syncTimer);
   if (pollTimer !== null) window.clearInterval(pollTimer);
+  if (healTimer !== null) window.clearInterval(healTimer);
   if (refitTimer !== null) window.clearTimeout(refitTimer);
   if (toastTimer !== null) window.clearTimeout(toastTimer);
   ro?.disconnect();
