@@ -507,6 +507,7 @@ type multiLaunchPlan struct {
 	primaryAspect, auxAspect string
 	autoSwapFocus            bool
 	primaryKeys              []string
+	preset                   string // 容器预设：auto/top/right/dual/grid 走预设引擎；custom / 空=旧 Compose 求解
 }
 
 // launchManyLayout 多开（旧签名入口，行为与历史版本一致）。
@@ -534,6 +535,7 @@ func launchManyOptions(o web.MultiLaunchOptions) (string, error) {
 		auxAspect:     o.AuxAspect,
 		autoSwapFocus: o.AutoSwapFocus,
 		primaryKeys:   o.PrimaryKeys,
+		preset:        o.Preset,
 	}
 	if free {
 		// 自由小窗没有"排列方式"可言：显示的矩形由模板决定，
@@ -620,6 +622,47 @@ func batchWindowKeys() ([]win.ClientCell, []string) {
 	return cells, keys
 }
 
+// presetForFreeLaunch 多开自由小窗这次用的预设：
+// 显式填了合法预设（含 custom）就用它；没填 preset 时，模板 / DSL 都为空 → auto
+// （智能排列，与容器页预设引擎同一套几何）；只填了模板 / DSL → custom，保持旧的 Compose 求解行为。
+func presetForFreeLaunch(preset, templateID, dsl string) string {
+	switch strings.TrimSpace(preset) {
+	case "auto", "top", "right", "dual", "grid", "custom":
+		return strings.TrimSpace(preset)
+	}
+	if strings.TrimSpace(templateID) != "" || strings.TrimSpace(dsl) != "" {
+		return "custom"
+	}
+	return "auto"
+}
+
+// solveFreeLaunchTargets 多开自由小窗的矩形求解：内置预设走 win.SolvePresetTargets
+// （失败退回 Compose 求解并把原因带回来），custom 走旧的 solveFreeTargets。
+func solveFreeLaunchTargets(p multiLaunchPlan, keys []string, names map[string]string, primary []string, area win.ComposeRect) (map[string]win.SolvedWindowRect, string) {
+	preset := presetForFreeLaunch(p.preset, p.templateID, p.composeDSL)
+	var solved map[string]win.SolvedWindowRect
+	solveMsg := ""
+	if preset != "custom" {
+		if targets, err := win.SolvePresetTargets(preset, composeAccountsOf(keys, names), primary, area, *freeFrameInsets()); err != nil {
+			solveMsg = fmt.Sprintf("预设 %s 求解失败，已退回模板求解：%v", preset, err)
+			logf("自由小窗：%s", solveMsg)
+		} else {
+			solved = make(map[string]win.SolvedWindowRect, len(targets))
+			for _, t := range targets {
+				solved[t.AccountKey] = t
+			}
+			return solved, solveMsg
+		}
+	}
+	var msg string
+	solved, msg = solveFreeTargets(composeAccountsOf(keys, names), p.templateID, p.composeDSL,
+		p.primaryAspect, p.auxAspect, primary, p.cols, p.rows, area)
+	if msg != "" {
+		solveMsg = msg
+	}
+	return solved, solveMsg
+}
+
 // arrangeManyFreeWhenReady 多开弹窗选"自由小窗"时的摆放：模板/DSL 求解矩形，
 // 逐窗落位、套框、标主位，并建立主位轮换控制器。
 //
@@ -642,8 +685,7 @@ func arrangeManyFreeWhenReady(p multiLaunchPlan, generation uint64) string {
 	for i, k := range keys {
 		names[k] = labels[cells[i].PID]
 	}
-	solved, solveMsg := solveFreeTargets(composeAccountsOf(keys, names), p.templateID, p.composeDSL,
-		p.primaryAspect, p.auxAspect, primary, p.cols, p.rows, area)
+	solved, solveMsg := solveFreeLaunchTargets(p, keys, names, primary, area)
 	rectsByKey, primaryKeys := solvedToRects(solved)
 	rects := make([]win.TargetRect, 0, len(cells))
 	primaryPIDs := make(map[uint32]bool, len(cells))
@@ -685,7 +727,11 @@ func arrangeManyFreeWhenReady(p multiLaunchPlan, generation uint64) string {
 		}
 		logf("自由小窗：%d/%d 个窗口已按模板就位", moved, len(cells))
 	}()
-	msg := fmt.Sprintf("自由小窗：%d 个窗口按模板摆放", len(cells))
+	kind := "模板"
+	if presetForFreeLaunch(p.preset, p.templateID, p.composeDSL) != "custom" {
+		kind = "预设"
+	}
+	msg := fmt.Sprintf("自由小窗：%d 个窗口按%s摆放", len(cells), kind)
 	if solveMsg != "" {
 		msg += "（" + solveMsg + "）"
 	}

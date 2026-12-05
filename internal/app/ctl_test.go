@@ -85,7 +85,8 @@ func TestParseCtl(t *testing.T) {
 	}
 }
 
-// preset 动词：目标容器与预设名要原样带到请求里；非法预设名报错。
+// preset 动词：走容器预设接口 /api/dock/preset（请求体 dockId + preset 两个平级字段），
+// "*" 展开成逐容器下发；非法预设名报错。
 func TestParseCtlPreset(t *testing.T) {
 	reqs, err := parseCtl("preset", []string{"dock-1", "right"})
 	if err != nil {
@@ -94,17 +95,24 @@ func TestParseCtlPreset(t *testing.T) {
 	if len(reqs) != 1 || reqs[0].Method != http.MethodPost {
 		t.Fatalf("preset 应解析成 1 条 POST: %+v", reqs)
 	}
+	if reqs[0].Path != "/api/dock/preset" {
+		t.Fatalf("preset 应走 /api/dock/preset：%q", reqs[0].Path)
+	}
 	b, _ := json.Marshal(reqs[0].Body)
 	var m map[string]any
 	if err := json.Unmarshal(b, &m); err != nil || m["dockId"] != "dock-1" {
 		t.Fatalf("preset 请求体不对: %s", b)
 	}
 	if p, ok := m["preset"]; !ok || p != "right" {
-		// 走 dock-cmd 时预设名在 cmd 里
-		cmd, _ := m["cmd"].(map[string]any)
-		if cmd["op"] != "preset" || cmd["id"] != "right" {
-			t.Fatalf("preset 请求体里找不到预设名: %s", b)
-		}
+		t.Fatalf("preset 请求体里找不到预设名: %s", b)
+	}
+	// "*" 目标：dockId 是占位，由 RunCtl 展开成逐容器下发
+	all, err := parseCtl("preset", []string{"*", "grid"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !all[0].AllDocks {
+		t.Fatalf("preset 目标为 * 时应展开： %+v", all[0])
 	}
 	if _, err := parseCtl("preset", []string{"dock-1", "nope"}); err == nil {
 		t.Fatal("非法预设名应报错")

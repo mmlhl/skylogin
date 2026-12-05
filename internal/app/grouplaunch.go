@@ -530,8 +530,29 @@ func groupFreeLayoutFor(g LaunchGroup, plan groupLaunchPlan, started []Account, 
 		if len(primary) == 0 {
 			primary = defaultPrimaryKeys(ordered)
 		}
-		solved, out.message = solveFreeTargets(accounts, g.TemplateID, g.ComposeDSL,
-			g.PrimaryAspect, g.AuxAspect, primary, g.Cols, g.Rows, out.area)
+		// 独立小窗：内置预设（空值经 normalizePresetID 归成 auto 也算）走预设引擎，
+		// 与容器页 / 编辑器的预设预览同一套几何；custom（手动调过的排列或自定义模板）
+		// 仍走 Compose 模板 / DSL 求解。
+		preset := normalizePresetID(g.Preset, g.TemplateID)
+		if preset != "custom" {
+			if targets, err := win.SolvePresetTargets(preset, accounts, primary, out.area, *freeFrameInsets()); err != nil {
+				out.message = fmt.Sprintf("预设 %s 求解失败，已退回模板求解：%v", preset, err)
+				logf("自由小窗：%s", out.message)
+			} else {
+				solved = make(map[string]win.SolvedWindowRect, len(targets))
+				for _, t := range targets {
+					solved[t.AccountKey] = t
+				}
+			}
+		}
+		if len(solved) == 0 {
+			var msg string
+			solved, msg = solveFreeTargets(accounts, g.TemplateID, g.ComposeDSL,
+				g.PrimaryAspect, g.AuxAspect, primary, g.Cols, g.Rows, out.area)
+			if msg != "" {
+				out.message = msg
+			}
+		}
 	}
 	out.rects, out.primary = solvedToRects(solved)
 	// 组级开关与容器自身的开关是"或"：任一处要求自动切主位就生效。
@@ -840,7 +861,7 @@ func launchGroup(id string) (string, error) {
 		if groupDockEnabled(g) {
 			msg += fmt.Sprintf("（多容器：%d 个容器各自求解布局）", len(g.Docks))
 		} else {
-			msg += "（自由小窗：按模板摆放，可点标题条 ★ 换主位）"
+			msg += "（自由小窗：按预设摆放，可点标题条 ★ 换主位）"
 		}
 	} else if groupWindowCount(plan) > 0 {
 		layout := groupAutoLayout(g, plan)

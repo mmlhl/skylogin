@@ -187,7 +187,14 @@ func parseCtl(verb string, args []string) ([]ctlRequest, error) {
 		default:
 			return nil, fmt.Errorf("预设只认 auto/top/right/dual/grid：%q", args[1])
 		}
-		return dockCmdRequests(args[0], map[string]any{"op": "preset", "id": args[1]}), nil
+		// 走容器预设接口（后端清掉记住的排列、属于启动组的同步写回），
+		// 不再借道 dock-cmd 让容器页自己处理 op:"preset"。
+		return []ctlRequest{{
+			Method:   http.MethodPost,
+			Path:     "/api/dock/preset",
+			Body:     map[string]any{"dockId": args[0], "preset": args[1]},
+			AllDocks: args[0] == "*",
+		}}, nil
 
 	case "slot":
 		if len(args) != 3 {

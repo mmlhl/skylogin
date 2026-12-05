@@ -170,6 +170,7 @@ type Hooks struct {
 	// WebView2 单页容器控制面回调
 	DockState          func(dockID string) (any, bool)
 	DockSaveLayout     func(dockID, layoutJSON string, persist bool) error
+	DockSetPreset      func(dockID, preset string) error
 	DockDetach         func(sourceDockID string, pids []uint32, title string, rect win.TargetRect) (string, error)
 	DockMerge          func(sourceDockID, targetDockID, targetSide string) error
 	DockCloseGame      func(dockID string, pid uint32) error
@@ -1366,6 +1367,32 @@ func (s *Server) Handler() http.Handler {
 		}
 		persist := body.Persist == nil || *body.Persist
 		if err := s.hooks.DockSaveLayout(body.DockID, body.LayoutJSON, persist); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	// 改容器预设：容器页轮询到 preset 变了会按预设自己重排；
+	// 记住的排列被清掉，属于启动组的容器同步写回。
+	mux.HandleFunc("/api/dock/preset", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID string `json:"dockId"`
+			Preset string `json:"preset"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockSetPreset == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockSetPreset(body.DockID, body.Preset); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}

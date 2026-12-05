@@ -306,15 +306,16 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 	dockHubMu.Unlock()
 
 	if persist && groupID != "" {
-		writeBackDockLayout(groupID, dockID, layoutJSON)
+		writeBackDockLayout(groupID, dockID, layoutJSON, "custom")
 	}
 	return nil
 }
 
-// writeBackDockLayout 把容器排列写回启动组：磁盘上同 id 的容器改 LayoutJSON
-// 并把 Preset 归为 custom（自定义过的排列不再是预设）。找不到组 / 容器就
+// writeBackDockLayout 把容器的预设 / 排列写回启动组：磁盘上同 id 的容器改
+// LayoutJSON 与 Preset（保存手动排列时 preset 传 "custom"——自定义过的排列
+// 不再是预设；切换预设时传新预设、layoutJSON 传空串）。找不到组 / 容器就
 // 什么都不写；落盘失败只记日志，不返回错误（页面是 fire-and-forget）。
-func writeBackDockLayout(groupID, dockID, layoutJSON string) {
+func writeBackDockLayout(groupID, dockID, layoutJSON, preset string) {
 	groupsMu.Lock()
 	defer groupsMu.Unlock()
 	list, err := loadGroups()
@@ -334,7 +335,7 @@ func writeBackDockLayout(groupID, dockID, layoutJSON string) {
 				continue
 			}
 			list[gi].Docks[di].LayoutJSON = layoutJSON
-			list[gi].Docks[di].Preset = "custom"
+			list[gi].Docks[di].Preset = preset
 			changed = true
 		}
 	}
@@ -344,6 +345,34 @@ func writeBackDockLayout(groupID, dockID, layoutJSON string) {
 	if err := saveGroups(list); err != nil {
 		logf("容器 %s 的排列写回启动组失败: %v", dockID, err)
 	}
+}
+
+// SetWebDockPreset 改容器预设：清掉记住的排列（预设重排不再沿用自定义布局）；
+// 容器是启动组拉起来的就同步写回启动组（对应容器的 Preset / LayoutJSON）。
+// 只接受内置预设 auto/top/right/dual/grid——custom 不允许从这里设，
+// custom 由页面手动调整排列后自动产生（SaveWebDockLayout 的写回路径）。
+func SetWebDockPreset(dockID, preset string) error {
+	switch preset {
+	case "auto", "top", "right", "dual", "grid":
+	default:
+		return fmt.Errorf("预设只认 auto/top/right/dual/grid：%q", preset)
+	}
+	dockHubMu.Lock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		dockHubMu.Unlock()
+		return fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	rec.Preset = preset
+	rec.LayoutJSON = ""
+	rec.Version = dockSeq.Add(1)
+	groupID := rec.GroupID
+	dockHubMu.Unlock()
+
+	if groupID != "" {
+		writeBackDockLayout(groupID, dockID, "", preset)
+	}
+	return nil
 }
 
 // SendWebDockCommand 给容器页下发一条命令：cmd 序列化成 JSON 存进记录，

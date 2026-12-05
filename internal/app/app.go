@@ -340,6 +340,7 @@ func RunUI(title string) error {
 			return GetWebDockState(dockID)
 		},
 		DockSaveLayout:     SaveWebDockLayout,
+		DockSetPreset:      SetWebDockPreset,
 		DockDetach:         DetachWebDock,
 		DockMerge:          MergeWebDock,
 		DockCloseGame:      CloseWebDockGame,
