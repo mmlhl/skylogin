@@ -43,6 +43,12 @@ func main() {
 	if app.IsWebviewShim() {
 		os.Exit(app.RunWebviewShim())
 	}
+	// 调试配置：exe 同目录的 skylogin.env（KEY=VALUE）读进环境变量。必须在提权之前——
+	// 提权重启后的进程没有原 shell 的环境变量，SKYLOGIN_DATA_DIR 这类调试开关全靠这个文件带过去。
+	// 文件不存在是常态；读不出来只提示，不影响启动。
+	if err := app.LoadEnvFileNextToExe(); err != nil {
+		fmt.Fprintln(os.Stderr, "读取调试配置", app.EnvFileName, "失败:", err)
+	}
 	weblogin := flag.Bool("weblogin", false, "以网页登录子进程模式运行")
 	channelLogin := flag.String("channellogin", "", "以渠道网页登录子进程模式运行（bilibili/m4399/vivo）")
 	loginURL := flag.String("url", "", "渠道登录页地址（主进程解析后传入）")
