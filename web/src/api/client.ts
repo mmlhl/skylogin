@@ -129,6 +129,7 @@ export const api = {
         qualityFps,
         // 自由小窗：只有窗口形态是 free 时才带这一层参数，其它模式后端仍走传统网格
         windowMode: free?.windowMode,
+        preset: free?.preset,
         templateId: free?.templateId,
         composeDsl: free?.composeDsl,
         primaryAspect: free?.primaryAspect,

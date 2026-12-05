@@ -72,6 +72,8 @@ function fakeState(): AppState {
         // Compose 布局扩展字段：自由摆位 + 左主右辅模板 + 激活自动切主位
         windowMode: "free",
         containerMode: "independent",
+        preset: "auto",
+        autoEnter: true,
         templateId: "focus-left",
         autoSwapFocus: true,
         primaryKeys: ["1100000000000001"],
@@ -117,6 +119,8 @@ function fakeState(): AppState {
         // 容器模式：主屏容器装 2 个号、副屏容器装 4 个号
         windowMode: "free",
         containerMode: "dock",
+        preset: "auto",
+        autoEnter: true,
         templateId: "compact-grid",
         slots: [
           "mock1|归墟行者|",
@@ -150,6 +154,7 @@ function fakeState(): AppState {
             y: 0,
             w: 1920,
             h: 1080,
+            preset: "auto",
             templateId: "dual-focus",
             autoSwapFocus: true,
             primaryKeys: ["mock1", "mock2"],
@@ -163,6 +168,7 @@ function fakeState(): AppState {
             y: 0,
             w: 1920,
             h: 1080,
+            preset: "auto",
             templateId: "compact-grid",
             accountKeys: ["mock3", "mock4", "mock5", "mock6"],
           },
@@ -185,6 +191,8 @@ function fakeState(): AppState {
         updated: "刚刚",
         windowMode: "free",
         containerMode: "independent",
+        preset: "auto",
+        autoEnter: true,
         templateId: "l-top-right",
         autoSwapFocus: true,
         primaryAspect: "16:9",

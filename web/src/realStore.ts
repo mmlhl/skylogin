@@ -182,6 +182,8 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       smallWindow: !!g.smallWindow,
       windowMode: g.windowMode,
       containerMode: g.containerMode,
+      preset: g.preset,
+      autoEnter: g.autoEnter,
       templateId: g.templateId ?? "",
       composeDsl: g.composeDsl ?? "",
       autoSwapFocus: g.autoSwapFocus,
@@ -594,6 +596,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
             free?.windowMode === "free"
               ? {
                   windowMode: "free",
+                  preset: free.preset,
                   templateId: free.templateId,
                   composeDsl: free.composeDsl,
                   primaryAspect: free.primaryAspect,

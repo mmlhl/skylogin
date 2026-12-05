@@ -7,10 +7,22 @@
  *   - realStore.ts        真实后端绑定（正式界面用）
  * 壳本身对用哪套实现毫无感知。
  */
-import type { DockContainerConfig } from "../layout/composeLayout";
+import type { DockContainerConfig as ComposeDockContainerConfig } from "../layout/composeLayout";
+import type { PresetId } from "../dock/presetLayout";
 
-// Compose 多容器类型从此处统一转出口，界面层只 import contract
-export type { DockContainerConfig } from "../layout/composeLayout";
+/**
+ * 容器配置：Compose 基础字段 + 预设引擎扩展。
+ *
+ * preset 引擎（web/src/dock/presetLayout.ts）按窗口数量自动给出合理排法；
+ * layoutJson 只在 preset = "custom" 时用：记住用户在容器里手动调过的排列
+ * （DockWorkspaceState 的 JSON 序列化），交给 workspaceRects 还原。
+ */
+export type DockContainerConfig = ComposeDockContainerConfig & {
+  /** 容器使用的布局预设；缺省 = "auto" */
+  preset?: PresetId;
+  /** 自定义模式下记住的手动排列（DockWorkspaceState JSON） */
+  layoutJson?: string;
+};
 
 export type Channel =
   | "huawei"
@@ -237,7 +249,9 @@ export interface LaunchSlot {
  */
 export interface MultiLaunchFreeOptions {
   windowMode: "free";
-  /** 内置模板 id；composeDsl 非空时以 DSL 为准 */
+  /** 布局预设（auto/top/right/dual/grid/custom）；给了 preset 时后端按预设几何求解 */
+  preset?: PresetId;
+  /** 旧字段：内置模板 id；composeDsl 非空时以 DSL 为准（custom 预设仍可用） */
   templateId?: string;
   composeDsl?: string;
   /** 主位 Slot 比例与辅位比例 */
@@ -277,7 +291,14 @@ export interface LaunchGroup {
   windowMode?: "free" | "native" | "fullscreen";
   /** 容器形态：independent 各自独立窗口 / dock 统一容器分屏 */
   containerMode?: "independent" | "dock";
-  /** 使用的内置/自定义模板 id（containerMode = "dock" 时生效） */
+  /**
+   * 布局预设：auto / top / right / dual / grid / custom。
+   * 旧数据缺省时按 templateId 迁移（见 presetMigration.ts）；缺省语义 = "auto"。
+   */
+  preset?: PresetId;
+  /** 启动后自动进入游戏总开关；undefined = 开 */
+  autoEnter?: boolean;
+  /** 使用的内置/自定义模板 id（containerMode = "dock" 时生效；custom 预设仍用） */
   templateId?: string;
   /** 自定义 Compose 布局代码（优先于 templateId） */
   composeDsl?: string;

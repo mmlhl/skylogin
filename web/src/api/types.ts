@@ -359,6 +359,10 @@ export interface GroupView {
   windowMode?: "free" | "native" | "fullscreen";
   /** 容器形态：independent 各自独立窗口 / dock 统一容器分屏 */
   containerMode?: "independent" | "dock";
+  /** 布局预设（与 dock/presetLayout 的 PresetId 同名）；缺省 = auto */
+  preset?: "auto" | "top" | "right" | "dual" | "grid" | "custom";
+  /** 启动后自动进入游戏总开关；缺省 = 开 */
+  autoEnter?: boolean;
   /** 使用的内置/自定义模板 id */
   templateId?: string;
   /** 自定义 Compose 布局代码（优先于 templateId） */
@@ -380,6 +384,10 @@ export interface GroupView {
     y: number;
     w: number;
     h: number;
+    /** 布局预设；缺省 = auto */
+    preset?: "auto" | "top" | "right" | "dual" | "grid" | "custom";
+    /** 自定义模式下记住的手动排列（DockWorkspaceState JSON） */
+    layoutJson?: string;
     templateId?: string;
     composeDsl?: string;
     autoSwapFocus?: boolean;

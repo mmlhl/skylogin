@@ -19,19 +19,25 @@ import {
 } from "lucide-vue-next";
 import {
   BUILTIN_TEMPLATES,
-  TEMPLATE_CATEGORIES,
   solveComposeLayout,
   solveDocksLayout,
   updateComposeSplitWeight,
   type ComposeTemplate,
-  type DockContainerConfig,
   type LayoutSplitter,
   type Rect,
   type SolvedDock,
-  type TemplateCategoryId,
 } from "../layout/composeLayout";
-import LayoutMiniThumb from "./LayoutMiniThumb.vue";
+import type { DockContainerConfig } from "../shellkit/contract";
+import {
+  DOCK_CHROME,
+  FREE_CHROME,
+  normalizePresetId,
+  presetRects,
+  workspaceRects,
+  type PresetId,
+} from "../dock/presetLayout";
 import ComposeCodeDrawer from "./ComposeCodeDrawer.vue";
+import PresetPicker from "./PresetPicker.vue";
 
 export interface EditorAccountInput {
   accountKey: string;
@@ -66,6 +72,8 @@ const props = defineProps<{
   workArea: { x: number; y: number; w: number; h: number };
   accounts: EditorAccountInput[];
   primaryKeys: string[];
+  /** 布局预设（5 套内置 + custom）；缺省 = auto */
+  preset?: PresetId;
   templateId: string;
   composeDsl: string;
   cols: number;
@@ -81,6 +89,7 @@ const emit = defineEmits<{
   close: [];
   apply: [
     payload: {
+      preset: PresetId;
       templateId: string;
       composeDsl: string;
       primaryKeys: string[];
@@ -130,38 +139,35 @@ const stageBounds = ref({ w: 800, h: 450 });
 const DEFAULT_COMPACT_TPL =
   BUILTIN_TEMPLATES.find((t) => t.id === "compact-grid") ?? BUILTIN_TEMPLATES[0];
 
-const tplCategory = ref<TemplateCategoryId>("all");
+/** 编辑器内的当前预设（进入弹窗时从 props 初始化） */
+const localPreset = ref<PresetId>("auto");
 
-const allTemplates = computed<ComposeTemplate[]>(() => {
-  const seen = new Set<string>();
-  const out: ComposeTemplate[] = [];
-  for (const t of [
-    ...BUILTIN_TEMPLATES,
-    ...props.customTemplates.map((c) => ({ ...c, category: "custom" as const })),
-    ...extraTemplates.value.map((c) => ({ ...c, category: "custom" as const })),
-  ]) {
-    if (!seen.has(t.id)) {
-      seen.add(t.id);
-      out.push(t);
-    }
+/** 预设选择卡的可排区域：容器 = 当前容器 (w−2, h−36)，独立小窗 = 工作区 */
+const pickerArea = computed(() => {
+  if (props.containerMode === "dock" && selDock.value) {
+    return {
+      w: Math.max(1, selDock.value.w - 2),
+      h: Math.max(1, selDock.value.h - 36),
+      chrome: "dock" as const,
+      count: selDock.value.accountKeys.length,
+      primaryKeys: selDock.value.primaryKeys ?? [],
+    };
   }
-  return out;
+  return {
+    w: Math.max(1, safeWorkArea.value.w),
+    h: Math.max(1, safeWorkArea.value.h),
+    chrome: "free" as const,
+    count: props.accounts.length,
+    primaryKeys: localPrimary.value,
+  };
 });
 
-const visibleCategories = computed(() =>
-  TEMPLATE_CATEGORIES.filter(
-    (c) =>
-      c.id !== "custom" ||
-      props.customTemplates.length > 0 ||
-      extraTemplates.value.length > 0,
-  ),
-);
-
-const filteredTemplates = computed<ComposeTemplate[]>(() => {
-  if (tplCategory.value === "all") return allTemplates.value;
-  return allTemplates.value.filter(
-    (t) => (t.category ?? "custom") === tplCategory.value,
-  );
+const activePreset = computed<PresetId>(() => {
+  if (props.containerMode === "dock") {
+    const d = localDocks.value.find((x) => x.id === selectedDockId.value) ?? localDocks.value[0];
+    return normalizePresetId(d?.preset ?? props.preset);
+  }
+  return localPreset.value;
 });
 
 const safeScreenW = computed(() => Math.max(800, props.screenW || 2560));
@@ -210,6 +216,7 @@ function cloneDocks(list: DockContainerConfig[]): DockContainerConfig[] {
 
 /** 弹窗打开时从 props 初始化工作副本 */
 function initFromProps() {
+  localPreset.value = normalizePresetId(props.preset);
   localTplId.value = props.templateId || "";
   localDsl.value = props.composeDsl || DEFAULT_COMPACT_TPL.dsl;
   localCols.value = props.cols || 0;
@@ -236,7 +243,7 @@ function initFromProps() {
       zOrder: a.zOrder || i + 1,
     }));
   } else {
-    solveIndependentFromDsl();
+    solveIndependentAuto();
   }
   selectedWinKey.value = localRects.value[0]?.accountKey ?? "";
   selectedDockId.value = localDocks.value[0]?.id ?? "";
@@ -274,7 +281,7 @@ watch(
   { deep: true },
 );
 
-/** 根据当前 Compose DSL 重新计算独立小窗布局 */
+/** 根据当前 Compose DSL 重新计算独立小窗布局（仅 custom 预设） */
 function solveIndependentFromDsl() {
   const solved = solveComposeLayout({
     dsl: localDsl.value,
@@ -300,6 +307,36 @@ function solveIndependentFromDsl() {
   }));
 }
 
+/**
+ * 内置预设的独立小窗求解：与启动后的预设几何一致
+ * （工作区大小 + FREE_CHROME，主位取 primaryKeys[0] / 第一个成员）。
+ */
+function solveIndependentFromPreset() {
+  const p = localPreset.value;
+  if (p === "custom") return;
+  const keys = props.accounts.map((a) => a.accountKey);
+  const area = safeWorkArea.value;
+  const items = presetRects(p, keys, area.w, area.h, FREE_CHROME, localPrimary.value);
+  manualEdited.value = false;
+  localSplitters.value = [];
+  const byKey = new Map(props.accounts.map((a) => [a.accountKey, a]));
+  localRects.value = items.map((it, i) => ({
+    accountKey: it.key,
+    name: byKey.get(it.key)?.name || it.key,
+    x: Math.round(area.x + it.rect.x),
+    y: Math.round(area.y + it.rect.y),
+    w: Math.round(it.rect.w),
+    h: Math.round(it.rect.h),
+    zOrder: i + 1,
+  }));
+}
+
+/** 按当前预设重排独立小窗：custom 走 Compose，内置预设走预设几何 */
+function solveIndependentAuto() {
+  if (localPreset.value === "custom") solveIndependentFromDsl();
+  else solveIndependentFromPreset();
+}
+
 const EDITOR_PRIMARY_ASPECTS = [
   { v: "16:9", label: "16:9" },
   { v: "16:10", label: "16:10" },
@@ -319,7 +356,7 @@ function setEditorPrimaryAspect(v: string) {
   localPrimaryAspect.value = v;
   if (props.containerMode === "dock" && selDock.value) {
     selDock.value.primaryAspect = v;
-  } else {
+  } else if (localPreset.value === "custom") {
     solveIndependentFromDsl();
   }
 }
@@ -328,7 +365,7 @@ function setEditorAuxAspect(v: string) {
   localAuxAspect.value = v;
   if (props.containerMode === "dock" && selDock.value) {
     selDock.value.auxAspect = v;
-  } else {
+  } else if (localPreset.value === "custom") {
     solveIndependentFromDsl();
   }
 }
@@ -373,14 +410,73 @@ function startEditorSplitDrag(sp: LayoutSplitter, e: PointerEvent) {
   window.addEventListener("pointercancel", onUp, { once: true });
 }
 
-/** 聚合容器实时求解视图 */
-const solvedDocks = computed<SolvedDock[]>(() =>
-  solveDocksLayout(
-    localDocks.value,
-    props.accounts.map((a) => ({ accountKey: a.accountKey, name: a.name })),
-    safeWorkArea.value,
-  ),
-);
+/**
+ * 聚合容器实时求解视图：外壳摆放走 solveDocksLayout，
+ * 内部窗口按各容器自己的预设求解（内置预设 → presetRects；
+ * custom + layoutJson → workspaceRects；其余 → Compose）。
+ * 可排区域口径与后端一致：容器 (w−2, h−36) + DOCK_CHROME。
+ */
+const solvedDocks = computed<SolvedDock[]>(() => {
+  const accounts = props.accounts.map((a) => ({ accountKey: a.accountKey, name: a.name }));
+  return solveDocksLayout(localDocks.value, accounts, safeWorkArea.value).map((sd) => {
+    // sd.dock 是 Compose 的基础类型；传进来的对象其实带着 preset / layoutJson
+    const d = sd.dock as DockContainerConfig;
+    const preset = normalizePresetId(d.preset);
+    if (preset === "custom" && !d.layoutJson) return sd;
+    const content: Rect = {
+      x: d.x + 1,
+      y: d.y + 36,
+      w: Math.max(1, d.w - 2),
+      h: Math.max(1, d.h - 36),
+    };
+    const keys = (d.accountKeys ?? []).filter((k) =>
+      accounts.some((a) => a.accountKey === k),
+    );
+    const pk = d.primaryKeys ?? [];
+    let rects: Map<string, Rect>;
+    if (preset === "custom") {
+      rects = new Map();
+      try {
+        const ws = JSON.parse(d.layoutJson ?? "") as Parameters<typeof workspaceRects>[0];
+        const solved = workspaceRects(ws, content.w, content.h, DOCK_CHROME);
+        for (const k of keys) if (solved[k]) rects.set(k, solved[k]);
+      } catch {
+        return sd; // layoutJson 损坏时退回 Compose 求解
+      }
+    } else {
+      rects = new Map(
+        presetRects(preset, keys, content.w, content.h, DOCK_CHROME, pk).map((it) => [
+          it.key,
+          it.rect,
+        ]),
+      );
+    }
+    return {
+      dock: d,
+      outerRect: sd.outerRect,
+      contentRect: content,
+      windows: keys
+        .filter((k) => rects.has(k))
+        .map((k, i) => {
+          const r = rects.get(k)!;
+          return {
+            accountKey: k,
+            index: i,
+            x: content.x + r.x,
+            y: content.y + r.y,
+            w: r.w,
+            h: r.h,
+            outerX: content.x + r.x,
+            outerY: content.y + r.y,
+            outerW: r.w,
+            outerH: r.h,
+            isPrimary: pk.includes(k) || (!pk.length && i === 0),
+            slotLabel: `位置 ${i + 1}`,
+          };
+        }),
+    };
+  });
+});
 
 /** 代码区变化时，独立小窗立即重算预览；容器模式则更新当前选中容器的 DSL */
 function onDslChange(code: string) {
@@ -397,24 +493,41 @@ function onDslChange(code: string) {
   solveIndependentFromDsl();
 }
 
-function pickTemplate(tpl: ComposeTemplate) {
+/** 选预设：容器写到当前容器，独立小窗直接重排本地画布 */
+function pickPreset(p: PresetId) {
   if (props.containerMode === "dock") {
     const d = localDocks.value.find((x) => x.id === selectedDockId.value);
     if (d) {
-      d.templateId = tpl.id;
-      d.composeDsl = tpl.dsl;
-      localDsl.value = tpl.dsl;
+      d.preset = p;
+      if (p !== "custom") {
+        d.layoutJson = undefined;
+        d.templateId = "";
+        d.composeDsl = "";
+      }
     }
     return;
   }
-  localTplId.value = tpl.id;
-  localDsl.value = tpl.dsl;
-  solveIndependentFromDsl();
+  localPreset.value = p;
+  if (p === "custom") {
+    if (!localDsl.value) localDsl.value = props.composeDsl || DEFAULT_COMPACT_TPL.dsl;
+    solveIndependentFromDsl();
+  } else {
+    localTplId.value = "";
+    localDsl.value = "";
+    solveIndependentFromPreset();
+  }
 }
 
 function onSavedTemplate(tpl: ComposeTemplate) {
   extraTemplates.value.push(tpl);
   localTplId.value = tpl.id;
+  // 保存自定义模板意味着进入 custom 预设
+  if (props.containerMode === "dock") {
+    const d = localDocks.value.find((x) => x.id === selectedDockId.value);
+    if (d) d.preset = "custom";
+  } else {
+    localPreset.value = "custom";
+  }
 }
 
 function onImportedTemplate(tpl: { name: string; tagline: string; dsl: string }) {
@@ -445,7 +558,7 @@ function togglePrimary(key: string) {
   const idx = localPrimary.value.indexOf(key);
   if (idx >= 0) localPrimary.value.splice(idx, 1);
   else localPrimary.value.push(key);
-  solveIndependentFromDsl();
+  solveIndependentAuto();
 }
 
 function isPrimaryKey(key: string): boolean {
@@ -729,6 +842,7 @@ function toggleDockAccount(accKey: string) {
 
 function commitApply() {
   emit("apply", {
+    preset: activePreset.value,
     templateId: localTplId.value,
     composeDsl: localDsl.value,
     primaryKeys: [...localPrimary.value],
@@ -806,8 +920,8 @@ watch(showCode, () => setTimeout(measureStage, 30));
               v-if="containerMode === 'independent'"
               type="button"
               class="tbtn"
-              title="按当前模板重新计算紧凑位置"
-              @click="solveIndependentFromDsl"
+              title="按当前预设重新计算位置"
+              @click="solveIndependentAuto"
             >
               <RotateCcw />按模板重置
             </button>
@@ -820,6 +934,7 @@ watch(showCode, () => setTimeout(measureStage, 30));
               <Crosshair />记住当前位置
             </button>
             <button
+              v-if="activePreset === 'custom'"
               type="button"
               class="tbtn"
               :class="{ on: showCode }"
@@ -981,42 +1096,16 @@ watch(showCode, () => setTimeout(measureStage, 30));
           <!-- 右侧检查器 -->
           <aside class="le-side">
             <section class="le-sec">
-              <h4>模板快选</h4>
-              <div class="le-cats">
-                <button
-                  v-for="cat in visibleCategories"
-                  :key="cat.id"
-                  type="button"
-                  class="le-cat"
-                  :class="{ on: tplCategory === cat.id }"
-                  @click="tplCategory = cat.id"
-                >
-                  {{ cat.shortLabel }}
-                </button>
-              </div>
-              <div class="le-tpls">
-                <button
-                  v-for="t in filteredTemplates"
-                  :key="t.id"
-                  type="button"
-                  class="le-tpl"
-                  :class="{
-                    on:
-                      containerMode === 'dock'
-                        ? selDock?.templateId === t.id
-                        : localTplId === t.id,
-                  }"
-                  @click="pickTemplate(t)"
-                >
-                  <LayoutMiniThumb
-                    :dsl="t.dsl"
-                    :count="Math.max(containerMode === 'dock' ? selDock?.accountKeys.length || 0 : accounts.length, 8)"
-                    :primary-aspect="localPrimaryAspect"
-                    :aux-aspect="localAuxAspect"
-                  />
-                  <span>{{ t.name }}</span>
-                </button>
-              </div>
+              <h4>布局预设</h4>
+              <PresetPicker
+                :model-value="activePreset"
+                :count="pickerArea.count"
+                :chrome="pickerArea.chrome"
+                :area-w="pickerArea.w"
+                :area-h="pickerArea.h"
+                :primary-keys="pickerArea.primaryKeys"
+                @update:model-value="pickPreset"
+              />
               <div class="le-aspect-box">
                 <div class="le-aspect-row">
                   <span>主窗</span>
@@ -1119,8 +1208,8 @@ watch(showCode, () => setTimeout(measureStage, 30));
               </div>
             </section>
 
-            <!-- 内嵌 Compose 代码抽屉 -->
-            <section v-if="showCode" class="le-sec">
+            <!-- 内嵌 Compose 代码抽屉（仅 custom 预设） -->
+            <section v-if="showCode && activePreset === 'custom'" class="le-sec">
               <h4>Compose 声明代码</h4>
               <ComposeCodeDrawer
                 :model-value="localDsl"
@@ -1466,51 +1555,6 @@ watch(showCode, () => setTimeout(measureStage, 30));
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-}
-.le-cats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-.le-cat {
-  padding: 2px 7px;
-  border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #16161a;
-  color: #a5a29c;
-  font-size: 10px;
-  cursor: pointer;
-}
-.le-cat.on {
-  border-color: #d8b47c;
-  background: rgba(216, 180, 124, 0.14);
-  color: #d8b47c;
-}
-.le-tpls {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-  max-height: 240px;
-  overflow-y: auto;
-  padding-right: 4px;
-}
-.le-tpl {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  padding: 6px;
-  border-radius: 6px;
-  border: 1px solid rgba(255, 255, 255, 0.12);
-  background: #16161a;
-  color: #cfccc6;
-  font-size: 11px;
-  cursor: pointer;
-  text-align: center;
-}
-.le-tpl.on {
-  border-color: #d8b47c;
-  background: rgba(216, 180, 124, 0.1);
-  color: #f4f2ef;
 }
 .le-chip {
   display: inline-flex;

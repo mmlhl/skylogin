@@ -16,12 +16,14 @@ import {
 } from "lucide-vue-next";
 import type { LauncherStore, LaunchGroup } from "./contract";
 import LaunchGroups from "../components/LaunchGroups.vue";
-import LayoutMiniThumb from "../components/LayoutMiniThumb.vue";
+import PresetPicker from "../components/PresetPicker.vue";
 import {
-  BUILTIN_TEMPLATES,
-  QUICK_MULTI_TEMPLATE_IDS,
-  solveComposeLayout,
-} from "../layout/composeLayout";
+  FREE_CHROME,
+  PRESET_META,
+  normalizePresetId,
+  presetRects,
+  type PresetId,
+} from "../dock/presetLayout";
 import { demoUi } from "./ui";
 import { channelLabel, fmtRun, layoutLabel } from "./contract";
 import { useLayoutPlan } from "../composables/useLayoutPlan";
@@ -76,36 +78,21 @@ function confirmAdd() {
   demoUi.addOpen = false;
 }
 
-const DEFAULT_COMPACT_TPL =
-  BUILTIN_TEMPLATES.find((t) => t.id === "compact-grid") ?? BUILTIN_TEMPLATES[0];
-const quickMultiTemplates = computed(() =>
-  QUICK_MULTI_TEMPLATE_IDS.map((id) => BUILTIN_TEMPLATES.find((t) => t.id === id)).filter(
-    (t): t is (typeof BUILTIN_TEMPLATES)[number] => !!t,
-  ),
-);
-
 /* ---- 多开 ---- */
 const picked = ref<string[]>([]);
 const chosenMode = ref("");
 const multiWinMode = ref<"free" | "native" | "fullscreen">("free");
-const multiTplId = ref<string>(DEFAULT_COMPACT_TPL.id);
-const multiAuxAspect = ref<"fill" | "auto" | "1:1" | "16:9">("fill");
-const multiCols = ref(0);
-const multiRows = ref(0);
+/** 自由小窗的布局预设（5 选 1，无 custom）；值随多开请求走 preset 字段 */
+const multiPreset = ref<PresetId>("auto");
 const submitting = ref(false);
 const multiError = ref("");
 const previewAccounts = computed(() =>
   store.accounts.filter((a) => picked.value.includes(a.id) && !a.running),
 );
-const activeMultiTpl = computed(
-  () => BUILTIN_TEMPLATES.find((t) => t.id === multiTplId.value) ?? DEFAULT_COMPACT_TPL,
-);
 const layoutRequest = computed(() => ({
   count: demoUi.multiOpen ? previewAccounts.value.length : 0,
   mode: multiWinMode.value === "fullscreen" ? "fullscreen" : chosenMode.value,
   smallWindow: multiWinMode.value === "free",
-  cols: multiCols.value,
-  rows: multiRows.value,
 }));
 const planner = useLayoutPlan(store, layoutRequest);
 const layoutPlan = planner.result;
@@ -116,18 +103,26 @@ const freeScreen = computed(() => ({
   h: layoutPlan.value?.screenH || 1440,
   workArea: layoutPlan.value?.workArea ?? { x: 0, y: 0, w: 2560, h: 1390 },
 }));
-const freeSolved = computed(() =>
-  solveComposeLayout({
-    dsl: activeMultiTpl.value.dsl,
-    accounts: previewAccounts.value.map((a) => ({ accountKey: a.id, name: shownName(a) })),
-    primaryKeys: previewAccounts.value[0] ? [previewAccounts.value[0].id] : [],
-    workArea: freeScreen.value.workArea,
-    colsOverride: activeMultiTpl.value.supportsGridOverride ? multiCols.value : 0,
-    rowsOverride: activeMultiTpl.value.supportsGridOverride ? multiRows.value : 0,
-    primaryAspect: "16:9",
-    auxAspect: multiAuxAspect.value,
-  }),
-);
+/** 预设求解的预览窗口：主位 = 第一个待启动账号 */
+const freePresetWindows = computed(() => {
+  const keys = previewAccounts.value.map((a) => a.id);
+  if (!keys.length) return [];
+  const p = normalizePresetId(multiPreset.value);
+  const items = presetRects(
+    p === "custom" ? "auto" : p,
+    keys,
+    freeScreen.value.workArea.w,
+    freeScreen.value.workArea.h,
+    FREE_CHROME,
+    keys.slice(0, 1),
+  );
+  return items.map((it, i) => ({
+    key: it.key,
+    rect: it.rect,
+    index: i,
+    account: previewAccounts.value.find((a) => a.id === it.key),
+  }));
+});
 const shownName = (a: (typeof store.accounts)[number]) =>
   store.maskAll ? a.maskedName : a.name;
 function previewRectStyle(r: {
@@ -175,9 +170,7 @@ watch(
           .map((a) => a.id);
     chosenMode.value = "";
     multiWinMode.value = "free";
-    multiTplId.value = BUILTIN_TEMPLATES[0].id;
-    multiCols.value = 0;
-    multiRows.value = 0;
+    multiPreset.value = "auto";
     multiError.value = "";
     const d = store.multiDefaults();
     qMode.value = d.qualityMode;
@@ -264,8 +257,8 @@ function goToGroupFineTune() {
     id: `temp-${Date.now()}`,
     name: `临时组合（${accs.length} 个账号）`,
     layout: multiWinMode.value === "fullscreen" ? "fullscreen" : "tile",
-    cols: multiCols.value,
-    rows: multiRows.value,
+    cols: 0,
+    rows: 0,
     aspect: "16:9",
     defMode: qMode.value,
     defFps: qFps.value,
@@ -275,13 +268,11 @@ function goToGroupFineTune() {
     smallWindow: multiWinMode.value === "free",
     windowMode: multiWinMode.value,
     containerMode: "independent",
-    templateId: activeMultiTpl.value.id,
-    composeDsl: activeMultiTpl.value.dsl,
-    autoSwapFocus: activeMultiTpl.value.supportsAutoSwap,
-    // 比例必须和这次多开用的一致：草稿组要能原样复现弹窗里的画面，
-    // 主位固定 16:9（游戏画面比例），辅位跟随用户选的档位。
+    // 预设跟着这次多开的选择走：草稿组复现弹窗里的画面，不再挂模板字段
+    preset: normalizePresetId(multiPreset.value),
+    autoEnter: true,
+    autoSwapFocus: true,
     primaryAspect: "16:9",
-    auxAspect: multiAuxAspect.value,
     primaryKeys: accs[0] ? [accs[0].id] : [],
     docks: [],
     gapSec: 0,
@@ -322,16 +313,14 @@ async function confirmMulti() {
       plan.mode,
       qMode.value,
       qFps.value,
-      // 自由小窗：把模板 / 比例 / 自动切主位一起交给后端，由它求解矩形并套容器框；
+      // 自由小窗：把预设 / 自动切主位一起交给后端，由它按预设几何求解矩形并套容器框；
       // 其它形态不传，后端仍按传统网格排列。
       multiWinMode.value === "free"
         ? {
             windowMode: "free",
-            templateId: activeMultiTpl.value.id,
-            composeDsl: activeMultiTpl.value.dsl,
+            preset: normalizePresetId(multiPreset.value),
             primaryAspect: "16:9",
-            auxAspect: multiAuxAspect.value,
-            autoSwapFocus: activeMultiTpl.value.supportsAutoSwap,
+            autoSwapFocus: true,
             primaryKeys: ordered.slice(0, 1),
           }
         : undefined,
@@ -571,79 +560,17 @@ function confirmRename() {
         </button>
       </div>
 
-      <!-- 自由小窗预设模板 + 简易行列 + 紧贴预览 -->
+      <!-- 自由小窗：5 套预设 + 预设几何预览 -->
       <template v-if="multiWinMode === 'free'">
-        <div class="multi-tpl-grid">
-          <button
-            v-for="t in quickMultiTemplates"
-            :key="t.id"
-            type="button"
-            class="multi-tpl-card"
-            :class="{ on: multiTplId === t.id }"
-            @click="multiTplId = t.id"
-          >
-            <LayoutMiniThumb
-              :dsl="t.dsl"
-              :count="Math.max(toLaunch || 8, 8)"
-              :cols="t.supportsGridOverride ? multiCols : 0"
-              :rows="t.supportsGridOverride ? multiRows : 0"
-              primary-aspect="16:9"
-              :aux-aspect="multiAuxAspect"
-            />
-            <b>{{ t.name }}</b>
-            <span>{{ t.tagline }}</span>
-          </button>
-        </div>
-
-        <div class="multi-grid-bar">
-          <span class="sizehint" style="flex: none">辅窗比例</span>
-          <div class="segs">
-            <button type="button" :class="{ on: multiAuxAspect === 'fill' }" @click="multiAuxAspect = 'fill'">铺满容器</button>
-            <button type="button" :class="{ on: multiAuxAspect === 'auto' }" @click="multiAuxAspect = 'auto'">按数量</button>
-            <button type="button" :class="{ on: multiAuxAspect === '1:1' }" @click="multiAuxAspect = '1:1'">1:1</button>
-            <button type="button" :class="{ on: multiAuxAspect === '16:9' }" @click="multiAuxAspect = '16:9'">16:9</button>
-          </div>
-        </div>
-
-        <div v-if="activeMultiTpl.supportsGridOverride" class="multi-grid-bar">
-          <span class="sizehint" style="flex: none">行列预设</span>
-          <div class="segs">
-            <button
-              type="button"
-              :class="{ on: multiCols === 0 && multiRows === 0 }"
-              @click="multiCols = 0; multiRows = 0"
-            >
-              自动
-            </button>
-            <button
-              type="button"
-              :class="{ on: multiCols === 2 && multiRows === 2 }"
-              @click="multiCols = 2; multiRows = 2"
-            >
-              2×2
-            </button>
-            <button
-              type="button"
-              :class="{ on: multiCols === 3 && multiRows === 2 }"
-              @click="multiCols = 3; multiRows = 2"
-            >
-              3×2
-            </button>
-            <button
-              type="button"
-              :class="{ on: multiCols === 4 && multiRows === 2 }"
-              @click="multiCols = 4; multiRows = 2"
-            >
-              4×2
-            </button>
-          </div>
-          <label class="multi-cr-inp">
-            <span>列</span>
-            <input v-model.number="multiCols" type="number" min="0" max="8" />
-            <span>× 行</span>
-            <input v-model.number="multiRows" type="number" min="0" max="8" />
-          </label>
-        </div>
+        <PresetPicker
+          :model-value="multiPreset"
+          :count="toLaunch"
+          chrome="free"
+          :area-w="freeScreen.workArea.w"
+          :area-h="freeScreen.workArea.h"
+          :primary-keys="previewAccounts[0] ? [previewAccounts[0].id] : []"
+          @update:model-value="multiPreset = $event"
+        />
 
         <div class="multi-preview-row">
           <div
@@ -653,32 +580,30 @@ function confirmRename() {
             }"
           >
             <div
-              v-for="(w, i) in freeSolved.windows"
-              :key="w.accountKey"
+              v-for="(w, i) in freePresetWindows"
+              :key="w.key"
               class="multi-window"
-              :class="{ primary: w.isPrimary }"
+              :class="{ primary: i === 0 }"
               :style="{
-                left: `${(w.outerX / freeScreen.w) * 100}%`,
-                top: `${(w.outerY / freeScreen.h) * 100}%`,
-                width: `${(w.outerW / freeScreen.w) * 100}%`,
-                height: `${(w.outerH / freeScreen.h) * 100}%`,
+                left: `${((freeScreen.workArea.x + w.rect.x) / freeScreen.w) * 100}%`,
+                top: `${((freeScreen.workArea.y + w.rect.y) / freeScreen.h) * 100}%`,
+                width: `${(w.rect.w / freeScreen.w) * 100}%`,
+                height: `${(w.rect.h / freeScreen.h) * 100}%`,
                 zIndex: i + 1,
               }"
-              :title="`${w.slotLabel} · ${w.w}×${w.h}`"
+              :title="`${w.account ? shownName(w.account) : w.key} · ${Math.round(w.rect.w)}×${Math.round(w.rect.h)}`"
             >
-              <Star v-if="w.isPrimary" class="mstar" />
+              <Star v-if="i === 0" class="mstar" />
               <b>{{ i + 1 }}</b>
             </div>
           </div>
           <p class="mhint">
             工作区 {{ freeScreen.workArea.w }}×{{ freeScreen.workArea.h }}<br />
-            当前方案：{{ activeMultiTpl.name }}<br />
+            当前方案：{{ PRESET_META[multiPreset].label }}<br />
             {{
-              activeMultiTpl.supportsAutoSwap
-                ? "第 1 号默认主窗，其余紧密补齐"
-                : toLaunch === 1
-                  ? "单窗口居中，无多余黑缝"
-                  : "紧密拼装，无多余空隙"
+              toLaunch === 1
+                ? "单窗口居中，无多余黑缝"
+                : "主账号占最大区域，其余按数量自动排满"
             }}
           </p>
         </div>
@@ -748,7 +673,7 @@ function confirmRename() {
       <!-- 引导到启动组精细配置（临时组，不保存不落盘） -->
       <div class="multi-group-guide">
         <SlidersHorizontal />
-        <span>含全部 15 套监控墙 / L形 / 多容器方案与全屏画布，支持整箱拖动、自动切主位与 Compose 自定义</span>
+        <span>含 5 套预设 + 自定义与全屏画布，支持整箱拖动、自动切主位与 Compose 自定义</span>
         <button type="button" class="guide-btn" @click="goToGroupFineTune">
           去启动组精细配置 <ArrowRight />
         </button>
@@ -852,7 +777,7 @@ function confirmRename() {
             submitting
               ? "正在确认布局…"
               : multiWinMode === "free"
-                ? `一起启动（${toLaunch} · ${activeMultiTpl.name}）`
+                ? `一起启动（${toLaunch} · ${PRESET_META[multiPreset].label}）`
                 : `一起启动（${toLaunch} · ${layoutPlan ? layoutLabel(layoutPlan.mode) : "等待规划"}）`
           }}
         </button>

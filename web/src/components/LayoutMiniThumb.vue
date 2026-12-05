@@ -16,9 +16,18 @@ import {
   type Rect,
   type SolvedWindowRect,
 } from "../layout/composeLayout";
+import {
+  DOCK_CHROME,
+  FREE_CHROME,
+  normalizePresetId,
+  presetRects,
+  workspaceRects,
+  type PresetId,
+} from "../dock/presetLayout";
 
 const props = defineProps<{
-  dsl: string;
+  /** Compose DSL；给了 preset 时可省 */
+  dsl?: string;
   count: number;
   cols?: number;
   rows?: number;
@@ -27,6 +36,14 @@ const props = defineProps<{
   auxAspect?: string;
   docks?: DockContainerConfig[];
   active?: boolean;
+  /** 布局预设：内置预设直接按 presetRects 画；custom + layoutJson 走 workspaceRects */
+  preset?: PresetId;
+  /** 预设几何用的边框口径：dock = 容器内 / free = 独立小窗（默认） */
+  chrome?: "dock" | "free";
+  /** custom 预设记住的手动排列（DockWorkspaceState JSON） */
+  layoutJson?: string;
+  /** 预设模式的主位键；缺省 = 第一个窗口 */
+  primaryKeys?: string[];
 }>();
 
 /** 基准虚拟工作区：所有百分比都相对它换算 */
@@ -45,6 +62,40 @@ const shown = computed(() => {
 
 /** 有容器配置时走多容器求解，否则走单画布求解 */
 const useDocks = computed(() => !!props.docks && props.docks.length > 0);
+
+/**
+ * 预设模式：内置预设 → presetRects 直接画（主位 = primaryKeys[0] / 第一个窗口）；
+ * custom + layoutJson → workspaceRects 还原手动排列；
+ * custom 无 layoutJson → 不画（回落 Compose / 空白）。
+ */
+const presetCells = computed<{ key: string; rect: Rect; primary: boolean }[]>(() => {
+  const p = normalizePresetId(props.preset);
+  if (!props.preset) return [];
+  const keys = accounts.value.map((a) => a.accountKey);
+  const pk = props.primaryKeys ?? [];
+  const chrome = props.chrome === "dock" ? DOCK_CHROME : FREE_CHROME;
+  if (p === "custom") {
+    if (!props.layoutJson) return [];
+    try {
+      const ws = JSON.parse(props.layoutJson) as Parameters<typeof workspaceRects>[0];
+      const solved = workspaceRects(ws, BASE_W, BASE_H, chrome);
+      return keys
+        .filter((k) => solved[k])
+        .map((k, i) => ({
+          key: k,
+          rect: solved[k],
+          primary: pk.includes(k) || (!pk.length && i === 0),
+        }));
+    } catch {
+      return [];
+    }
+  }
+  return presetRects(p, keys, BASE_W, BASE_H, chrome, pk).map((it, i) => ({
+    key: it.key,
+    rect: it.rect,
+    primary: pk.includes(it.key) || (!pk.length && i === 0),
+  }));
+});
 
 /**
  * 假账号：求解器只认 accountKey。
@@ -71,9 +122,9 @@ function windowsOf(res: unknown): SolvedWindowRect[] {
   return box?.windows ?? [];
 }
 
-/** 单画布模板的求解结果 */
+/** 单画布模板的求解结果（给了内置预设或 layoutJson 时让位给 presetCells） */
 const winViews = computed<SolvedWindowRect[]>(() => {
-  if (useDocks.value) return [];
+  if (useDocks.value || !props.dsl || presetCells.value.length) return [];
   const res = solveComposeLayout({
     dsl: props.dsl,
     accounts: accounts.value,
@@ -158,8 +209,21 @@ function contentStyle(outer: Rect, content: Rect) {
 <template>
   <div class="thumb" :class="{ active: props.active }">
     <div class="thumb-stage">
+      <!-- 预设模式：直接按 presetRects / workspaceRects 画 -->
+      <template v-if="presetCells.length">
+        <span
+          v-for="c in presetCells"
+          :key="c.key"
+          class="cell"
+          :class="{ primary: c.primary }"
+          :style="rectStyle(c.rect)"
+        >
+          <Star v-if="c.primary" class="star" :size="7" :stroke-width="2.4" />
+        </span>
+      </template>
+
       <!-- 聚合容器模式：先画容器外壳，再在里面画子窗格 -->
-      <template v-if="useDocks">
+      <template v-else-if="useDocks">
         <div
           v-for="d in dockViews"
           :key="d.dock.id"

@@ -45,7 +45,6 @@ import { useLayoutPlan } from "../composables/useLayoutPlan";
 import { maskName } from "../composables/useMask";
 import {
   BUILTIN_TEMPLATES,
-  TEMPLATE_CATEGORIES,
   loadCustomTemplates,
   deleteCustomTemplate,
   solveComposeLayout,
@@ -53,11 +52,22 @@ import {
   updateComposeSplitWeight,
   type ComposeTemplate,
   type LayoutSplitter,
-  type TemplateCategoryId,
+  type SolvedDock,
 } from "../layout/composeLayout";
+import {
+  DOCK_CHROME,
+  FREE_CHROME,
+  PRESET_META,
+  normalizePresetId,
+  presetRects,
+  workspaceRects,
+  type PresetId,
+} from "../dock/presetLayout";
+import { migrateTemplateToPreset } from "./presetMigration";
 import LayoutMiniThumb from "./LayoutMiniThumb.vue";
 import ComposeCodeDrawer from "./ComposeCodeDrawer.vue";
 import LayoutEditorModal from "./LayoutEditorModal.vue";
+import PresetPicker from "./PresetPicker.vue";
 
 const props = defineProps<{ store: LauncherStore; embedded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
@@ -99,32 +109,38 @@ const showCodeDrawer = ref(false);
 const showEditorModal = ref(false);
 const activeDockId = ref("");
 
-const DEFAULT_COMPACT_TPL =
-  BUILTIN_TEMPLATES.find((t) => t.id === "compact-grid") ?? BUILTIN_TEMPLATES[0];
-const DEFAULT_FOCUS_TPL =
-  BUILTIN_TEMPLATES.find((t) => t.id === "focus-left") ?? BUILTIN_TEMPLATES[0];
+/** 内置模板兜底（custom 预设下没有任何模板/DSL 时的 Compose 回退） */
+const FALLBACK_TPL = BUILTIN_TEMPLATES[0];
 
-const tplCategory = ref<TemplateCategoryId>("all");
-
+/**
+ * 全部可用模板（15 套内置 + 用户自定义），仅供 custom 预设下按 id 反查
+ * 模板名 / DSL 用；内置模板的界面入口已换成 PresetPicker 的 5 套预设。
+ */
 const allTemplates = computed<ComposeTemplate[]>(() => [
   ...BUILTIN_TEMPLATES,
   ...customTemplates.value.map((t) => ({ ...t, category: "custom" as const })),
 ]);
 
-const visibleCategories = computed(() =>
-  TEMPLATE_CATEGORIES.filter(
-    (c) => c.id !== "custom" || customTemplates.value.length > 0,
-  ),
-);
+/** 当前生效的预设：容器模式取当前容器，独立小窗取组本身；缺省 = auto */
+const currentPreset = computed<PresetId>(() => {
+  if (containerMode.value === "dock" && currentDock.value)
+    return normalizePresetId(currentDock.value.preset);
+  return normalizePresetId(draft.value?.preset);
+});
 
-function categoryCount(id: TemplateCategoryId): number {
-  if (id === "all") return allTemplates.value.length;
-  return allTemplates.value.filter((t) => (t.category ?? "custom") === id).length;
-}
+/** 摘要里的自由小窗方案名：预设名 / 自定义模板名 / 多容器 */
+const freeModeLabel = computed(() => {
+  if (containerMode.value === "dock") return "多容器";
+  if (currentPreset.value === "custom") return activeTemplateName.value;
+  return PRESET_META[currentPreset.value].label;
+});
 
-const filteredTemplates = computed<ComposeTemplate[]>(() => {
-  if (tplCategory.value === "all") return allTemplates.value;
-  return allTemplates.value.filter((t) => (t.category ?? "custom") === tplCategory.value);
+/** 自动进入游戏总开关（undefined 当 true） */
+const autoEnterMaster = computed({
+  get: () => draft.value?.autoEnter !== false,
+  set: (v: boolean) => {
+    if (draft.value) draft.value.autoEnter = v;
+  },
 });
 
 const list = computed(() => {
@@ -148,10 +164,7 @@ const containerMode = computed<"independent" | "dock">(() =>
 
 const activeTemplate = computed<ComposeTemplate>(() => {
   const id = draft.value?.templateId;
-  return (
-    allTemplates.value.find((t) => t.id === id) ??
-    DEFAULT_COMPACT_TPL
-  );
+  return allTemplates.value.find((t) => t.id === id) ?? FALLBACK_TPL;
 });
 
 const activeTemplateName = computed(() => {
@@ -417,6 +430,28 @@ function remember() {
     });
   else if (draft.value) session.drafts.delete(gid.value);
 }
+/**
+ * 旧数据归一化：缺 windowMode 时按 layout/smallWindow 推；
+ * 缺 preset 时按旧 templateId 迁移（15 套模板 → 5 套预设 + 自定义，见
+ * presetMigration.ts）；缺 autoEnter 当开；容器缺 preset 补 auto。
+ * 不再把「没有模板」的组强行补 compact-grid —— 预设模式下没有模板也成立。
+ */
+function normalizeGroup(g: LaunchGroup | null): LaunchGroup | null {
+  if (!g) return null;
+  if (!g.windowMode) {
+    g.windowMode =
+      g.layout === "fullscreen"
+        ? "fullscreen"
+        : g.smallWindow
+          ? "free"
+          : "native";
+  }
+  if (!g.preset) g.preset = migrateTemplateToPreset(g.templateId, g.composeDsl);
+  if (g.autoEnter === undefined) g.autoEnter = true;
+  if (g.docks) for (const d of g.docks) if (!d.preset) d.preset = "auto";
+  return g;
+}
+
 function loadGroup(id: string) {
   showWindowPositions.value = false;
   gridPickerOpen.value = false;
@@ -430,24 +465,8 @@ function loadGroup(id: string) {
       : store.groups.find((g) => g.id === id);
   const cached = session.drafts.get(id);
   layoutNotice.value = "";
-  const normalize = (g: LaunchGroup | null): LaunchGroup | null => {
-    if (!g) return null;
-    if (!g.windowMode) {
-      g.windowMode =
-        g.layout === "fullscreen"
-          ? "fullscreen"
-          : g.smallWindow
-            ? "free"
-            : "native";
-    }
-    if (!g.templateId && !g.composeDsl) {
-      g.templateId = DEFAULT_COMPACT_TPL.id;
-      g.composeDsl = DEFAULT_COMPACT_TPL.dsl;
-    }
-    return g;
-  };
-  const baseObj = saved ? normalize(clone(saved)) : null;
-  draft.value = cached ? normalize(JSON.parse(cached.value)) : baseObj ? clone(baseObj) : null;
+  const baseObj = saved ? normalizeGroup(clone(saved)) : null;
+  draft.value = cached ? normalizeGroup(JSON.parse(cached.value)) : baseObj ? clone(baseObj) : null;
   activeDockId.value = draft.value?.docks?.[0]?.id ?? "";
   baseline.value =
     tempDraft.value && tempDraft.value.id === id
@@ -503,11 +522,14 @@ watch(
       ? gid.value
       : (store.groups[0]?.id ?? "");
     // 轮询拿到相同配置时保留成员选择、添加面板和操作反馈。
+    // 两侧都过 normalizeGroup 再比：旧数据缺 preset/autoEnter 时
+    // 归一化结果不变，不会每秒触发一次无意义的重载。
     const saved = store.groups.find((g) => g.id === id);
     if (
       draft.value &&
       id === gid.value &&
-      JSON.stringify(saved) === baseline.value
+      JSON.stringify(saved ? normalizeGroup(clone(saved)) : null) ===
+        baseline.value
     )
       return;
     loadGroup(id);
@@ -630,6 +652,8 @@ async function createGroup() {
       stopFirst: true,
       autoWall: true,
       smallWindow: false,
+      preset: "auto",
+      autoEnter: true,
       gapSec: 0,
       screenW: 0,
       screenH: 0,
@@ -957,6 +981,27 @@ const freeWorkArea = computed(() =>
       : { x: 0, y: 0, w: W.value, h: H.value - 48 },
 );
 
+/**
+ * 内置预设的独立小窗求解：编辑器里看到的就是启动后的样子。
+ * rect 是槽位外框、坐标相对可排区域左上角，画的时候加回工作区偏移。
+ * custom 预设不走这里（沿用 freeSolved 的 Compose 求解）。
+ */
+const freePresetSolved = computed(() => {
+  const p = currentPreset.value;
+  if (p === "custom") return null;
+  const keys = windows.value.map((s) => s.accountKey);
+  const items = presetRects(
+    p,
+    keys,
+    freeWorkArea.value.w,
+    freeWorkArea.value.h,
+    FREE_CHROME,
+    draft.value?.primaryKeys ?? [],
+  );
+  return new Map(items.map((it) => [it.key, it.rect]));
+});
+
+/** custom 预设（或旧数据）的 Compose 求解，只在预设为 custom 时参与预览 */
 const freeSolved = computed(() =>
   solveComposeLayout({
     dsl: activeDsl.value,
@@ -1059,13 +1104,78 @@ function startSplitDrag(sp: LayoutSplitter, e: PointerEvent) {
   window.addEventListener("pointercancel", onUp, { once: true });
 }
 
-const freeDocksSolved = computed(() =>
-  solveDocksLayout(
-    draft.value?.docks ?? [],
-    windows.value.map((s) => ({ accountKey: s.accountKey, name: slotName(s) })),
-    freeWorkArea.value,
-  ),
+/**
+ * 聚合容器预览：外壳摆放（哪块屏、多大）仍由 solveDocksLayout 给出，
+ * 内部窗口改按每个容器自己的预设求解——
+ *   - 内置预设：presetRects(容器自身 (w−2, h−36) + DOCK_CHROME + dock.primaryKeys)
+ *   - custom + layoutJson：workspaceRects 还原手动排列
+ *   - 其余（custom 未记排列 / 旧数据）：沿用 Compose 求解
+ */
+const dockAccounts = computed(() =>
+  windows.value.map((s) => ({ accountKey: s.accountKey, name: slotName(s) })),
 );
+
+const freeDocksSolved = computed<SolvedDock[]>(() => {
+  const docks = draft.value?.docks ?? [];
+  return solveDocksLayout(docks, dockAccounts.value, freeWorkArea.value).map((sd) => {
+    // sd.dock 是 Compose 的基础类型；传进来的对象其实带着 preset / layoutJson
+    const d = sd.dock as DockContainerConfig;
+    const preset = normalizePresetId(d.preset);
+    if (preset === "custom" && !d.layoutJson) return sd;
+    const content: { x: number; y: number; w: number; h: number } = {
+      x: d.x + 1,
+      y: d.y + 36,
+      w: Math.max(1, d.w - 2),
+      h: Math.max(1, d.h - 36),
+    };
+    const keys = (d.accountKeys ?? []).filter((k) =>
+      dockAccounts.value.some((a) => a.accountKey === k),
+    );
+    const pk = d.primaryKeys ?? [];
+    let rects: Map<string, { x: number; y: number; w: number; h: number }>;
+    if (preset === "custom") {
+      rects = new Map();
+      try {
+        const ws = JSON.parse(d.layoutJson ?? "") as Parameters<typeof workspaceRects>[0];
+        const solved = workspaceRects(ws, content.w, content.h, DOCK_CHROME);
+        for (const k of keys) if (solved[k]) rects.set(k, solved[k]);
+      } catch {
+        return sd; // layoutJson 损坏时退回 Compose 求解
+      }
+    } else {
+      rects = new Map(
+        presetRects(preset, keys, content.w, content.h, DOCK_CHROME, pk).map((it) => [
+          it.key,
+          it.rect,
+        ]),
+      );
+    }
+    return {
+      dock: d,
+      outerRect: sd.outerRect,
+      contentRect: content,
+      windows: keys
+        .filter((k) => rects.has(k))
+        .map((k, i) => {
+          const r = rects.get(k)!;
+          return {
+            accountKey: k,
+            index: i,
+            x: content.x + r.x,
+            y: content.y + r.y,
+            w: r.w,
+            h: r.h,
+            outerX: content.x + r.x,
+            outerY: content.y + r.y,
+            outerW: r.w,
+            outerH: r.h,
+            isPrimary: pk.includes(k) || (!pk.length && i === 0),
+            slotLabel: `位置 ${i + 1}`,
+          };
+        }),
+    };
+  });
+});
 
 /** 聚合容器预览视口：自动包住主屏与副屏上的所有容器 */
 const dockViewport = computed(() => {
@@ -1094,10 +1204,8 @@ function setWindowMode(m: "free" | "native" | "fullscreen") {
   } else {
     draft.value.layout = "tile";
     draft.value.defDisplay = "windowed";
-    if (m === "free" && !draft.value.composeDsl) {
-      draft.value.templateId = DEFAULT_COMPACT_TPL.id;
-      draft.value.composeDsl = DEFAULT_COMPACT_TPL.dsl;
-    }
+    // 自由小窗不再默认写模板：只保证 preset 有值（缺省 auto，旧模板字段保留给 custom）
+    if (m === "free" && !draft.value.preset) draft.value.preset = "auto";
   }
 }
 
@@ -1117,8 +1225,7 @@ function setContainerMode(c: "independent" | "dock") {
         y: Math.round(wa.y + 20),
         w: Math.round(Math.max(960, wa.w - 40)),
         h: Math.round(Math.max(600, wa.h - 40)),
-        templateId: DEFAULT_FOCUS_TPL.id,
-        composeDsl: DEFAULT_FOCUS_TPL.dsl,
+        preset: "auto",
         autoSwapFocus: true,
         primaryKeys: keys[0] ? [keys[0]] : [],
         accountKeys: keys,
@@ -1128,6 +1235,33 @@ function setContainerMode(c: "independent" | "dock") {
   }
 }
 
+/** 选预设：容器模式写到当前容器（清模板字段与手动排列），独立小窗写到组 */
+function pickPreset(p: PresetId) {
+  if (!draft.value || busy.value) return;
+  if (containerMode.value === "dock" && currentDock.value) {
+    const d = currentDock.value;
+    if (normalizePresetId(d.preset) === p) return;
+    d.preset = p;
+    d.layoutJson = undefined;
+    d.templateId = "";
+    d.composeDsl = "";
+    const dockId = d.id;
+    for (const s of slots.value) {
+      if (dockIdOfSlot(s.accountKey) === dockId) s.hasRect = false;
+    }
+    return;
+  }
+  if (currentPreset.value === p) return;
+  draft.value.preset = p;
+  // 选内置预设就不再挂模板；custom 保留 templateId/composeDsl 供 Compose 求解
+  if (p !== "custom") {
+    draft.value.templateId = "";
+    draft.value.composeDsl = "";
+  }
+  for (const s of slots.value) s.hasRect = false;
+}
+
+/** custom 预设下选用一个自定义模板（照旧写 templateId / composeDsl） */
 function pickFreeTemplate(t: ComposeTemplate) {
   if (!draft.value) return;
   if (containerMode.value === "dock" && currentDock.value) {
@@ -1135,6 +1269,7 @@ function pickFreeTemplate(t: ComposeTemplate) {
     currentDock.value.composeDsl = t.dsl;
     return;
   }
+  draft.value.preset = "custom";
   draft.value.templateId = t.id;
   draft.value.composeDsl = t.dsl;
   if (!t.supportsGridOverride) {
@@ -1158,7 +1293,10 @@ function onInlineDslChange(code: string) {
 
 function onSavedCustomTpl(tpl: ComposeTemplate) {
   customTemplates.value = loadCustomTemplates();
-  if (draft.value) draft.value.templateId = tpl.id;
+  if (draft.value) {
+    draft.value.preset = "custom";
+    draft.value.templateId = tpl.id;
+  }
   note.value = `已保存自定义模板「${tpl.name}」`;
 }
 
@@ -1178,7 +1316,13 @@ function isPrimarySlot(key: string): boolean {
     const dockSolved = freeDocksSolved.value.find((d) => d.dock.id === currentDock.value?.id);
     return !!dockSolved?.windows.find((w) => w.accountKey === key)?.isPrimary;
   }
-  if (draft.value?.primaryKeys?.includes(key)) return true;
+  const pk = draft.value?.primaryKeys ?? [];
+  if (pk.includes(key)) return true;
+  // 内置预设：主位 = primaryKeys[0]，没有则第一个窗口成员
+  if (currentPreset.value !== "custom") {
+    const keys = windows.value.map((s) => s.accountKey);
+    return keys.length > 0 && key === (pk[0] ?? keys[0]);
+  }
   return !!freeSolved.value.windows.find((w) => w.accountKey === key)?.isPrimary;
 }
 
@@ -1213,8 +1357,7 @@ function addDock() {
     y: 40,
     w: 960,
     h: 640,
-    templateId: DEFAULT_COMPACT_TPL.id,
-    composeDsl: DEFAULT_COMPACT_TPL.dsl,
+    preset: "auto",
     autoSwapFocus: false,
     primaryKeys: [],
     accountKeys: [],
@@ -1260,6 +1403,17 @@ function freeBlockStyle(s: LaunchSlot, i: number) {
   if (savedRectsUsable.value && s.hasRect) {
     return blockStyle(s);
   }
+  // 内置预设：按预设几何画（坐标 = 可排区域原点 + 槽位矩形）
+  const presetRect = freePresetSolved.value?.get(s.accountKey);
+  if (presetRect) {
+    return {
+      left: `${((freeWorkArea.value.x + presetRect.x) / W.value) * 100}%`,
+      top: `${((freeWorkArea.value.y + presetRect.y) / H.value) * 100}%`,
+      width: `${(presetRect.w / W.value) * 100}%`,
+      height: `${(presetRect.h / H.value) * 100}%`,
+      zIndex: i + 1,
+    };
+  }
   const w = freeSolved.value.windows.find((x) => x.accountKey === s.accountKey);
   if (!w) return { display: "none" };
   return {
@@ -1273,6 +1427,8 @@ function freeBlockStyle(s: LaunchSlot, i: number) {
 
 function freeBlockDim(s: LaunchSlot) {
   if (savedRectsUsable.value && s.hasRect) return `${s.w}×${s.h}`;
+  const presetRect = freePresetSolved.value?.get(s.accountKey);
+  if (presetRect) return `${Math.round(presetRect.w)}×${Math.round(presetRect.h)}`;
   const w = freeSolved.value.windows.find((x) => x.accountKey === s.accountKey);
   return w ? `${Math.round(w.w)}×${Math.round(w.h)}` : "";
 }
@@ -1294,6 +1450,7 @@ const editorAccounts = computed(() =>
 );
 
 function applyEditorResult(payload: {
+  preset: PresetId;
   templateId: string;
   composeDsl: string;
   primaryKeys: string[];
@@ -1306,8 +1463,15 @@ function applyEditorResult(payload: {
   auxAspect?: string;
 }) {
   if (!draft.value) return;
-  draft.value.templateId = payload.templateId;
-  draft.value.composeDsl = payload.composeDsl;
+  draft.value.preset = payload.preset;
+  if (payload.preset === "custom") {
+    draft.value.templateId = payload.templateId;
+    draft.value.composeDsl = payload.composeDsl;
+  } else {
+    // 内置预设不挂模板字段
+    draft.value.templateId = "";
+    draft.value.composeDsl = "";
+  }
   draft.value.primaryKeys = payload.primaryKeys;
   draft.value.cols = payload.cols;
   draft.value.rows = payload.rows;
@@ -1463,7 +1627,7 @@ function applyEditorResult(payload: {
           ><span class="summary"
             >{{
               windowMode === "free"
-                ? `自由小窗 · ${containerMode === "dock" ? "多容器" : activeTemplateName}`
+                ? `自由小窗 · ${freeModeLabel}`
                 : layoutLabel(draft.layout)
             }} · {{ qualityLabel(draft.defMode)
             }}{{ draft.defFps ? ` · ${draft.defFps} 帧` : "" }}</span
@@ -1540,6 +1704,9 @@ function applyEditorResult(payload: {
                     v-model="draft.autoWall"
                     type="checkbox"
                   />启动后打开监控墙</label
+                ><label
+                  title="总开关关闭后，成员表里的「自动进」全部失效；打开后按每行的勾选执行"
+                  ><input v-model="autoEnterMaster" type="checkbox" />自动进入游戏（总开关）</label
                 ><label
                   ><input
                     v-model="draft.smallWindow"
@@ -1643,65 +1810,74 @@ function applyEditorResult(payload: {
                   </div>
                 </div>
 
-                <!-- 模板分类筛选 -->
-                <div class="tpl-cat-bar" role="tablist" aria-label="布局分类">
-                  <button
-                    v-for="cat in visibleCategories"
-                    :key="cat.id"
-                    type="button"
-                    role="tab"
-                    :aria-selected="tplCategory === cat.id"
-                    class="tpl-cat"
-                    :class="{ active: tplCategory === cat.id }"
-                    @click="tplCategory = cat.id"
-                  >
-                    <span>{{ cat.label }}</span>
-                    <em>{{ categoryCount(cat.id) }}</em>
-                  </button>
-                </div>
+                <!-- 布局预设：5 套预设 + 自定义（缩略图按当前窗口数真实求解） -->
+                <PresetPicker
+                  v-if="containerMode === 'independent' || currentDock"
+                  :model-value="currentPreset"
+                  :count="
+                    containerMode === 'dock'
+                      ? currentDock?.accountKeys.length || 0
+                      : windows.length
+                  "
+                  :chrome="containerMode === 'dock' ? 'dock' : 'free'"
+                  :area-w="
+                    containerMode === 'dock'
+                      ? Math.max(1, (currentDock?.w || 0) - 2)
+                      : Math.max(1, freeWorkArea.w)
+                  "
+                  :area-h="
+                    containerMode === 'dock'
+                      ? Math.max(1, (currentDock?.h || 0) - 36)
+                      : Math.max(1, freeWorkArea.h)
+                  "
+                  :primary-keys="
+                    containerMode === 'dock'
+                      ? currentDock?.primaryKeys || []
+                      : draft.primaryKeys || []
+                  "
+                  @update:model-value="pickPreset"
+                />
 
-                <!-- 模板卡片条 -->
-                <div class="tpl-strip">
-                  <button
-                    v-for="t in filteredTemplates"
-                    :key="t.id"
-                    type="button"
-                    class="tpl-card"
-                    :class="{
-                      active:
-                        containerMode === 'dock'
-                          ? currentDock?.templateId === t.id
-                          : draft.templateId === t.id,
-                    }"
-                    @click="pickFreeTemplate(t)"
-                  >
-                    <LayoutMiniThumb
-                      :dsl="t.dsl"
-                      :count="
-                        Math.max(
-                          containerMode === 'dock'
-                            ? currentDock?.accountKeys.length || 0
-                            : windows.length || 0,
-                          8,
-                        )
-                      "
-                      :cols="t.supportsGridOverride ? draft.cols : 0"
-                      :rows="t.supportsGridOverride ? draft.rows : 0"
-                      :primary-aspect="curPrimaryAspect"
-                      :aux-aspect="curAuxAspect"
-                    />
-                    <div class="tpl-info">
-                      <b>{{ t.name }}</b>
-                      <span>{{ t.tagline }}</span>
-                    </div>
-                    <span
-                      v-if="!t.builtin"
-                      class="tpl-del"
-                      title="删除自定义模板"
-                      @click.stop="removeCustomTpl(t.id)"
-                    >×</span>
-                  </button>
-                </div>
+                <!-- 自定义（独立小窗）：用户自定义模板 + Compose 代码入口 -->
+                <template v-if="containerMode === 'independent' && currentPreset === 'custom'">
+                  <div v-if="customTemplates.length" class="tpl-strip">
+                    <button
+                      v-for="t in customTemplates"
+                      :key="t.id"
+                      type="button"
+                      class="tpl-card"
+                      :class="{ active: draft.templateId === t.id }"
+                      @click="pickFreeTemplate(t)"
+                    >
+                      <LayoutMiniThumb
+                        :dsl="t.dsl"
+                        :count="Math.max(windows.length || 0, 8)"
+                        :primary-aspect="curPrimaryAspect"
+                        :aux-aspect="curAuxAspect"
+                      />
+                      <div class="tpl-info">
+                        <b>{{ t.name }}</b>
+                        <span>{{ t.tagline }}</span>
+                      </div>
+                      <span
+                        class="tpl-del"
+                        title="删除自定义模板"
+                        @click.stop="removeCustomTpl(t.id)"
+                      >×</span>
+                    </button>
+                  </div>
+                  <p v-else class="muted tpl-empty-hint">
+                    还没有自定义模板；点右侧「Compose 代码」即可新建、编辑或导入。
+                  </p>
+                </template>
+
+                <!-- 自定义（聚合容器）：只提示含义 -->
+                <p
+                  v-else-if="containerMode === 'dock' && currentPreset === 'custom'"
+                  class="muted tpl-empty-hint"
+                >
+                  自定义 = 记住你在容器里手动调过的排列；点上面的预设可恢复自动排列。
+                </p>
 
                 <!-- 上下文工具条：主窗比例 + 辅窗比例 + 行列 + 切主位 -->
                 <div class="layout-toolbar">
@@ -1795,6 +1971,7 @@ function applyEditorResult(payload: {
 
                   <div class="toolbar-right">
                     <button
+                      v-if="containerMode === 'independent' && currentPreset === 'custom'"
                       type="button"
                       class="btn small"
                       :class="{ primary: showCodeDrawer }"
@@ -1808,11 +1985,14 @@ function applyEditorResult(payload: {
                   </div>
                 </div>
 
-                <!-- 折叠 Compose 代码编辑器 -->
-                <div v-if="showCodeDrawer" class="inline-code-wrap">
+                <!-- 折叠 Compose 代码编辑器（仅 custom 预设） -->
+                <div
+                  v-if="showCodeDrawer && containerMode === 'independent' && currentPreset === 'custom'"
+                  class="inline-code-wrap"
+                >
                   <ComposeCodeDrawer
-                    :model-value="containerMode === 'dock' && currentDock ? (currentDock.composeDsl || activeDsl) : activeDsl"
-                    :account-count="containerMode === 'dock' ? currentDock?.accountKeys.length || 0 : windows.length"
+                    :model-value="activeDsl"
+                    :account-count="windows.length"
                     :template-name="activeTemplateName"
                     @update:model-value="onInlineDslChange"
                     @saved-template="onSavedCustomTpl"
@@ -1850,7 +2030,7 @@ function applyEditorResult(payload: {
                         <small>{{ freeBlockDim(s) }}</small>
                       </div>
                       <div
-                        v-for="sp in savedRectsUsable ? [] : freeSolved.splitters"
+                        v-for="sp in !savedRectsUsable && !freePresetSolved ? freeSolved.splitters : []"
                         :key="sp.id"
                         class="split-handle"
                         :class="[sp.axis, { dragging: activeSplitId === sp.id }]"
@@ -2044,13 +2224,17 @@ function applyEditorResult(payload: {
                   <span>画质</span>
                   <span>帧率</span>
                   <span>显示</span>
-                  <label class="th-check" title="全选 / 取消全选自动进入游戏">
+                  <label
+                    class="th-check"
+                    :title="autoEnterMaster ? '全选 / 取消全选自动进入游戏' : '总开关已关闭'"
+                  >
                     <input
+                      v-if="autoEnterMaster"
                       type="checkbox"
                       :checked="allAutoEnterChecked"
                       @change="toggleAllAutoEnter(($event.target as HTMLInputElement).checked)"
                     />
-                    <span>自动进</span>
+                    <span>{{ autoEnterMaster ? "自动进" : "总开关已关" }}</span>
                   </label>
                   <span>启用</span>
                   <span>顺序 / 移出</span>
@@ -2157,9 +2341,14 @@ function applyEditorResult(payload: {
                     </option></select
                   ><label
                     class="enabled"
-                    :title="`${slotName(s)}自动进入：勾上就点`"
+                    :title="
+                      autoEnterMaster
+                        ? `${slotName(s)}自动进入：勾上就点`
+                        : '总开关已关闭'
+                    "
                     ><input
                       type="checkbox"
+                      :disabled="!autoEnterMaster"
                       :checked="s.autoEnter !== false"
                       :aria-label="`${slotName(s)}自动进入`"
                       @click.stop
@@ -2310,6 +2499,7 @@ function applyEditorResult(payload: {
       :work-area="freeWorkArea"
       :accounts="editorAccounts"
       :primary-keys="draft.primaryKeys || []"
+      :preset="currentPreset"
       :template-id="draft.templateId || ''"
       :compose-dsl="activeDsl"
       :cols="draft.cols || 0"
@@ -3621,37 +3811,10 @@ select {
   color: var(--tx);
   font-size: 12px;
 }
-.tpl-cat-bar {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-  margin-bottom: 8px;
-}
-.tpl-cat {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 4px 10px;
-  border: 1px solid var(--line2);
-  border-radius: 999px;
-  background: var(--s1);
-  color: var(--dim);
-  font-size: 11px;
-  cursor: pointer;
-}
-.tpl-cat:hover {
-  border-color: rgba(216, 180, 124, 0.45);
-  color: var(--tx);
-}
-.tpl-cat.active {
-  border-color: var(--acc);
-  background: rgba(216, 180, 124, 0.14);
-  color: var(--acc);
-}
-.tpl-cat em {
-  font-style: normal;
-  font-size: 10px;
-  opacity: 0.72;
+.tpl-empty-hint {
+  margin: 0 0 10px;
+  font-size: 12px;
+  color: var(--faint);
 }
 .tpl-strip {
   display: grid;
