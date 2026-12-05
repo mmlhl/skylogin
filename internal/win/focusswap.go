@@ -3,6 +3,7 @@ package win
 import (
 	"sync"
 	"time"
+	"unsafe"
 )
 
 // —— 激活自动切主位（决策层） ——
@@ -292,4 +293,41 @@ func NotifyWindowActivated(pid uint32) {
 	if c := currentFocusSwap(); c != nil {
 		c.OnActivated(pid)
 	}
+}
+
+// —— 前台切换的来源判定 ——
+
+// userClickActivation 判定「窗口刚被切到前台」是不是用户拿鼠标左键点了它：
+// 此刻左键按着，且光标落在这个窗口的矩形里。入参由调用方取好，方便单测。
+//
+// 为什么要判：多开启动的过程里前台会不停地换——登录器的自动进入要把每个
+// 游戏窗提前台再点登录（ClickClientPoint：先 SetForegroundWindow，210ms 后
+// 才按键），客户端加载完也会自己冒出来。这些都不是用户在操作，却同样触发
+// EVENT_SYSTEM_FOREGROUND；照着它们切主位，启动一轮下来主位就落到最后
+// 冒出来的那个号上。真人点窗口时按键按住几十到一百多毫秒，前台切换发生在
+// 按下后几毫秒内，钩子回调跑的时候左键还按着；合成点击的「提前台」与
+// 「按键」隔着 210ms，回调跑到时左键是松开的。
+func userClickActivation(lbDown bool, cursor point, hasCursor bool, r windowRect) bool {
+	if !lbDown || !hasCursor {
+		return false
+	}
+	return cursor.X >= r.left && cursor.X < r.right && cursor.Y >= r.top && cursor.Y < r.bottom
+}
+
+// ActivatedByUserClick 现场取左键状态、光标位置与窗口矩形，判定见 userClickActivation。
+func ActivatedByUserClick(hwnd uintptr) bool {
+	if hwnd == 0 {
+		return false
+	}
+	k, _, _ := procGetAsyncKeyState.Call(vkLButton)
+	lbDown := k&0x8000 != 0
+	var pt point
+	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+		return lbDown
+	}
+	rc, ok := getWindowRect(hwnd)
+	if !ok {
+		return lbDown // 窗口矩形读不到（刚销毁 / 无权限）：只看左键
+	}
+	return userClickActivation(lbDown, pt, true, rc)
 }

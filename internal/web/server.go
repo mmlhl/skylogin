@@ -171,6 +171,7 @@ type Hooks struct {
 	DockState          func(dockID string) (any, bool)
 	DockSaveLayout     func(dockID, layoutJSON string, persist bool) error
 	DockSetPreset      func(dockID, preset string) error
+	DockSetAutoSwap    func(dockID string, on bool) error
 	DockDetach         func(sourceDockID string, pids []uint32, title string, rect win.TargetRect) (string, error)
 	DockMerge          func(sourceDockID, targetDockID, targetSide string) error
 	DockCloseGame      func(dockID string, pid uint32) error
@@ -1393,6 +1394,32 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		if err := s.hooks.DockSetPreset(body.DockID, body.Preset); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	// 改容器「自动切主位」开关：容器页标题栏上的开关点一下就调它，值记在容器
+	// 记录上（预设排列不存排列快照，不记下来下次启动就丢），并写回启动组。
+	mux.HandleFunc("/api/dock/autoswap", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID string `json:"dockId"`
+			On     bool   `json:"on"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockSetAutoSwap == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockSetAutoSwap(body.DockID, body.On); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}

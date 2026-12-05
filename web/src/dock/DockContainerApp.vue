@@ -461,7 +461,7 @@ declare global {
     __dockOnNativeResize?: () => void;
     __dockOnNativeRestore?: () => void;
     __dockCloseMenus?: () => void;
-    __dockOnGameFocused?: (pid: number) => void;
+    __dockOnGameFocused?: (pid: number, byUser?: boolean) => void;
     __dockSetWindowRect?: (x: number, y: number, w: number, h: number) => Promise<void> | void;
     __dockRebuildPreset?: (preset: string) => Promise<void> | void;
   }
@@ -489,6 +489,12 @@ let pollTimer: number | null = null;
 let ro: ResizeObserver | null = null;
 /** 当前生效的预设 id；用户手动调整过或恢复了记住的排列后变 custom */
 let currentPreset: PresetId = "auto";
+/**
+ * 上一轮轮询看到的远端预设。只在它「变了」的时候才当成外部改了预设：页面刚被
+ * 手动调成 custom、记录还没跟上（或这次应答是在手动调整之前发出去的）时，远端
+ * 仍是原来那个内置预设——那不是外部改动，拿它重排会把用户刚调的排列冲掉。
+ */
+let lastRemotePreset: PresetId | "" = "";
 /** 预设排出来、且用户还没手动调过 = true（此时容器拉伸会自动按预设重排） */
 let pristine = false;
 /** 最近一次轮询的 cmdSeq，用于识别新指令 */
@@ -677,7 +683,14 @@ function onSwapPrimary(pid: number) {
 
 function toggleAutoSwap() {
   ws.value = { ...ws.value, autoSwap: !ws.value.autoSwap };
-  persistLayout();
+  // 预设排列不存排列快照，这个开关要单独写回容器记录 / 启动组，否则下次启动就丢
+  if (!isMock) {
+    fetch("/api/dock/autoswap", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dockId: ws.value.dockId, on: ws.value.autoSwap }),
+    }).catch(() => {});
+  }
 }
 
 function startSidebarResize(side: DockSide, ev: PointerEvent) {
@@ -858,8 +871,12 @@ function allMockSlots(): DockSlotItem[] {
   return out;
 }
 
+/**
+ * 把当前排列存到容器记录。persist = true 才写回启动组（变成自定义排列）；
+ * false 只留在登录器内存里——`--ctl docks` 靠它报每个窗口在哪个区域。
+ */
 function persistLayout(persist = true) {
-  if (isMock || !persist) return;
+  if (isMock) return;
   fetch("/api/dock/layout", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -973,6 +990,7 @@ async function rebuildByPreset(preset: BuiltinPreset) {
   ws.value = refitWorkspace(ws.value, preset, lastPresetW, lastPresetH);
   currentPreset = preset;
   pristine = true;
+  persistLayout(false); // 只存内存，给 --ctl docks 报区域用
   await nextTick();
   performSyncSlots(true);
 }
@@ -999,6 +1017,7 @@ async function refitPreset() {
   lastPresetW = w;
   lastPresetH = h;
   ws.value = refitWorkspace(ws.value, preset, w, h);
+  persistLayout(false); // 只存内存，给 --ctl docks 报区域用
   await nextTick();
   performSyncSlots(true);
 }
@@ -1115,9 +1134,12 @@ async function refreshRemoteState() {
 
     if (lastVersion === 0) {
       lastVersion = d.version || 1;
+      lastRemotePreset = normalizePresetId(d.preset);
       if (shouldRestoreLayout(d.preset, d.layoutJson, remoteSlots.map((s) => s.accountKey))) {
         // 恢复记住的排列（d.preset === "custom"，槽位集合与远端完全一致）
         const parsed = JSON.parse(d.layoutJson as string) as DockWorkspaceState;
+        // 自动切主位以容器记录为准（页面里点过开关会写回它），排列快照里的不作数
+        parsed.autoSwap = Boolean(d.autoSwap);
         ws.value = reconcileRemoteSlots(parsed, remoteSlots);
         currentPreset = "custom";
       } else {
@@ -1137,6 +1159,7 @@ async function refreshRemoteState() {
         pristine = true;
         lastPresetW = window.innerWidth - 2;
         lastPresetH = window.innerHeight - 36;
+        persistLayout(false); // 只存内存，给 --ctl docks 报区域用
       }
       await nextTick();
       performSyncSlots(true);
@@ -1144,10 +1167,13 @@ async function refreshRemoteState() {
       return;
     }
 
-    // 预设被外部改了（规格 W2 §2.2）：用新预设重建，不持久化
+    // 预设被外部改了（规格 W2 §2.2）：用新预设重建，不持久化。
+    // 「改了」= 和上一轮轮询看到的不一样（见 lastRemotePreset），不是和页面当前的不一样。
     if (d.preset) {
       const remotePreset = normalizePresetId(d.preset);
-      if (remotePreset !== currentPreset && remotePreset !== "custom") {
+      const remoteChanged = remotePreset !== lastRemotePreset;
+      lastRemotePreset = remotePreset;
+      if (remoteChanged && remotePreset !== "custom" && remotePreset !== currentPreset) {
         await rebuildByPreset(remotePreset);
         return;
       }
@@ -1230,11 +1256,14 @@ onMounted(async () => {
     if (p === "custom") return;
     void rebuildByPreset(p);
   };
-  window.__dockOnGameFocused = (pid: number) => {
+  window.__dockOnGameFocused = (pid: number, byUser?: boolean) => {
     focusedPid.value = pid;
     if (Date.now() - mountedAt < 3000) {
       return;
     }
+    // 自动切主位只认用户真的点了这个游戏窗口（byUser = false：启动期登录器自动
+    // 进入的提前台、客户端自己冒出来）。缺省当 true，兼容只带 pid 的调用。
+    if (byUser === false) return;
     if (ws.value.autoSwap && ws.value.centerSlots[0]?.pid !== pid) {
       // 自动切主位：只存内存，不写回启动组（persist = false）
       // applyWorkspace 在首个 await 前同步调 persistLayout，这里的标志位覆盖到它即可

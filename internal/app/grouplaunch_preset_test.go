@@ -183,3 +183,61 @@ func TestSetWebDockPresetWithoutGroupOnlyUpdatesRecord(t *testing.T) {
 		t.Fatalf("记录应更新：preset=%q layout=%q", st.Preset, st.LayoutJSON)
 	}
 }
+
+// SetWebDockAutoSwap：记录改了，启动组里组级开关和该容器自己的开关一起写回；
+// 容器不属于启动组时只改记录；容器不存在报错。
+func TestSetWebDockAutoSwapWritesBack(t *testing.T) {
+	hubTestEnv(t)
+	if err := saveGroups([]LaunchGroup{{
+		ID: "g42", Name: "自动切主位组", WindowMode: "free", ContainerMode: "dock",
+		AutoSwapFocus: true,
+		Docks: []win.DockContainerConfig{{
+			ID: "dock-1", Name: "容器", AutoSwapFocus: true, AccountKeys: []string{"k1", "k2"},
+		}},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	SetWebDocks(hubTestDocks(), hubTestCells(), true, "g42")
+
+	if err := SetWebDockAutoSwap("dock-1", false); err != nil {
+		t.Fatalf("关自动切主位失败: %v", err)
+	}
+	st, ok := GetWebDockState("dock-1")
+	if !ok || st.AutoSwap {
+		t.Fatalf("记录的 AutoSwap 应为关：ok=%v autoSwap=%v", ok, st.AutoSwap)
+	}
+	list, err := loadGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if list[0].AutoSwapFocus || list[0].Docks[0].AutoSwapFocus {
+		t.Fatalf("启动组里的两处开关都应写回为关：组=%v 容器=%v", list[0].AutoSwapFocus, list[0].Docks[0].AutoSwapFocus)
+	}
+
+	if err := SetWebDockAutoSwap("dock-1", true); err != nil {
+		t.Fatalf("开自动切主位失败: %v", err)
+	}
+	list, err = loadGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !list[0].AutoSwapFocus || !list[0].Docks[0].AutoSwapFocus {
+		t.Fatal("启动组里的两处开关都应写回为开")
+	}
+	if err := SetWebDockAutoSwap("不存在的容器", true); err == nil {
+		t.Fatal("容器不存在应报错")
+	}
+}
+
+// 容器不属于启动组（GroupID 为空）：只改记录，写回不应报错也不该崩。
+func TestSetWebDockAutoSwapWithoutGroup(t *testing.T) {
+	hubTestEnv(t)
+	SetWebDocks(hubTestDocks(), hubTestCells(), false, "")
+	if err := SetWebDockAutoSwap("dock-1", true); err != nil {
+		t.Fatalf("只改记录不应报错: %v", err)
+	}
+	st, _ := GetWebDockState("dock-1")
+	if !st.AutoSwap {
+		t.Fatal("记录的 AutoSwap 应为开")
+	}
+}

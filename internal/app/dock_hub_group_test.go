@@ -217,6 +217,11 @@ func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 	if list[0].Docks[0].LayoutJSON != "" || list[0].Docks[0].Preset != "" {
 		t.Fatalf("persist=false 不应写回启动组：%+v", list[0].Docks[0])
 	}
+	// 内存快照不动记录上的预设：页面仍按预设拉伸重排
+	st, _ := GetWebDockState("dock-1")
+	if st.Preset != "right" || st.LayoutJSON != layout { // "right" 是 hubTestDocks 给记录的预设
+		t.Fatalf("persist=false 只更新内存快照：preset=%q layout=%q", st.Preset, st.LayoutJSON)
+	}
 
 	// 拖完落盘：写回并归为 custom
 	if err := SaveWebDockLayout("dock-1", layout, true); err != nil {
@@ -229,13 +234,18 @@ func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 	if list[0].Docks[0].Preset != "custom" {
 		t.Fatalf("写回后 Preset 应变 custom：%q", list[0].Docks[0].Preset)
 	}
+	// 记录上也得是 custom，否则页面下一次轮询会把这次调整当成「预设被外部改了」
+	st, _ = GetWebDockState("dock-1")
+	if st.Preset != "custom" {
+		t.Fatalf("写回后记录的 Preset 应为 custom：%q", st.Preset)
+	}
 
 	// 超过 64KB 的布局直接忽略：内存与磁盘都不收
 	huge := `{"pad":"` + string(make([]byte, dockLayoutJSONLimit)) + `"}`
 	if err := SaveWebDockLayout("dock-1", huge, true); err != nil {
 		t.Fatalf("超大布局不应报错: %v", err)
 	}
-	st, _ := GetWebDockState("dock-1")
+	st, _ = GetWebDockState("dock-1")
 	if st.LayoutJSON == huge {
 		t.Fatal("超大布局不应存进记录")
 	}

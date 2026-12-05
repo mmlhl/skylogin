@@ -259,8 +259,10 @@ var frameThreadEventCallback = syscall.NewCallback(func(_hook, event, hwnd, idOb
 			// 容器内游戏被点到前台后，把容器壳和同箱游戏整体对齐到它的 Z 序，防止标题条被遮住
 			postFrameTask(func() { BringDockWithGame(hwnd) })
 		}
+		// 「激活自动切主位」只认用户拿鼠标点了这个窗口：启动期登录器自动进入的
+		// 提前台、客户端自己冒出来也会走到这里，不能让它们把主位换掉。
 		if actPID != 0 {
-			if hook := getFrameHooks().OnActivated; hook != nil {
+			if hook := getFrameHooks().OnActivated; hook != nil && ActivatedByUserClick(hwnd) {
 				go hook(actPID)
 			}
 		}

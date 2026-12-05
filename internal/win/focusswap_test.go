@@ -267,3 +267,30 @@ func TestActiveFocusSwapGlobal(t *testing.T) {
 		t.Fatalf("ClearActiveFocusSwap 后不应还留着控制器")
 	}
 }
+
+// userClickActivation：只有「左键按着 + 光标在窗口里」才算用户点了这个窗口。
+// 启动期自动进入的提前台（左键松开）、光标在别处的按键，都不算。
+func TestUserClickActivation(t *testing.T) {
+	r := windowRect{left: 100, top: 200, right: 500, bottom: 600}
+	inside := point{X: 300, Y: 400}
+	cases := []struct {
+		name              string
+		lbDown, hasCursor bool
+		cursor            point
+		want              bool
+	}{
+		{"左键按着且光标在窗口里", true, true, inside, true},
+		{"左键松开（提前台后再按键的合成点击）", false, true, inside, false},
+		{"左键按着但光标在窗口外", true, true, point{X: 50, Y: 400}, false},
+		{"左键按着但光标读不到", true, false, inside, false},
+		{"右下角开区间外", true, true, point{X: 500, Y: 600}, false},
+	}
+	for _, c := range cases {
+		if got := userClickActivation(c.lbDown, c.cursor, c.hasCursor, r); got != c.want {
+			t.Fatalf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+	if ActivatedByUserClick(0) {
+		t.Fatal("空句柄不应算用户点击")
+	}
+}

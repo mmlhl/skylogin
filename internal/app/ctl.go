@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -246,6 +247,26 @@ func parseCtl(verb string, args []string) ([]ctlRequest, error) {
 		}
 		return dockCmdRequests(args[0], map[string]any{"op": "setWeights", "side": args[1], "weights": ws}), nil
 
+	case "merge":
+		// 把脱离出去的容器合回来（顶栏「合并」菜单被游戏画面挡住时的备用入口）
+		if len(args) < 2 || len(args) > 3 {
+			return nil, fmt.Errorf("merge 需要 2~3 个参数：<源容器id> <目标容器id> [top|right|left|bottom]")
+		}
+		side := ""
+		if len(args) == 3 {
+			switch args[2] {
+			case "top", "right", "left", "bottom":
+			default:
+				return nil, fmt.Errorf("边只认 top/right/left/bottom：%q", args[2])
+			}
+			side = args[2]
+		}
+		return []ctlRequest{{
+			Method: http.MethodPost,
+			Path:   "/api/dock/merge",
+			Body:   map[string]any{"sourceDockId": args[0], "targetDockId": args[1], "targetSide": side},
+		}}, nil
+
 	case "close":
 		if len(args) < 1 || len(args) > 2 {
 			return nil, fmt.Errorf("close 需要 1~2 个参数：<容器id 或 *> [stop=0|1]")
@@ -297,6 +318,7 @@ func ctlUsage() string {
   slot <容器id> <pid> <center|top|right|left|bottom>  把窗口挪到指定区域
   side <容器id> <top|right|left|bottom> <sizePx>      改侧边栏宽度（CSS 像素）
   weights <容器id> <side> <w1,w2,…>          改侧边栏槽位比例
+  merge <源容器id> <目标容器id> [top|right|left|bottom]  把脱离出去的容器合回来
   close <容器id 或 *> [stop=0|1]             关容器（默认连游戏一起停）
   stop                                       停掉全部客户端`
 }
@@ -484,7 +506,7 @@ func formatCtlGroups(groups []any) string {
 		containerMode, _ := g["containerMode"].(string)
 		preset, _ := g["preset"].(string)
 		autoEnter := anyBool(g["autoEnter"])
-		fmt.Fprintf(&b, "%s %s %s %s %s %s", id, name, orDash(windowMode), orDash(containerMode), orDash(preset), onOff(autoEnter))
+		fmt.Fprintf(&b, "%s %s %s %s %s %s", id, maskDisplay(name), orDash(windowMode), orDash(containerMode), orDash(preset), onOff(autoEnter))
 		slots, _ := g["slots"].([]any)
 		for j, si := range slots {
 			s, _ := si.(map[string]any)
@@ -493,7 +515,7 @@ func formatCtlGroups(groups []any) string {
 			}
 			key, _ := s["accountKey"].(string)
 			sname, _ := s["name"].(string)
-			fmt.Fprintf(&b, "\n  #%d %s %s", j+1, maskKey(key), sname)
+			fmt.Fprintf(&b, "\n  #%d %s %s", j+1, maskKey(key), maskDisplay(sname))
 			if anyBool(s["missing"]) {
 				b.WriteString(" 已删除")
 			} else if anyBool(s["disabled"]) {
@@ -518,7 +540,7 @@ func formatCtlGroups(groups []any) string {
 			dpreset, _ := d["preset"].(string)
 			x, y, w, h := anyInt(d["x"]), anyInt(d["y"]), anyInt(d["w"]), anyInt(d["h"])
 			keys, _ := d["accountKeys"].([]any)
-			fmt.Fprintf(&b, "\n  容器 %s %s %s %d,%d %dx%d %d", did, dname, orDash(dpreset), x, y, w, h, len(keys))
+			fmt.Fprintf(&b, "\n  容器 %s %s %s %d,%d %dx%d %d", did, maskDisplay(dname), orDash(dpreset), x, y, w, h, len(keys))
 		}
 	}
 	return b.String()
@@ -542,7 +564,7 @@ func formatCtlDocks(docks []any) string {
 		name, _ := d["name"].(string)
 		groupID, _ := d["groupId"].(string)
 		preset, _ := d["preset"].(string)
-		fmt.Fprintf(&b, "%s %s %s %s 实测 %s", id, name, orDash(groupID), orDash(preset), ctlRectText(d["winRect"]))
+		fmt.Fprintf(&b, "%s %s %s %s 实测 %s", id, maskDisplay(name), orDash(groupID), orDash(preset), ctlRectText(d["winRect"]))
 		slots, _ := d["slots"].([]any)
 		for j, si := range slots {
 			s, _ := si.(map[string]any)
@@ -556,7 +578,7 @@ func formatCtlDocks(docks []any) string {
 			if anyBool(s["isPrimary"]) {
 				b.WriteString(" 主位")
 			}
-			fmt.Fprintf(&b, " %s %s", ctlRectText(s["rect"]), label)
+			fmt.Fprintf(&b, " %s %s", ctlRectText(s["rect"]), maskDisplay(label))
 		}
 	}
 	return b.String()
@@ -613,4 +635,24 @@ func maskKey(key string) string {
 		return string(r[:1]) + "***"
 	}
 	return string(r[:2]) + "***" + string(r[len(r)-2:])
+}
+
+var (
+	// ctlEmailRe / ctlPhoneRe 名字里可能夹带的邮箱、手机号（账号常直接拿邮箱当名字）
+	ctlEmailRe = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	ctlPhoneRe = regexp.MustCompile(`(1[3-9][0-9])[0-9]{4}([0-9]{4})`)
+)
+
+// maskDisplay 给人看的名字打码：里面的邮箱只留前两位、手机号遮中间四位。
+// --ctl 的输出常被整段贴进日志 / 聊天，账号名不该原样带出去。
+func maskDisplay(s string) string {
+	s = ctlEmailRe.ReplaceAllStringFunc(s, func(m string) string {
+		at := strings.IndexByte(m, '@')
+		local := []rune(m[:at])
+		if len(local) <= 2 {
+			return "**" + m[at:]
+		}
+		return string(local[:2]) + "***" + m[at:]
+	})
+	return ctlPhoneRe.ReplaceAllString(s, "$1****$2")
 }

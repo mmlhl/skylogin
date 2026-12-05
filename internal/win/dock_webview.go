@@ -313,6 +313,51 @@ func nonTopmostInsertAnchor(containerHwnd uintptr) uintptr {
 	return 0 // HWND_TOP
 }
 
+// coverAnchor 算盖住模式下容器底窗该插到哪个窗口后面，返回 0 = HWND_TOP。
+//
+// above 是从容器往上（紧挨着的那个打头）的窗口句柄序列，inGroup 是本组可见
+// 游戏窗。容器平时垫在游戏窗下面（WM_WINDOWPOSCHANGING 会把它按回最后一个
+// 游戏窗后面），所以要把容器提到「最高的那个本组游戏窗」上面；再往上是置顶
+// 窗就跳过——非置顶窗插到置顶窗后面会被系统提成置顶。容器上面没有本组游戏窗
+// （已经盖在上面）时 need=false。
+func coverAnchor(above []uintptr, inGroup map[uintptr]bool, topmost func(uintptr) bool) (anchor uintptr, need bool) {
+	last := -1
+	for i, h := range above {
+		if inGroup[h] {
+			last = i
+		}
+	}
+	if last < 0 {
+		return 0, false
+	}
+	for i := last + 1; i < len(above); i++ {
+		if !topmost(above[i]) {
+			return above[i], true
+		}
+	}
+	return 0, true
+}
+
+// coverInsertAnchor 现场从容器往上数窗口，见 coverAnchor。
+func (rt *dockHostRuntime) coverInsertAnchor() (uintptr, bool) {
+	rt.mu.Lock()
+	hwnd := rt.hwnd
+	vis, _ := rt.visibleAndCollapsedListsLocked()
+	rt.mu.Unlock()
+	if hwnd == 0 || len(vis) == 0 {
+		return 0, false
+	}
+	inGroup := make(map[uintptr]bool, len(vis))
+	for _, gh := range vis {
+		inGroup[gh] = true
+	}
+	above := make([]uintptr, 0, 64)
+	for cur := prevWindowOf(hwnd); cur != 0 && len(above) < 64; cur = prevWindowOf(cur) {
+		above = append(above, cur)
+	}
+	return coverAnchor(above, inGroup, isTopmostWindow)
+}
+
 func visibleNextWindow(h uintptr) uintptr {
 	cur := h
 	for steps := 0; steps < 64; steps++ {
@@ -474,10 +519,13 @@ func (rt *dockHostRuntime) setCoverMode(active bool, notifyJS bool) {
 	if active {
 		if changed {
 			// Cover Mode：仅本进程 1 次本地 SetWindowPos 将实心容器盖到最前，0 跨进程调用。
-			anchor := nonTopmostInsertAnchor(hwnd)
-			rt.inInternalZSync.Store(true)
-			_, _, _ = procSetWindowPos.Call(hwnd, anchor, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
-			rt.inInternalZSync.Store(false)
+			// 插入点取「最高的本组游戏窗上面」；原来取「容器上方最近的非置顶窗」，
+			// 而那正是垫在最下面的游戏窗，容器原地不动，顶栏的下拉菜单被游戏画面盖住。
+			if anchor, need := rt.coverInsertAnchor(); need {
+				rt.inInternalZSync.Store(true)
+				_, _, _ = procSetWindowPos.Call(hwnd, anchor, 0, 0, 0, 0, swpNoMove|swpNoSize|swpNoActivate)
+				rt.inInternalZSync.Store(false)
+			}
 		}
 	} else {
 		rt.syncAttachedZOrder(activeGame, false)
@@ -973,8 +1021,16 @@ var dockHostFgHookCb = syscall.NewCallback(func(_hook, event, fgHwnd, idObject, 
 	}
 	rt.syncAttachedZOrder(fgHwnd, true)
 	if wv != nil && sl.pid != 0 && sl.pid != lastFocused {
+		// 第二个参数 = 是不是用户拿鼠标点了这个游戏窗口（见 ActivatedByUserClick）。
+		// 启动期登录器自动进入的「提前台再点登录」、客户端自己冒出来也会走到这里，
+		// 页面只对用户点击做自动切主位。
+		byUser := "false"
+		if ActivatedByUserClick(fgHwnd) {
+			byUser = "true"
+		}
+		pid := sl.pid
 		wv.Dispatch(func() {
-			wv.Eval("window.__dockOnGameFocused && window.__dockOnGameFocused(" + formatUint32(sl.pid) + ")")
+			wv.Eval("window.__dockOnGameFocused && window.__dockOnGameFocused(" + formatUint32(pid) + "," + byUser + ")")
 		})
 	}
 	return 0
@@ -1116,6 +1172,12 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 			return
 		}
 		dockProcSetForeground.Call(target)
+		// 用户点的是容器页里的标题条：光标不在游戏窗口里，前台钩子不会把它认成
+		// 「点了游戏窗口」。这是明确意图，直接告诉页面是用户点的（页面只在开着
+		// 自动切主位时才会换位）。
+		wv.Dispatch(func() {
+			wv.Eval("window.__dockOnGameFocused && window.__dockOnGameFocused(" + formatUint32(pid) + ",true)")
+		})
 	})
 	_ = wv.Bind("__dockControl", func(action string) {
 		switch action {

@@ -288,7 +288,9 @@ func buildWebDockPeersLocked(dockID string) []WebDockPeer {
 }
 
 // SaveWebDockLayout 持久化前端侧边栏展开/收起/宽高/槽位分配 JSON。
-// persist=true 且容器属于某套启动组时，把排列写回启动组（Preset 归为 custom）；
+// persist=true 表示用户手动调过排列：记录与启动组里的 Preset 都归为 custom
+// （记录不跟着改的话，页面下一次轮询会把这次调整当成「预设被外部改了」重排回去）；
+// persist=false 只更新记录里的内存快照（--ctl docks 靠它报每个窗口的区域）。
 // 超过 64KB 的布局直接忽略（只记日志，页面是 fire-and-forget，不报错）。
 func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 	if len(layoutJSON) > dockLayoutJSONLimit {
@@ -302,6 +304,9 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 		return fmt.Errorf("容器 %s 不存在", dockID)
 	}
 	rec.LayoutJSON = layoutJSON
+	if persist {
+		rec.Preset = "custom"
+	}
 	groupID := rec.GroupID
 	dockHubMu.Unlock()
 
@@ -313,15 +318,25 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 
 // writeBackDockLayout 把容器的预设 / 排列写回启动组：磁盘上同 id 的容器改
 // LayoutJSON 与 Preset（保存手动排列时 preset 传 "custom"——自定义过的排列
-// 不再是预设；切换预设时传新预设、layoutJSON 传空串）。找不到组 / 容器就
-// 什么都不写；落盘失败只记日志，不返回错误（页面是 fire-and-forget）。
+// 不再是预设；切换预设时传新预设、layoutJSON 传空串）。
 func writeBackDockLayout(groupID, dockID, layoutJSON, preset string) {
+	updateGroupDock(groupID, dockID, func(_ *LaunchGroup, d *win.DockContainerConfig) bool {
+		d.LayoutJSON = layoutJSON
+		d.Preset = preset
+		return true
+	})
+}
+
+// updateGroupDock 读出启动组，改其中同 id 的那个容器，再落盘（mutate 返回
+// false = 没改动）。找不到组 / 容器就什么都不写；落盘失败只记日志，不返回
+// 错误（页面是 fire-and-forget）。
+func updateGroupDock(groupID, dockID string, mutate func(g *LaunchGroup, d *win.DockContainerConfig) bool) {
 	groupsMu.Lock()
 	defer groupsMu.Unlock()
 	list, err := loadGroups()
 	if err != nil {
 		if !os.IsNotExist(err) {
-			logf("读取启动组失败，容器 %s 的排列未写回: %v", dockID, err)
+			logf("读取启动组失败，容器 %s 的设置未写回: %v", dockID, err)
 		}
 		return
 	}
@@ -334,17 +349,41 @@ func writeBackDockLayout(groupID, dockID, layoutJSON, preset string) {
 			if list[gi].Docks[di].ID != dockID {
 				continue
 			}
-			list[gi].Docks[di].LayoutJSON = layoutJSON
-			list[gi].Docks[di].Preset = preset
-			changed = true
+			if mutate(&list[gi], &list[gi].Docks[di]) {
+				changed = true
+			}
 		}
 	}
 	if !changed {
 		return
 	}
 	if err := saveGroups(list); err != nil {
-		logf("容器 %s 的排列写回启动组失败: %v", dockID, err)
+		logf("容器 %s 的设置写回启动组失败: %v", dockID, err)
 	}
+}
+
+// SetWebDockAutoSwap 改容器「自动切主位」开关：记在容器记录上（页面每次
+// 重建排列都以它为准），容器是启动组拉起来的就写回启动组——组级开关和这个
+// 容器自己的开关一起改，下次启动才是同一个值（两边是「或」的关系）。
+func SetWebDockAutoSwap(dockID string, on bool) error {
+	dockHubMu.Lock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		dockHubMu.Unlock()
+		return fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	rec.AutoSwap = on
+	groupID := rec.GroupID
+	dockHubMu.Unlock()
+
+	if groupID != "" {
+		updateGroupDock(groupID, dockID, func(g *LaunchGroup, d *win.DockContainerConfig) bool {
+			g.AutoSwapFocus = on
+			d.AutoSwapFocus = on
+			return true
+		})
+	}
+	return nil
 }
 
 // SetWebDockPreset 改容器预设：清掉记住的排列（预设重排不再沿用自定义布局）；

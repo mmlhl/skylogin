@@ -52,6 +52,10 @@ func TestParseCtl(t *testing.T) {
 			`{"dockId":"dock-1","cmd":{"op":"resizeSidebar","side":"right","sizePx":300}}`, false, false},
 		{"weights", []string{"dock-1", "top", "1,2,3"}, http.MethodPost, "/api/ctl/dock-cmd",
 			`{"dockId":"dock-1","cmd":{"op":"setWeights","side":"top","weights":[1,2,3]}}`, false, false},
+		{"merge", []string{"dock-a", "dock-b", "right"}, http.MethodPost, "/api/dock/merge",
+			`{"sourceDockId":"dock-a","targetDockId":"dock-b","targetSide":"right"}`, false, false},
+		{"merge", []string{"dock-a", "dock-b"}, http.MethodPost, "/api/dock/merge",
+			`{"sourceDockId":"dock-a","targetDockId":"dock-b","targetSide":""}`, false, false},
 		{"close", []string{"dock-1"}, http.MethodPost, "/api/dock/close-container",
 			`{"dockId":"dock-1","stopGames":true}`, false, false},
 		{"close", []string{"dock-1", "stop=0"}, http.MethodPost, "/api/dock/close-container",
@@ -124,7 +128,8 @@ func TestParseCtlErrors(t *testing.T) {
 	bad := [][]string{
 		{"launch"}, {"dock-rect", "dock-1", "1", "2", "3"}, {"dock-rect", "dock-1", "a", "2", "3", "4"},
 		{"slot", "dock-1", "x", "top"}, {"slot", "dock-1", "12", "nowhere"}, {"side", "dock-1", "up", "10"},
-		{"weights", "dock-1", "top", "1,x"}, {"close", "dock-1", "stop=maybe"}, {"nope"}, {""},
+		{"weights", "dock-1", "top", "1,x"}, {"merge", "dock-a"}, {"merge", "dock-a", "dock-b", "up"},
+		{"close", "dock-1", "stop=maybe"}, {"nope"}, {""},
 	}
 	for _, a := range bad {
 		if _, err := parseCtl(a[0], a[1:]); err == nil {
@@ -166,5 +171,23 @@ func TestCtlFileAndEndpoint(t *testing.T) {
 	}
 	if _, err := CtlEndpoint(); err == nil {
 		t.Fatal("pid 不一致时 CtlEndpoint 应报错")
+	}
+}
+
+// maskDisplay：名字里的邮箱只留前两位、手机号遮中间四位，其余原样。
+func TestMaskDisplay(t *testing.T) {
+	cases := map[string]string{
+		"mumu53580@163.com": "mu***@163.com",
+		"ab@x.cn":           "**@x.cn",
+		"19912345678":       "199****5678",
+		"测试容器":              "测试容器",
+		"应用宝 RXTRJ4":        "应用宝 RXTRJ4",
+		"小号 13812345678 备用": "小号 138****5678 备用",
+		"":                  "",
+	}
+	for in, want := range cases {
+		if got := maskDisplay(in); got != want {
+			t.Fatalf("maskDisplay(%q) = %q，期望 %q", in, got, want)
+		}
 	}
 }
