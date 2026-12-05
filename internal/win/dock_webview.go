@@ -109,14 +109,17 @@ func WindowUsableForDock(hwnd uintptr, pid uint32) bool {
 }
 
 // computeDockHolesPhysical 把前端上报的 CSS 矩形精确换算为物理像素矩形，并钳制在容器窗口范围内。
+// 返回的切片与入参一一对应，不能跳过：调用方按下标把物理矩形配回各个槽位，中间少一个，
+// 后面的窗口就全配到别人的格子里（叠在一起 + 空一格）。退化成 20px 以内的矩形留空
+// （宽高为 0），由调用方按不可见处理。
 func computeDockHolesPhysical(winW, winH int32, cssW, cssH float64, holes []DockHoleCSS) []windowRect {
 	if winW <= 0 || winH <= 0 || cssW <= 0 || cssH <= 0 || len(holes) == 0 {
 		return nil
 	}
 	scaleX := float64(winW) / cssW
 	scaleY := float64(winH) / cssH
-	out := make([]windowRect, 0, len(holes))
-	for _, h := range holes {
+	out := make([]windowRect, len(holes))
+	for i, h := range holes {
 		if h.W <= 0 || h.H <= 0 {
 			continue
 		}
@@ -136,10 +139,9 @@ func computeDockHolesPhysical(winW, winH int32, cssW, cssH float64, holes []Dock
 		if b > winH {
 			b = winH
 		}
-		if r-l <= 20 || b-t <= 20 {
-			continue
+		if r-l > 20 && b-t > 20 {
+			out[i] = windowRect{left: l, top: t, right: r, bottom: b}
 		}
-		out = append(out, windowRect{left: l, top: t, right: r, bottom: b})
 	}
 	return out
 }
@@ -666,6 +668,7 @@ func (rt *dockHostRuntime) syncSlots(payloadJSON string) {
 		}
 	}
 
+	// 物理矩形与 visHolesCSS（即 visIdx）按下标一一对应，退化的是空矩形，下面按不可见处理
 	physHoles := computeDockHolesPhysical(winW, winH, p.CssW, p.CssH, visHolesCSS)
 	visHoleByIdx := make(map[int]windowRect, len(physHoles))
 	for i, hole := range physHoles {

@@ -8,17 +8,26 @@ func TestComputeDockHolesPhysical(t *testing.T) {
 	// 125% DPI 缩放示例：物理 2000x1200，CSS 1600x960（比例 1.25）
 	holes := computeDockHolesPhysical(2000, 1200, 1600, 960, []DockHoleCSS{
 		{X: 100, Y: 40, W: 800, H: 600},
-		{X: -10, Y: 10, W: 50, H: 50},   // 左边界裁剪
-		{X: 1590, Y: 10, W: 10, H: 10}, // 太小，应跳过（<=20px）
+		{X: -10, Y: 10, W: 50, H: 50},  // 左边界裁剪
+		{X: 1590, Y: 10, W: 10, H: 10}, // 太小（<=20px）
+		{X: 1590, Y: 10, W: 0, H: 10},  // 宽度为 0
+		{X: 1500, Y: 500, W: 80, H: 60},
 	})
-	if len(holes) != 2 {
-		t.Fatalf("expected 2 physical holes, got %d (%+v)", len(holes), holes)
+	// 和入参一一对应：退化的是空矩形，不能被跳过（调用方按下标配回各个槽位）
+	if len(holes) != 5 {
+		t.Fatalf("expected 5 physical holes (one per input), got %d (%+v)", len(holes), holes)
 	}
 	if holes[0] != (windowRect{left: 125, top: 50, right: 1125, bottom: 800}) {
 		t.Fatalf("unexpected hole[0]: %+v", holes[0])
 	}
 	if holes[1].left != 0 || holes[1].right != 50 {
 		t.Fatalf("unexpected clipped hole[1]: %+v", holes[1])
+	}
+	if holes[2] != (windowRect{}) || holes[3] != (windowRect{}) {
+		t.Fatalf("expected empty holes for degenerate inputs, got %+v / %+v", holes[2], holes[3])
+	}
+	if holes[4] != (windowRect{left: 1875, top: 625, right: 1975, bottom: 700}) {
+		t.Fatalf("unexpected hole[4]: %+v", holes[4])
 	}
 }
 
