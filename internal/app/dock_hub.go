@@ -37,9 +37,14 @@ type WebDockRecord struct {
 	AutoSwap   bool           `json:"autoSwap"`
 	OuterRect  win.TargetRect `json:"outerRect"`
 	Slots      []WebDockSlot  `json:"slots"`
-	LayoutJSON string         `json:"layoutJson,omitempty"`
-	MergeHint  string         `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
-	Version    int64          `json:"version"`
+	// LayoutJSON 已保存的排列：启动组里记成自定义时的排列，或容器页点「保存」时写回来的。
+	// 容器页重开时按它恢复。
+	LayoutJSON string `json:"layoutJson,omitempty"`
+	// LiveJSON 页面最新排列的内存快照（不落盘、不写回启动组），只给 --ctl docks 报区域用。
+	// 手动调整在点「保存」之前只进这里，不能冲掉 LayoutJSON。
+	LiveJSON  string `json:"-"`
+	MergeHint string `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
+	Version   int64  `json:"version"`
 	// GroupID 是哪套启动组拉起的；手工脱离出来的容器为空。
 	GroupID string `json:"groupId,omitempty"`
 	// Preset 容器预设：auto/top/right/dual/grid/custom；空 = auto。
@@ -287,10 +292,11 @@ func buildWebDockPeersLocked(dockID string) []WebDockPeer {
 	return peers
 }
 
-// SaveWebDockLayout 持久化前端侧边栏展开/收起/宽高/槽位分配 JSON。
-// persist=true 表示用户手动调过排列：记录与启动组里的 Preset 都归为 custom
-// （记录不跟着改的话，页面下一次轮询会把这次调整当成「预设被外部改了」重排回去）；
-// persist=false 只更新记录里的内存快照（--ctl docks 靠它报每个窗口的区域）。
+// SaveWebDockLayout 接收容器页发来的排列 JSON。
+// persist=true（容器页点「保存」）：这是要记住的排列——记录与启动组里的 Preset 都归为
+// custom（记录不跟着改的话，页面下一次轮询会把这次调整当成「预设被外部改了」重排回去）。
+// persist=false（拖动中、自动切主位、预设重排）：只更新内存快照 LiveJSON，
+// --ctl docks 靠它报每个窗口的区域；不碰已保存的排列，也不写回启动组。
 // 超过 64KB 的布局直接忽略（只记日志，页面是 fire-and-forget，不报错）。
 func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 	if len(layoutJSON) > dockLayoutJSONLimit {
@@ -303,8 +309,9 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 		dockHubMu.Unlock()
 		return fmt.Errorf("容器 %s 不存在", dockID)
 	}
-	rec.LayoutJSON = layoutJSON
+	rec.LiveJSON = layoutJSON
 	if persist {
+		rec.LayoutJSON = layoutJSON
 		rec.Preset = "custom"
 	}
 	groupID := rec.GroupID
@@ -404,6 +411,7 @@ func SetWebDockPreset(dockID, preset string) error {
 	}
 	rec.Preset = preset
 	rec.LayoutJSON = ""
+	rec.LiveJSON = ""
 	rec.Version = dockSeq.Add(1)
 	groupID := rec.GroupID
 	dockHubMu.Unlock()
@@ -515,7 +523,11 @@ func ListWebDocks() []map[string]any {
 		} else {
 			item["winRect"] = nil
 		}
-		zones := dockSlotZones(rec.LayoutJSON)
+		// 区域优先看页面的最新快照；预设排列没保存过也能报出来
+		zones := dockSlotZones(rec.LiveJSON)
+		if len(zones) == 0 {
+			zones = dockSlotZones(rec.LayoutJSON)
+		}
 		slots := make([]map[string]any, 0, len(rec.Slots))
 		for _, sl := range rec.Slots {
 			entry := map[string]any{

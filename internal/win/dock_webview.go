@@ -264,6 +264,12 @@ type dockAttachedSlot struct {
 	stripped bool       // 已检查并剥离非客户区标题栏
 }
 
+// 容器窗口的最小尺寸（物理像素）
+const (
+	dockMinWinW = 480
+	dockMinWinH = 320
+)
+
 type dockHostRuntime struct {
 	mu              sync.Mutex
 	hwnd            uintptr
@@ -504,7 +510,13 @@ func (rt *dockHostRuntime) syncAttachedZOrder(leadGame uintptr, fromForeground b
 	}
 }
 
-func (rt *dockHostRuntime) setCoverMode(active bool, notifyJS bool) {
+// setCoverMode 盖住模式开关。标志为真期间 syncAttachedZOrder 不干活（不跟正在进行的
+// 调整抢层叠关系）。
+//
+// raise = true（页面的下拉菜单打开）：把容器底窗提到本组游戏窗上面，菜单才露得出来。
+// raise = false（拖分隔条 / 窗口缩放 / 程序化改矩形）：只立标志、不动层叠关系——
+// 游戏窗留在页面上面，用户边拖边看得到游戏画面，松手后页面重新同步槽位。
+func (rt *dockHostRuntime) setCoverMode(active bool, notifyJS bool, raise bool) {
 	rt.mu.Lock()
 	changed := rt.coverMode != active
 	rt.coverMode = active
@@ -517,7 +529,7 @@ func (rt *dockHostRuntime) setCoverMode(active bool, notifyJS bool) {
 		return
 	}
 	if active {
-		if changed {
+		if changed && raise {
 			// Cover Mode：仅本进程 1 次本地 SetWindowPos 将实心容器盖到最前，0 跨进程调用。
 			// 插入点取「最高的本组游戏窗上面」；原来取「容器上方最近的非置顶窗」，
 			// 而那正是垫在最下面的游戏窗，容器原地不动，顶栏的下拉菜单被游戏画面盖住。
@@ -875,6 +887,146 @@ func (rt *dockHostRuntime) startDrag() {
 	}()
 }
 
+// startResize 页面边缘缩放条按下时调（edge 是 n / s / e / w 的组合，比如 "ne"）。理由同
+// startDrag：原生缩放循环收不到被 Chromium 捕获的鼠标，所以自己跟光标——每 7ms 读一次
+// 光标位置改窗口矩形，直到左键松开。过程中立「调整中」标志，结束时通知页面重新
+// 同步槽位；最小 480×320；最大化着先还原。
+func (rt *dockHostRuntime) startResize(edge string) {
+	var top, bottom, left, right bool
+	for _, c := range edge {
+		switch c {
+		case 'n':
+			top = true
+		case 's':
+			bottom = true
+		case 'e':
+			right = true
+		case 'w':
+			left = true
+		}
+	}
+	rt.mu.Lock()
+	if rt.dragBusy || rt.hwnd == 0 || rt.minimized || (!top && !bottom && !left && !right) {
+		rt.mu.Unlock()
+		return
+	}
+	rt.dragBusy = true
+	h := rt.hwnd
+	rt.mu.Unlock()
+
+	go func() {
+		defer func() {
+			rt.mu.Lock()
+			rt.dragBusy = false
+			rt.mu.Unlock()
+		}()
+		if z, _, _ := procIsZoomed.Call(h); z != 0 {
+			procShowWindow.Call(h, swRestore)
+			time.Sleep(60 * time.Millisecond)
+		}
+		var pt point
+		if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+			return
+		}
+		var wr windowRect
+		if r, _, _ := procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&wr))); r == 0 {
+			return
+		}
+		startX, startY := pt.X, pt.Y
+		startW, startH := wr.right-wr.left, wr.bottom-wr.top
+		rt.setCoverMode(true, true, false)
+		defer rt.setCoverMode(false, true, false)
+		lastX, lastY, lastW, lastH := wr.left, wr.top, startW, startH
+		for {
+			time.Sleep(7 * time.Millisecond)
+			if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8000 == 0 {
+				return
+			}
+			if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
+				return
+			}
+			nx, ny, nw, nh := wr.left, wr.top, startW, startH
+			if right {
+				nw = max(dockMinWinW, startW+pt.X-startX)
+			}
+			if bottom {
+				nh = max(dockMinWinH, startH+pt.Y-startY)
+			}
+			if left {
+				nw = max(dockMinWinW, startW-(pt.X-startX))
+				nx = wr.left + (startW - nw)
+			}
+			if top {
+				nh = max(dockMinWinH, startH-(pt.Y-startY))
+				ny = wr.top + (startH - nh)
+			}
+			if nx == lastX && ny == lastY && nw == lastW && nh == lastH {
+				continue
+			}
+			procSetWindowPos.Call(h, 0,
+				uintptr(uint32(int32(nx))), uintptr(uint32(int32(ny))),
+				uintptr(uint32(int32(nw))), uintptr(uint32(int32(nh))),
+				swpNoZOrder|swpNoActivate)
+			rt.mu.Lock()
+			rt.lastWinX, rt.lastWinY, rt.lastWinW, rt.lastWinH = nx, ny, nw, nh
+			rt.mu.Unlock()
+			lastX, lastY, lastW, lastH = nx, ny, nw, nh
+		}
+	}()
+}
+
+// zOrderWatch 每秒对一遍层叠关系。没在盖住 / 拖动 / 最小化时，容器底窗不该压在任何
+// 可见游戏窗上面：压住了 = 游戏画面被页面挡住、点游戏被页面吃掉（用户看到的就像
+// "有东西挡着鼠标"）。发现就按正常顺序归位；正常时这一步什么都不做。
+func (rt *dockHostRuntime) zOrderWatch(stop <-chan struct{}) {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case <-t.C:
+		}
+		rt.mu.Lock()
+		hwnd := rt.hwnd
+		if hwnd == 0 || rt.coverMode || rt.minimized || rt.dragBusy {
+			rt.mu.Unlock()
+			continue
+		}
+		vis, _ := rt.visibleAndCollapsedListsLocked()
+		rt.mu.Unlock()
+		if containerAboveAnyGame(hwnd, vis) {
+			rt.syncAttachedZOrder(0, false)
+		}
+	}
+}
+
+// containerAboveAnyGame 从容器往上数（上限 128 个窗口），碰到本组可见游戏窗就说明容器在它上面。
+func containerAboveAnyGame(containerHwnd uintptr, games []uintptr) bool {
+	if containerHwnd == 0 || len(games) == 0 {
+		return false
+	}
+	above := make([]uintptr, 0, 32)
+	for cur := prevWindowOf(containerHwnd); cur != 0 && len(above) < 128; cur = prevWindowOf(cur) {
+		above = append(above, cur)
+	}
+	return groupAbove(above, games)
+}
+
+// groupAbove above 是从容器往上数的窗口序列；里面出现本组游戏窗 = 容器压在它上面。
+func groupAbove(above []uintptr, games []uintptr) bool {
+	inGroup := make(map[uintptr]bool, len(games))
+	for _, gh := range games {
+		inGroup[gh] = true
+	}
+	for _, h := range above {
+		if inGroup[h] {
+			return true
+		}
+	}
+	return false
+}
+
 var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, idSubclass, refData uintptr) uintptr {
 	activeDockHostMu.Lock()
 	rt := activeDockHost
@@ -920,9 +1072,26 @@ var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, idS
 				}
 			}
 		case wmFrameEnterSizeMove:
-			rt.setCoverMode(true, true)
+			rt.setCoverMode(true, true, false)
 		case wmFrameExitSizeMove:
-			rt.setCoverMode(false, true)
+			rt.setCoverMode(false, true, false)
+		case wmActivateWin:
+			// 容器失去激活（用户去点别的窗口了）：下拉菜单不能留着。盖住模式下页面压在
+			// 游戏窗上面，菜单开着时点游戏区域会被页面吃掉，看起来像有东西挡着鼠标。
+			if wparam&0xFFFF == 0 {
+				rt.mu.Lock()
+				cover := rt.coverMode
+				menuWv := rt.wv
+				rt.mu.Unlock()
+				if cover {
+					rt.setCoverMode(false, false, false)
+					if menuWv != nil {
+						menuWv.Dispatch(func() {
+							menuWv.Eval("window.__dockCloseMenus && window.__dockCloseMenus()")
+						})
+					}
+				}
+			}
 		case wmSizeWin:
 			if wparam == sizeMinimized {
 				rt.mu.Lock()
@@ -1142,15 +1311,25 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 	if fgHook != 0 {
 		defer procUnhookWinEvent.Call(fgHook)
 	}
+	// 层叠关系看门狗：容器窗口意外压到游戏窗上面时自己归位
+	watchStop := make(chan struct{})
+	defer close(watchStop)
+	go rt.zOrderWatch(watchStop)
 
 	_ = wv.Bind("__dockStartDrag", func() {
 		rt.startDrag()
 	})
+	// 下拉菜单开 / 关：盖住并提到游戏窗上面（见 setCoverMode 的 raise）
 	_ = wv.Bind("__dockSetCover", func(active bool) {
-		rt.setCoverMode(active, false)
+		rt.setCoverMode(active, false, true)
 	})
+	// 拖分隔条 / 调整中：只立标志，游戏画面留在上面
 	_ = wv.Bind("__dockSetMotion", func(active bool) {
-		rt.setCoverMode(active, false)
+		rt.setCoverMode(active, false, false)
+	})
+	// 页面边缘缩放条按下：自己跟光标改窗口矩形（见 startResize）
+	_ = wv.Bind("__dockStartResize", func(edge string) {
+		rt.startResize(edge)
 	})
 	_ = wv.Bind("__dockSyncSlots", func(payloadJSON string) {
 		rt.syncSlots(payloadJSON)
@@ -1211,18 +1390,14 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 	// __dockSetWindowRect 程序化改容器窗口矩形（外部 --ctl dock-rect → 主进程 HTTP →
 	// 容器页转发到这里）。物理像素；小于最小尺寸的钳到最小尺寸。
 	_ = wv.Bind("__dockSetWindowRect", func(x, y, w, h int) {
-		if w < 480 {
-			w = 480
-		}
-		if h < 320 {
-			h = 320
-		}
+		w = max(dockMinWinW, w)
+		h = max(dockMinWinH, h)
 		// 最大化着就先还原，否则 SetWindowPos 改不动尺寸
 		if z, _, _ := procIsZoomed.Call(hwnd); z != 0 {
 			procShowWindow.Call(hwnd, swRestore)
 		}
-		// 盖住再动，避免拖动期间游戏窗跟着漂；结束时通知页面重新同步槽位
-		rt.setCoverMode(true, true)
+		// 先立「调整中」再动；结束时通知页面重新同步槽位
+		rt.setCoverMode(true, true, false)
 		procSetWindowPos.Call(hwnd, 0, uintptr(int32(x)), uintptr(int32(y)), uintptr(int32(w)), uintptr(int32(h)), swpNoZOrder|swpNoActivate)
 		rt.mu.Lock()
 		rt.lastWinX = int32(x)
@@ -1230,7 +1405,7 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 		rt.lastWinW = int32(w)
 		rt.lastWinH = int32(h)
 		rt.mu.Unlock()
-		rt.setCoverMode(false, true)
+		rt.setCoverMode(false, true, false)
 	})
 
 	wv.Navigate(opts.URL)

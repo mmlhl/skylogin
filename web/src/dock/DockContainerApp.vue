@@ -72,6 +72,27 @@
           {{ ws.autoSwap ? '★ 自动切主位' : '☆ 手动主位' }}
         </button>
 
+        <!-- 重置 / 保存：手动调整只留在本次运行，点了保存才写回启动组 -->
+        <button
+          class="dock-tool-btn"
+          data-testid="btn-reset-layout"
+          title="放弃本次的手动调整，回到启动时（或上次保存）的排列"
+          :disabled="!dirty"
+          @click="resetLayout"
+        >
+          重置
+        </button>
+        <button
+          class="dock-tool-btn"
+          data-testid="btn-save-layout"
+          :class="{ active: dirty }"
+          :title="dirty ? '有未保存的调整：写回启动组，下次启动按它摆' : '排列已保存'"
+          @click="saveLayout"
+        >
+          保存{{ dirty ? ' ●' : '' }}
+        </button>
+        <span v-if="toastMsg" class="dock-toast">{{ toastMsg }}</span>
+
         <!-- 窗口控制按钮 -->
         <div class="dock-win-btns">
           <button class="dock-win-btn" title="最小化" @click="controlWindow('min')">—</button>
@@ -106,6 +127,13 @@
           <div class="sidebar-header">
             <span class="sidebar-title">顶部栏 · {{ ws.sidebars.top.slots.length }} 窗</span>
             <div class="sidebar-tools">
+              <button
+                class="weight-mode"
+                :class="{ manual: weightModeOf(ws.sidebars.top) === 'manual' }"
+                :title="weightModeTitle(ws.sidebars.top)"
+                :data-testid="'weight-mode-top'"
+                @click="onToggleWeightMode('top')"
+              >{{ weightModeOf(ws.sidebars.top) === 'even' ? '均分' : '手动' }}</button>
               <button title="移至左侧" @click="onMoveSidebar('top', 'left')">←</button>
               <button title="移至右侧" @click="onMoveSidebar('top', 'right')">→</button>
               <button title="移至底部" @click="onMoveSidebar('top', 'bottom')">↓</button>
@@ -181,6 +209,13 @@
             <div class="sidebar-header">
               <span class="sidebar-title">左侧栏 · {{ ws.sidebars.left.slots.length }}</span>
               <div class="sidebar-tools">
+                <button
+                  class="weight-mode"
+                  :class="{ manual: weightModeOf(ws.sidebars.left) === 'manual' }"
+                  :title="weightModeTitle(ws.sidebars.left)"
+                  :data-testid="'weight-mode-left'"
+                  @click="onToggleWeightMode('left')"
+                >{{ weightModeOf(ws.sidebars.left) === 'even' ? '均分' : '手动' }}</button>
                 <button title="移至右侧" @click="onMoveSidebar('left', 'right')">→</button>
                 <button title="移至顶部" @click="onMoveSidebar('left', 'top')">↑</button>
                 <button title="移至底部" @click="onMoveSidebar('left', 'bottom')">↓</button>
@@ -288,6 +323,13 @@
             <div class="sidebar-header">
               <span class="sidebar-title">右侧栏 · {{ ws.sidebars.right.slots.length }}</span>
               <div class="sidebar-tools">
+                <button
+                  class="weight-mode"
+                  :class="{ manual: weightModeOf(ws.sidebars.right) === 'manual' }"
+                  :title="weightModeTitle(ws.sidebars.right)"
+                  :data-testid="'weight-mode-right'"
+                  @click="onToggleWeightMode('right')"
+                >{{ weightModeOf(ws.sidebars.right) === 'even' ? '均分' : '手动' }}</button>
                 <button title="移至左侧" data-testid="move-right-to-left" @click="onMoveSidebar('right', 'left')">←</button>
                 <button title="移至顶部" @click="onMoveSidebar('right', 'top')">↑</button>
                 <button title="移至底部" @click="onMoveSidebar('right', 'bottom')">↓</button>
@@ -362,6 +404,13 @@
           <div class="sidebar-header">
             <span class="sidebar-title">底部栏 · {{ ws.sidebars.bottom.slots.length }} 窗</span>
             <div class="sidebar-tools">
+              <button
+                class="weight-mode"
+                :class="{ manual: weightModeOf(ws.sidebars.bottom) === 'manual' }"
+                :title="weightModeTitle(ws.sidebars.bottom)"
+                :data-testid="'weight-mode-bottom'"
+                @click="onToggleWeightMode('bottom')"
+              >{{ weightModeOf(ws.sidebars.bottom) === 'even' ? '均分' : '手动' }}</button>
               <button title="移至左侧" @click="onMoveSidebar('bottom', 'left')">←</button>
               <button title="移至右侧" @click="onMoveSidebar('bottom', 'right')">→</button>
               <button title="移至顶部" @click="onMoveSidebar('bottom', 'top')">↑</button>
@@ -421,6 +470,16 @@
         </button>
       </div>
     </div>
+
+    <!-- 窗口边缘缩放条：网页内容窗口会把鼠标吃掉，容器窗口原生的边缘命中测试收不到消息，
+         所以由页面自己接住四个边和四个角，通知宿主开始缩放 -->
+    <div
+      v-for="edge in RESIZE_EDGES"
+      :key="edge"
+      :class="['dock-resize-edge', 'edge-' + edge]"
+      :data-testid="'resize-' + edge"
+      @pointerdown="startWindowResize(edge, $event)"
+    ></div>
   </div>
 </template>
 
@@ -430,15 +489,19 @@ import {
   SIDE_LABEL,
   addSidebar,
   buildInitialWorkspace,
+  dragWeightPair,
   moveSidebarToSide,
   moveSlotToZone,
   normalizeWeights,
   reconcileRemoteSlots,
   removeSidebar,
   resizeSidebar,
+  setSidebarWeightMode,
   swapSlotWithPrimary,
   toggleSidebarCollapse,
+  weightModeOf,
   type DockSide,
+  type DockSidebarPane,
   type DockSlotItem,
   type DockWorkspaceState,
   type DockZoneId,
@@ -464,6 +527,7 @@ declare global {
     __dockOnGameFocused?: (pid: number, byUser?: boolean) => void;
     __dockSetWindowRect?: (x: number, y: number, w: number, h: number) => Promise<void> | void;
     __dockRebuildPreset?: (preset: string) => Promise<void> | void;
+    __dockStartResize?: (edge: string) => Promise<void> | void;
   }
 }
 
@@ -472,6 +536,10 @@ const isMock = params.has("mock");
 const dockIdParam = params.get("dockId") || "dock-main";
 
 const allSides: DockSide[] = ["left", "right", "top", "bottom"];
+/** 窗口边缘缩放条：四条边 + 四个角（n/s/e/w 的组合） */
+const RESIZE_EDGES = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
+/** 拖分隔条时每一格至少留这么宽（CSS 像素） */
+const SLOT_MIN_PX = 120;
 const ws = ref<DockWorkspaceState>(
   buildInitialWorkspace("l_top_right", [], dockIdParam, "主游戏容器", true)
 );
@@ -508,6 +576,15 @@ let refitTimer: number | null = null;
 /** 上次按预设构建时的可排区域尺寸，尺寸没变就不重排 */
 let lastPresetW = 0;
 let lastPresetH = 0;
+/** 有手动调整还没写回启动组（点了「保存」才写回） */
+const dirty = ref(false);
+/** 标题栏里一闪而过的提示（已保存 / 已重置） */
+const toastMsg = ref("");
+let toastTimer: number | null = null;
+/** 启动时（或上次保存 / 切预设时）的排列，「重置」回到它 */
+let savedWs: DockWorkspaceState | null = null;
+let savedPreset: PresetId = "auto";
+let savedPristine = false;
 
 const totalSlotCount = computed(() => {
   let n = ws.value.centerSlots.length;
@@ -598,11 +675,20 @@ function slotOrder(pid: number): number {
   return idx >= 0 ? idx + 1 : 1;
 }
 
+/** 下拉菜单打开时用：把容器页面提到游戏窗上面（盖住模式），菜单才露得出来 */
 function setCover(active: boolean) {
-  if (window.__dockSetCover) {
-    window.__dockSetCover(active);
+  window.__dockSetCover?.(active);
+}
+
+/**
+ * 拖分隔条 / 窗口缩放时用：只立「调整中」标志，不动层叠关系——游戏画面留在
+ * 页面上面照常显示，松手后页面重新同步槽位。旧宿主没有 motion 绑定时退回 cover。
+ */
+function setMotion(active: boolean) {
+  if (window.__dockSetMotion) {
+    window.__dockSetMotion(active);
   } else {
-    window.__dockSetMotion?.(active);
+    window.__dockSetCover?.(active);
   }
 }
 
@@ -637,21 +723,89 @@ function focusGame(pid: number) {
   window.__dockFocusGame?.(pid);
 }
 
-/** 用户手动调过排列：不再是纯预设排列，拉伸后也不自动重排 */
+/** 用户手动调过排列：不再是纯预设排列，拉伸后也不自动重排；标记为未保存 */
 function markManuallyAdjusted() {
   pristine = false;
   currentPreset = "custom";
+  dirty.value = true;
 }
 
+/**
+ * 换一套排列并同步。persist = true 表示这是用户的手动调整：标记成自定义 + 未保存
+ * （只往容器记录存内存快照，要点「保存」才写回启动组）；false = 非手动动作（重置、
+ * 指令 setRect、自动切主位），不碰未保存标记。
+ */
 async function applyWorkspace(next: DockWorkspaceState, forceSync = false, persist = true) {
   ws.value = next;
-  const doPersist = persist && !autoSwapping;
-  if (doPersist) {
+  if (persist && !autoSwapping) {
     markManuallyAdjusted();
   }
-  persistLayout(doPersist);
+  persistLayout(false);
   await nextTick();
   performSyncSlots(forceSync);
+}
+
+function cloneWorkspace(state: DockWorkspaceState): DockWorkspaceState {
+  return JSON.parse(JSON.stringify(state)) as DockWorkspaceState;
+}
+
+/** 记住「当前排列 = 已保存」：重置回到它 */
+function rememberSaved() {
+  savedWs = cloneWorkspace(ws.value);
+  savedPreset = currentPreset;
+  savedPristine = pristine;
+}
+
+function showToast(msg: string) {
+  toastMsg.value = msg;
+  if (toastTimer !== null) {
+    window.clearTimeout(toastTimer);
+  }
+  toastTimer = window.setTimeout(() => {
+    toastMsg.value = "";
+    toastTimer = null;
+  }, 1500);
+}
+
+/** 保存：把当前排列写回启动组（容器预设随之记成自定义），下次启动按它摆 */
+function saveLayout() {
+  if (isMock) {
+    dirty.value = false;
+    showToast("已保存");
+    return;
+  }
+  persistLayout(true);
+  dirty.value = false;
+  rememberSaved();
+  showToast("已保存");
+}
+
+/** 重置：放弃本次的手动调整，回到启动时（或上次保存 / 切预设时）的排列 */
+async function resetLayout() {
+  if (!savedWs) return;
+  // 恢复后按远端最新槽位对一遍账：期间退出的窗口不复活、新来的窗口不丢
+  const remote = lastRemoteSlots.length > 0 ? lastRemoteSlots : allMockSlots();
+  const restored = reconcileRemoteSlots(cloneWorkspace(savedWs), remote);
+  currentPreset = savedPreset;
+  pristine = savedPristine;
+  dirty.value = false;
+  lastPresetW = window.innerWidth - 2;
+  lastPresetH = window.innerHeight - 36;
+  await applyWorkspace(restored, true, false);
+  showToast("已重置");
+}
+
+function weightModeTitle(pane: DockSidebarPane): string {
+  return weightModeOf(pane) === "even"
+    ? "平均分配：窗口增减后重新平分。点击切成全手动"
+    : "全手动：保持拖出来的比例，窗口增减只动被增减的那一格。点击切成平均分配";
+}
+
+function onToggleWeightMode(side: DockSide) {
+  const pane = ws.value.sidebars[side];
+  if (!pane) return;
+  const next = weightModeOf(pane) === "even" ? "manual" : "even";
+  applyWorkspace(setSidebarWeightMode(ws.value, side, next));
 }
 
 function onAddSidebar(side: DockSide) {
@@ -693,37 +847,51 @@ function toggleAutoSwap() {
   }
 }
 
-function startSidebarResize(side: DockSide, ev: PointerEvent) {
+/**
+ * 分隔条拖动的公共骨架：按下时立「调整中」标志（不动层叠关系，游戏画面照常显示），
+ * 跟 pointermove 改排列；松开、取消、窗口失焦三种情况都算结束——后两种不接的话
+ * 标志会一直立着，之后的层叠维护全被挡住。
+ */
+function runSplitterDrag(ev: PointerEvent, onMove: (e: PointerEvent) => void) {
   ev.preventDefault();
-  const sb = ws.value.sidebars[side];
-  if (!sb) return;
-  const startCoord = side === "left" || side === "right" ? ev.clientX : ev.clientY;
-  const startSize = sb.sizePx;
   inMotion.value = true;
-  setCover(true);
-
-  const onMove = (e: PointerEvent) => {
-    const cur = side === "left" || side === "right" ? e.clientX : e.clientY;
-    let delta = cur - startCoord;
-    if (side === "right" || side === "bottom") delta = -delta;
-    ws.value = resizeSidebar(ws.value, side, startSize + delta);
-  };
-  const onUp = async () => {
+  setMotion(true);
+  let finished = false;
+  const finish = async () => {
+    if (finished) return;
+    finished = true;
     window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", onUp);
+    window.removeEventListener("pointerup", finish);
+    window.removeEventListener("pointercancel", finish);
+    window.removeEventListener("blur", finish);
     inMotion.value = false;
-    setCover(false);
+    setMotion(false);
     markManuallyAdjusted();
-    persistLayout();
+    persistLayout(false);
     await nextTick();
     performSyncSlots();
   };
   window.addEventListener("pointermove", onMove);
-  window.addEventListener("pointerup", onUp);
+  window.addEventListener("pointerup", finish);
+  window.addEventListener("pointercancel", finish);
+  window.addEventListener("blur", finish);
+}
+
+function startSidebarResize(side: DockSide, ev: PointerEvent) {
+  const sb = ws.value.sidebars[side];
+  if (!sb) return;
+  const startCoord = side === "left" || side === "right" ? ev.clientX : ev.clientY;
+  const startSize = sb.sizePx;
+
+  runSplitterDrag(ev, (e) => {
+    const cur = side === "left" || side === "right" ? e.clientX : e.clientY;
+    let delta = cur - startCoord;
+    if (side === "right" || side === "bottom") delta = -delta;
+    ws.value = resizeSidebar(ws.value, side, startSize + delta);
+  });
 }
 
 function startSlotResize(side: DockSide, index: number, axis: "x" | "y", ev: PointerEvent) {
-  ev.preventDefault();
   const sb = ws.value.sidebars[side];
   if (!sb || index < 0 || index >= sb.slots.length - 1) return;
   const containerEl = (ev.currentTarget as HTMLElement)?.parentElement;
@@ -733,37 +901,28 @@ function startSlotResize(side: DockSide, index: number, axis: "x" | "y", ev: Poi
   const startCoord = axis === "x" ? ev.clientX : ev.clientY;
   const baseWeights = normalizeWeights(sb.slots.length, sb.weights);
   const sumW = baseWeights.reduce((a, b) => a + b, 0);
-  inMotion.value = true;
-  setCover(true);
+  // 每格至少留 SLOT_MIN_PX 宽，换算成权重单位（原来写死 0.25，4 个窗口就是死区）
+  const minW = (SLOT_MIN_PX / totalPx) * sumW;
 
-  const onMove = (e: PointerEvent) => {
+  runSplitterDrag(ev, (e) => {
     const deltaPx = (axis === "x" ? e.clientX : e.clientY) - startCoord;
-    const deltaW = (deltaPx / totalPx) * sumW;
-    const nextW = [...baseWeights];
-    const pairSum = nextW[index] + nextW[index + 1];
-    const a = Math.max(0.25, Math.min(pairSum - 0.25, nextW[index] + deltaW));
-    nextW[index] = Number(a.toFixed(3));
-    nextW[index + 1] = Number((pairSum - a).toFixed(3));
+    const nextW = dragWeightPair(baseWeights, index, (deltaPx / totalPx) * sumW, minW);
+    // 手动拖过比例：这个侧边栏切到全手动，之后窗口增减不再把它平分回去
     ws.value = {
       ...ws.value,
       sidebars: {
         ...ws.value.sidebars,
-        [side]: { ...sb, weights: nextW },
+        [side]: { ...sb, weights: nextW, weightMode: "manual" },
       },
     };
-  };
-  const onUp = async () => {
-    window.removeEventListener("pointermove", onMove);
-    window.removeEventListener("pointerup", onUp);
-    inMotion.value = false;
-    setCover(false);
-    markManuallyAdjusted();
-    persistLayout();
-    await nextTick();
-    performSyncSlots();
-  };
-  window.addEventListener("pointermove", onMove);
-  window.addEventListener("pointerup", onUp);
+  });
+}
+
+/** 窗口边缘缩放条按下：通知宿主自己跟光标改窗口矩形（原生缩放循环收不到网页里的鼠标） */
+function startWindowResize(edge: string, ev: PointerEvent) {
+  if (ev.button !== 0) return;
+  ev.preventDefault();
+  window.__dockStartResize?.(edge);
 }
 
 async function onDetachSlot(slot: DockSlotItem) {
@@ -897,7 +1056,8 @@ function asDockSide(v: unknown): DockSide | null {
 /**
  * 指令通道（规格 W2 §2.1）：解析后端放进轮询状态里的命令并执行。
  * moveSlot / resizeSidebar / setWeights / workspace 视为用户动作（applyWorkspace 里
- * 会置 pristine=false、currentPreset="custom" 并持久化）；setRect 只调原生桥、不改排列。
+ * 会置 pristine=false、currentPreset="custom"、未保存；要点保存 / 下 save 才写回启动组）；
+ * save / reset 对应标题栏的「保存」「重置」；setRect 只调原生桥、不改排列。
  * 未知 op、解析失败：console.warn 后忽略。
  */
 async function runDockCommand(json: string) {
@@ -959,11 +1119,19 @@ async function runDockCommand(json: string) {
           ...ws.value,
           sidebars: {
             ...ws.value.sidebars,
-            [side]: { ...pane, weights: normalizeWeights(pane.slots.length, cmd.weights as number[]) },
+            [side]: { ...pane, weights: normalizeWeights(pane.slots.length, cmd.weights as number[]), weightMode: "manual" },
           },
         },
         true,
       );
+      return;
+    }
+    case "save": {
+      saveLayout();
+      return;
+    }
+    case "reset": {
+      await resetLayout();
       return;
     }
     case "workspace": {
@@ -990,6 +1158,9 @@ async function rebuildByPreset(preset: BuiltinPreset) {
   ws.value = refitWorkspace(ws.value, preset, lastPresetW, lastPresetH);
   currentPreset = preset;
   pristine = true;
+  // 切预设由后端直接写回启动组：这就是新的「已保存」排列，之前的未保存调整作废
+  dirty.value = false;
+  rememberSaved();
   persistLayout(false); // 只存内存，给 --ctl docks 报区域用
   await nextTick();
   performSyncSlots(true);
@@ -1161,6 +1332,7 @@ async function refreshRemoteState() {
         lastPresetH = window.innerHeight - 36;
         persistLayout(false); // 只存内存，给 --ctl docks 报区域用
       }
+      rememberSaved(); // 启动时的排列 = 已保存的排列，「重置」回到它
       await nextTick();
       performSyncSlots(true);
       scheduleSyncSlots(350, true);
@@ -1232,6 +1404,9 @@ onMounted(async () => {
     inMotion.value = active;
     if (!active) {
       scheduleSyncSlots(20, true);
+      // 缩放过程中预设重排被 inMotion 挡掉了（用户停住超过防抖时间再松手时不会再有
+      // 尺寸事件），结束时补排一次，否则预设排列要等下次缩放才跟上
+      schedulePresetRefit();
     }
   };
   window.__dockOnDragEnd = () => {
@@ -1298,6 +1473,7 @@ onBeforeUnmount(() => {
   if (syncTimer !== null) window.clearTimeout(syncTimer);
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (refitTimer !== null) window.clearTimeout(refitTimer);
+  if (toastTimer !== null) window.clearTimeout(toastTimer);
   ro?.disconnect();
 });
 </script>
@@ -1657,6 +1833,99 @@ onBeforeUnmount(() => {
 .sidebar-tools button:hover {
   background: #252e40;
   color: #fff;
+}
+
+/* 分配方式切换：平均分配时素色，切到全手动后高亮提醒 */
+.sidebar-tools button.weight-mode.manual {
+  color: #f5ca73;
+}
+
+.dock-tool-btn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+.dock-toast {
+  font-size: 11px;
+  color: #7dd3a0;
+  white-space: nowrap;
+}
+
+/* 窗口边缘缩放条：贴在页面最外圈、压在所有内容上面，透明不画东西，只负责接鼠标 */
+.dock-resize-edge {
+  position: fixed;
+  z-index: 1000;
+  background: transparent;
+}
+
+.dock-resize-edge.edge-n,
+.dock-resize-edge.edge-s {
+  left: 12px;
+  right: 12px;
+  height: 6px;
+  cursor: ns-resize;
+}
+
+.dock-resize-edge.edge-e,
+.dock-resize-edge.edge-w {
+  top: 12px;
+  bottom: 12px;
+  width: 6px;
+  cursor: ew-resize;
+}
+
+.dock-resize-edge.edge-n {
+  top: 0;
+}
+
+.dock-resize-edge.edge-s {
+  bottom: 0;
+}
+
+.dock-resize-edge.edge-e {
+  right: 0;
+}
+
+.dock-resize-edge.edge-w {
+  left: 0;
+}
+
+.dock-resize-edge.edge-ne,
+.dock-resize-edge.edge-nw,
+.dock-resize-edge.edge-se,
+.dock-resize-edge.edge-sw {
+  width: 12px;
+  height: 12px;
+}
+
+.dock-resize-edge.edge-nw,
+.dock-resize-edge.edge-se {
+  cursor: nwse-resize;
+}
+
+.dock-resize-edge.edge-ne,
+.dock-resize-edge.edge-sw {
+  cursor: nesw-resize;
+}
+
+.dock-resize-edge.edge-nw {
+  top: 0;
+  left: 0;
+}
+
+.dock-resize-edge.edge-ne {
+  top: 0;
+  right: 0;
+}
+
+.dock-resize-edge.edge-sw {
+  bottom: 0;
+  left: 0;
+}
+
+.dock-resize-edge.edge-se {
+  bottom: 0;
+  right: 0;
 }
 
 .sidebar-slots {

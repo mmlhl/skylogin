@@ -52,6 +52,10 @@ func TestParseCtl(t *testing.T) {
 			`{"dockId":"dock-1","cmd":{"op":"resizeSidebar","side":"right","sizePx":300}}`, false, false},
 		{"weights", []string{"dock-1", "top", "1,2,3"}, http.MethodPost, "/api/ctl/dock-cmd",
 			`{"dockId":"dock-1","cmd":{"op":"setWeights","side":"top","weights":[1,2,3]}}`, false, false},
+		{"save", []string{"dock-1"}, http.MethodPost, "/api/ctl/dock-cmd",
+			`{"dockId":"dock-1","cmd":{"op":"save"}}`, false, false},
+		{"reset", []string{"*"}, http.MethodPost, "/api/ctl/dock-cmd",
+			`{"dockId":"*","cmd":{"op":"reset"}}`, true, false},
 		{"merge", []string{"dock-a", "dock-b", "right"}, http.MethodPost, "/api/dock/merge",
 			`{"sourceDockId":"dock-a","targetDockId":"dock-b","targetSide":"right"}`, false, false},
 		{"merge", []string{"dock-a", "dock-b"}, http.MethodPost, "/api/dock/merge",
@@ -129,6 +133,7 @@ func TestParseCtlErrors(t *testing.T) {
 		{"launch"}, {"dock-rect", "dock-1", "1", "2", "3"}, {"dock-rect", "dock-1", "a", "2", "3", "4"},
 		{"slot", "dock-1", "x", "top"}, {"slot", "dock-1", "12", "nowhere"}, {"side", "dock-1", "up", "10"},
 		{"weights", "dock-1", "top", "1,x"}, {"merge", "dock-a"}, {"merge", "dock-a", "dock-b", "up"},
+		{"save"}, {"reset", "dock-1", "extra"},
 		{"close", "dock-1", "stop=maybe"}, {"nope"}, {""},
 	}
 	for _, a := range bad {

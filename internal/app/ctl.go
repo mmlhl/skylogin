@@ -247,6 +247,14 @@ func parseCtl(verb string, args []string) ([]ctlRequest, error) {
 		}
 		return dockCmdRequests(args[0], map[string]any{"op": "setWeights", "side": args[1], "weights": ws}), nil
 
+	case "save", "reset":
+		// 走指令通道让容器页自己执行：save = 把当前排列写回启动组（同容器页「保存」），
+		// reset = 放弃手动调整，回到启动时 / 上次保存的排列（同「重置」）
+		if len(args) != 1 {
+			return nil, fmt.Errorf("%s 需要 1 个参数：<容器id 或 *>", verb)
+		}
+		return dockCmdRequests(args[0], map[string]any{"op": verb}), nil
+
 	case "merge":
 		// 把脱离出去的容器合回来（顶栏「合并」菜单被游戏画面挡住时的备用入口）
 		if len(args) < 2 || len(args) > 3 {
@@ -318,6 +326,8 @@ func ctlUsage() string {
   slot <容器id> <pid> <center|top|right|left|bottom>  把窗口挪到指定区域
   side <容器id> <top|right|left|bottom> <sizePx>      改侧边栏宽度（CSS 像素）
   weights <容器id> <side> <w1,w2,…>          改侧边栏槽位比例
+  save <容器id 或 *>                        把当前排列写回启动组（同容器页「保存」）
+  reset <容器id 或 *>                       放弃手动调整，回到启动时 / 上次保存的排列
   merge <源容器id> <目标容器id> [top|right|left|bottom]  把脱离出去的容器合回来
   close <容器id 或 *> [stop=0|1]             关容器（默认连游戏一起停）
   stop                                       停掉全部客户端`

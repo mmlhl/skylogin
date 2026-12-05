@@ -16,6 +16,13 @@ export type DockSlotItem = {
   alive: boolean;
 };
 
+/**
+ * 侧边栏里的分配方式：
+ *   even   = 平均分配——窗口增减后重新平分（新拖进来一个，其它窗口跟着让位）
+ *   manual = 全手动——保持手动拖出来的比例，窗口增减只动被增减的那一格
+ */
+export type DockWeightMode = 'even' | 'manual';
+
 export type DockSidebarPane = {
   side: DockSide;
   title: string;
@@ -23,6 +30,8 @@ export type DockSidebarPane = {
   sizePx: number;
   slots: DockSlotItem[];
   weights: number[];
+  /** 缺省（旧排列里没记）按现有权重推断：全相等 = even */
+  weightMode?: DockWeightMode;
 };
 
 export type DockWorkspaceState = {
@@ -86,7 +95,59 @@ function makeSidebarPane(
     sizePx: overrides?.sizePx ?? DEFAULT_SIDEBAR_SIZE[side],
     slots,
     weights: normalizeWeights(slots.length, overrides?.weights),
+    weightMode: overrides?.weightMode ?? 'even',
   };
+}
+
+/** 侧边栏的分配方式；没记过的按现有权重推断（全相等 = 平均分配） */
+export function weightModeOf(pane: DockSidebarPane): DockWeightMode {
+  if (pane.weightMode === 'manual' || pane.weightMode === 'even') {
+    return pane.weightMode;
+  }
+  const equal = normalizeWeights(pane.slots.length);
+  const isEven =
+    pane.weights.length === equal.length &&
+    equal.every((w, i) => Math.abs(w - pane.weights[i]) < 1e-6);
+  return isEven ? 'even' : 'manual';
+}
+
+/** 按分配方式收拾权重：平均分配的一律均分；手动的保留现有比例（长度不对才均分） */
+function applyWeightMode(pane: DockSidebarPane): DockSidebarPane {
+  const mode = weightModeOf(pane);
+  return {
+    ...pane,
+    weightMode: mode,
+    weights: mode === 'even' ? normalizeWeights(pane.slots.length) : normalizeWeights(pane.slots.length, pane.weights),
+  };
+}
+
+/** 切换侧边栏分配方式：切到平均分配立刻均分，切到手动保留当前比例 */
+export function setSidebarWeightMode(
+  state: DockWorkspaceState,
+  side: DockSide,
+  mode: DockWeightMode,
+): DockWorkspaceState {
+  const pane = state.sidebars[side];
+  if (!pane) return state;
+  const nextSidebars = cloneSidebars(state.sidebars);
+  nextSidebars[side] = applyWeightMode({ ...pane, weightMode: mode });
+  return { ...state, sidebars: nextSidebars };
+}
+
+/**
+ * 拖两个相邻槽位之间的分隔条：只在这两格之间重新分配，两格之和与其它格都不动。
+ * minW 是每格的最小份额（权重单位），前一格被钳在 [minW, 两格之和 − minW]——
+ * 所以 minW 要按像素换算（每格至少 120px），不能写死成某个权重值：权重是归一化的，
+ * 4 个窗口每格正好 0.25，写死 0.25 就成了一格死区。
+ */
+export function dragWeightPair(weights: number[], index: number, deltaW: number, minW: number): number[] {
+  const nextW = [...weights];
+  if (index < 0 || index >= nextW.length - 1) return nextW;
+  const pairSum = nextW[index] + nextW[index + 1];
+  const a = Math.max(minW, Math.min(pairSum - minW, nextW[index] + deltaW));
+  nextW[index] = Number(a.toFixed(4));
+  nextW[index + 1] = Number((pairSum - a).toFixed(4));
+  return nextW;
 }
 
 function cloneSidebars(
@@ -330,12 +391,15 @@ export function moveSidebarToSide(
       fromPane.slots,
       fromPane.weights,
     );
-    nextSidebars[toSide] = makeSidebarPane(toSide, merged.slots, {
-      title: existingTo.title || SIDE_LABEL[toSide],
-      collapsed: existingTo.collapsed && fromPane.collapsed,
-      sizePx: existingTo.sizePx,
-      weights: merged.weights,
-    });
+    nextSidebars[toSide] = applyWeightMode(
+      makeSidebarPane(toSide, merged.slots, {
+        title: existingTo.title || SIDE_LABEL[toSide],
+        collapsed: existingTo.collapsed && fromPane.collapsed,
+        sizePx: existingTo.sizePx,
+        weights: merged.weights,
+        weightMode: weightModeOf(existingTo),
+      }),
+    );
   } else {
     const sameAxis =
       (fromSide === 'left' || fromSide === 'right') ===
@@ -344,6 +408,7 @@ export function moveSidebarToSide(
       collapsed: fromPane.collapsed,
       sizePx: sameAxis ? fromPane.sizePx : DEFAULT_SIDEBAR_SIZE[toSide],
       weights: fromPane.weights,
+      weightMode: weightModeOf(fromPane),
     });
   }
 
@@ -403,11 +468,11 @@ export function moveSlotToZone(
   } else {
     const srcPane = nextSidebars[sourceZone]!;
     const removed = removeSlotAt(srcPane.slots, srcPane.weights, sourceIndex);
-    nextSidebars[sourceZone] = {
+    nextSidebars[sourceZone] = applyWeightMode({
       ...srcPane,
       slots: removed.slots,
       weights: removed.weights,
-    };
+    });
   }
 
   // 加入目标区域
@@ -418,12 +483,12 @@ export function moveSlotToZone(
   } else {
     const destPane = nextSidebars[targetZone] ?? makeSidebarPane(targetZone, []);
     const merged = mergeSlotListsWithWeights(destPane.slots, destPane.weights, [targetSlot]);
-    nextSidebars[targetZone] = {
+    nextSidebars[targetZone] = applyWeightMode({
       ...destPane,
       collapsed: false,
       slots: merged.slots,
       weights: merged.weights,
-    };
+    });
   }
 
   return {
@@ -534,11 +599,11 @@ export function reconcileRemoteSlots(
     const pane = state.sidebars[side];
     if (!pane) continue;
     const updatedPane = filterAndUpdate(pane.slots, pane.weights);
-    nextSidebars[side] = {
+    nextSidebars[side] = applyWeightMode({
       ...pane,
       slots: updatedPane.slots,
       weights: updatedPane.weights,
-    };
+    });
   }
 
   const newSlots = incomingSlots

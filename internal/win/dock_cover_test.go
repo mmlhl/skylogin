@@ -34,3 +34,17 @@ func TestCoverAnchor(t *testing.T) {
 		}
 	}
 }
+
+// groupAbove：看门狗用的判断——容器上面（往上数的序列里）出现本组游戏窗就是容器压住了它。
+func TestGroupAbove(t *testing.T) {
+	games := []uintptr{101, 102, 103}
+	if groupAbove(nil, games) || groupAbove([]uintptr{300, 200}, games) || groupAbove([]uintptr{101}, nil) {
+		t.Fatal("容器上面没有本组游戏窗时不应报压住")
+	}
+	if !groupAbove([]uintptr{300, 102, 200}, games) {
+		t.Fatal("容器上面夹着本组游戏窗时应报压住")
+	}
+	if !groupAbove([]uintptr{101}, games) {
+		t.Fatal("紧挨着的就是本组游戏窗时应报压住")
+	}
+}

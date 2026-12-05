@@ -197,7 +197,8 @@ func TestSendWebDockCommandIncrementsSeq(t *testing.T) {
 	}
 }
 
-// SaveWebDockLayout：persist=true 写回启动组且 Preset 变 custom；persist=false 不写回。
+// SaveWebDockLayout：persist=false 只进内存快照（不写回、不动已保存的排列和预设）；
+// persist=true 写回启动组、记录与启动组的 Preset 都变 custom。
 func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 	hubTestEnv(t)
 	if err := saveGroups([]LaunchGroup{{
@@ -207,8 +208,13 @@ func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 		t.Fatal(err)
 	}
 	SetWebDocks(hubTestDocks(), hubTestCells(), true, "g42")
+	savedBefore, _ := GetWebDockState("dock-1")
+	// "right" 和这段排列是 hubTestDocks 给记录的预设 / 已保存排列
+	if savedBefore.Preset != "right" || savedBefore.LayoutJSON == "" {
+		t.Fatalf("前置条件不对：preset=%q layout=%q", savedBefore.Preset, savedBefore.LayoutJSON)
+	}
 
-	// 调整过程：不落盘
+	// 手动调整、还没点保存：只进内存快照，已保存的排列和预设都不动
 	layout := `{"centerSlots":[{"pid":101,"accountKey":"k1"}]}`
 	if err := SaveWebDockLayout("dock-1", layout, false); err != nil {
 		t.Fatalf("保存失败: %v", err)
@@ -217,13 +223,15 @@ func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 	if list[0].Docks[0].LayoutJSON != "" || list[0].Docks[0].Preset != "" {
 		t.Fatalf("persist=false 不应写回启动组：%+v", list[0].Docks[0])
 	}
-	// 内存快照不动记录上的预设：页面仍按预设拉伸重排
 	st, _ := GetWebDockState("dock-1")
-	if st.Preset != "right" || st.LayoutJSON != layout { // "right" 是 hubTestDocks 给记录的预设
-		t.Fatalf("persist=false 只更新内存快照：preset=%q layout=%q", st.Preset, st.LayoutJSON)
+	if st.Preset != savedBefore.Preset || st.LayoutJSON != savedBefore.LayoutJSON {
+		t.Fatalf("persist=false 不该动已保存的排列和预设：preset=%q layout=%q", st.Preset, st.LayoutJSON)
+	}
+	if st.LiveJSON != layout {
+		t.Fatalf("persist=false 应更新内存快照：%q", st.LiveJSON)
 	}
 
-	// 拖完落盘：写回并归为 custom
+	// 点了保存：写回并归为 custom
 	if err := SaveWebDockLayout("dock-1", layout, true); err != nil {
 		t.Fatalf("保存失败: %v", err)
 	}
@@ -236,8 +244,8 @@ func TestSaveWebDockLayoutWriteBack(t *testing.T) {
 	}
 	// 记录上也得是 custom，否则页面下一次轮询会把这次调整当成「预设被外部改了」
 	st, _ = GetWebDockState("dock-1")
-	if st.Preset != "custom" {
-		t.Fatalf("写回后记录的 Preset 应为 custom：%q", st.Preset)
+	if st.Preset != "custom" || st.LayoutJSON != layout || st.LiveJSON != layout {
+		t.Fatalf("写回后记录应为 custom 且排列一致：preset=%q layout=%q live=%q", st.Preset, st.LayoutJSON, st.LiveJSON)
 	}
 
 	// 超过 64KB 的布局直接忽略：内存与磁盘都不收
