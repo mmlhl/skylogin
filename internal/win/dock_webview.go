@@ -1146,6 +1146,30 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 			procPostMessageW.Call(hwnd, wmClose, 0, 0)
 		}
 	})
+	// __dockSetWindowRect 程序化改容器窗口矩形（外部 --ctl dock-rect → 主进程 HTTP →
+	// 容器页转发到这里）。物理像素；小于最小尺寸的钳到最小尺寸。
+	_ = wv.Bind("__dockSetWindowRect", func(x, y, w, h int) {
+		if w < 480 {
+			w = 480
+		}
+		if h < 320 {
+			h = 320
+		}
+		// 最大化着就先还原，否则 SetWindowPos 改不动尺寸
+		if z, _, _ := procIsZoomed.Call(hwnd); z != 0 {
+			procShowWindow.Call(hwnd, swRestore)
+		}
+		// 盖住再动，避免拖动期间游戏窗跟着漂；结束时通知页面重新同步槽位
+		rt.setCoverMode(true, true)
+		procSetWindowPos.Call(hwnd, 0, uintptr(int32(x)), uintptr(int32(y)), uintptr(int32(w)), uintptr(int32(h)), swpNoZOrder|swpNoActivate)
+		rt.mu.Lock()
+		rt.lastWinX = int32(x)
+		rt.lastWinY = int32(y)
+		rt.lastWinW = int32(w)
+		rt.lastWinH = int32(h)
+		rt.mu.Unlock()
+		rt.setCoverMode(false, true)
+	})
 
 	wv.Navigate(opts.URL)
 	wv.Run()

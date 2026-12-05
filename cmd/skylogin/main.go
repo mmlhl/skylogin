@@ -99,7 +99,14 @@ func main() {
 	dockW := flag.Int("dock-w", 1280, "容器窗口宽")
 	dockH := flag.Int("dock-h", 760, "容器窗口高")
 	dockData := flag.String("dock-data", "", "容器 WebView2 数据根目录")
+	ctl := flag.String("ctl", "", "指令模式：对运行中的登录器发一条指令（ping/groups/launch/docks/dock-rect/preset/slot/side/weights/close/stop）就退出")
 	flag.Parse()
+
+	// 指令模式：只跟运行中的登录器说一句话就退出。必须放在提权之前——
+	// 它不发游戏票据、不碰单实例锁，普通权限就够了。
+	if *ctl != "" {
+		os.Exit(app.RunCtl(*ctl, flag.Args()))
+	}
 
 	// 定时探测模式：不开界面、不弹窗，测完就退出
 	if *probeToken {

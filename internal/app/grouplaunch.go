@@ -90,6 +90,12 @@ func planGroupLaunch(g LaunchGroup, byKey map[string]Account, screenW, screenH i
 			continue
 		}
 		a = groupAccountSettings(a, g, s)
+		// 组总开关关掉时，成员开关与账号自己的设置全部作废：统一指向 false，
+		// scheduleAutoEnter 才会走"不允许 → 跳过"分支，不会为任何成员起自动进入。
+		if g.AutoEnterOff {
+			off := false
+			a.AutoEnter = &off
+		}
 		p.picked = append(p.picked, a)
 		p.zorders[accountKey(a)] = s.ZOrder
 		p.rects = append(p.rects, win.TargetRect{X: s.X, Y: s.Y, W: s.W, H: s.H, ZOrder: s.ZOrder})
@@ -554,6 +560,7 @@ type freeArrangeInput struct {
 	current    func() bool      // 世代校验：false 时立即停止
 	docks      []win.SolvedDock // 非空 = 多容器：摆完建容器外壳，不再套单窗框
 	cellsByKey map[string]win.ClientCell
+	groupID    string // 非空 = 这批容器是哪套启动组拉起的（写回排列 / 连带关闭用）
 }
 
 // arrangeFreeWindows 自由小窗的统一摆放路径。
@@ -621,7 +628,7 @@ func arrangeFreeWindows(in freeArrangeInput) int {
 		// 容器是完整实心底窗，游戏窗去边框后直接吸附在其上方；由 WebView2 单页容器进程承载。
 		stripClientFrames(pids)
 		win.ClearActiveFocusSwap()
-		SetWebDocks(in.docks, in.cellsByKey, in.autoSwap)
+		SetWebDocks(in.docks, in.cellsByKey, in.autoSwap, in.groupID)
 		return moved
 	}
 	wrapFramesFor(pids)
@@ -1162,6 +1169,7 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 				current:    func() bool { return groupLaunchGeneration.Load() == generation },
 				docks:      freeLayout.docks,
 				cellsByKey: byKey,
+				groupID:    g.ID,
 			})
 		} else {
 			moved = groupArrangeByRectsProgressFn(cells, rects, win.ProgressiveOptions{

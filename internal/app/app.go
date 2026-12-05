@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"skylogin/internal/channel"
 	"skylogin/internal/device"
@@ -138,6 +139,15 @@ var dataDirFn = defaultDataDir
 func dataDir() string { return dataDirFn() }
 
 func defaultDataDir() string {
+	// 调试开关：SKYLOGIN_DATA_DIR 指定数据目录（TrimSpace 后非空才认）。
+	// shell 里的环境变量提权重启后会丢，得靠 exe 旁边的 skylogin.env 带过来。
+	if v := strings.TrimSpace(os.Getenv("SKYLOGIN_DATA_DIR")); v != "" {
+		if abs, err := filepath.Abs(v); err == nil {
+			v = abs
+		}
+		_ = os.MkdirAll(v, 0o755)
+		return v
+	}
 	base, err := os.UserConfigDir()
 	if err != nil {
 		base = "."
@@ -334,12 +344,26 @@ func RunUI(title string) error {
 		DockMerge:          MergeWebDock,
 		DockCloseGame:      CloseWebDockGame,
 		DockCloseContainer: CloseWebDockContainer,
+		// 指令接口（外部 skylogin --ctl 走这些）
+		CtlPing: func() map[string]any {
+			return map[string]any{"pid": os.Getpid(), "version": Version}
+		},
+		CtlDocks: ListWebDocks,
+		DockCmd: func(dockID string, cmd json.RawMessage) error {
+			return SendWebDockCommand(dockID, cmd)
+		},
+		StopAll: stopAllClients,
 	})
 	url, err := srv.Serve()
 	if err != nil {
 		return err
 	}
 	setLocalServerURL(url)
+	// 把 HTTP 地址写进数据目录的 ctl.json，外部 skylogin --ctl 靠它找到运行中的登录器
+	if err := writeCtlFile(url); err != nil {
+		logf("写入 %s 失败，--ctl 指令不可用: %v", ctlFileName, err)
+	}
+	defer removeCtlFile()
 	logf("界面已就绪: %s", url)
 
 	// 后台修一下历史遗留的"别名是用户 id"的记录（不阻塞界面）
@@ -561,6 +585,9 @@ func toStr(v any) string {
 // 退出路径有三条（关窗口、托盘退出、正常返回），都走这里，
 // 保证即使目录删不掉，也不会在磁盘上留下一个被换过的浏览器。
 func cleanupOnExit() {
+	// 删掉 ctl.json：RunUI 的 defer 在 os.Exit(0) 之前不会执行，两条退出路径
+	// （窗口关闭 / 托盘退出）都走这里，删干净了 --ctl 才不会打到不存在的端口上。
+	removeCtlFile()
 	// 先还系统标题栏：RunUI 的 defer win.UnwrapAll 在 os.Exit(0) 之前不会执行，
 	// 退出前不显式解框，运行中的游戏窗口会留下一个已经没人管的无边框窗。
 	win.UnwrapAll()

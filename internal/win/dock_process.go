@@ -122,3 +122,25 @@ func HasWebDockProcess(dockID string) bool {
 	_, ok := dockProcesses[dockID]
 	return ok
 }
+
+// WebDockProcessPID 返回容器子进程的 pid；容器不在托管表里（已关闭 / 从未拉起）时 ok=false。
+func WebDockProcessPID(dockID string) (int, bool) {
+	dockProcMu.Lock()
+	cmd := dockProcesses[dockID]
+	dockProcMu.Unlock()
+	if cmd == nil || cmd.Process == nil {
+		return 0, false
+	}
+	return cmd.Process.Pid, true
+}
+
+// WebDockWindowRect 容器窗口的实测矩形（物理像素）。
+// pid → 主窗口 → 取窗口矩形；容器没在跑或窗口找不到时 ok=false。
+func WebDockWindowRect(dockID string) (TargetRect, bool) {
+	pid, ok := WebDockProcessPID(dockID)
+	if !ok || pid <= 0 {
+		return TargetRect{}, false
+	}
+	r, _, ok := WindowRectOfPID(uint32(pid))
+	return r, ok
+}

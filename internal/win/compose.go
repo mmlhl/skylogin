@@ -53,7 +53,13 @@ type DockContainerConfig struct {
 	PrimaryAspect string   `json:"primaryAspect,omitempty"`
 	AuxAspect     string   `json:"auxAspect,omitempty"`
 	PrimaryKeys   []string `json:"primaryKeys,omitempty"`
-	AccountKeys   []string `json:"accountKeys"`
+	// Preset 容器预设：auto/top/right/dual/grid/custom；空 = auto。
+	// 本批只透传与规整（normalizeDocks 会把空 / 非法值归成 auto），几何求解下一批再做。
+	Preset string `json:"preset,omitempty"`
+	// LayoutJSON 容器页记住的槽位排列（超过 64KB 或不是 JSON 对象会被规整掉），
+	// 拉起容器时带过去，让容器页首帧能恢复记住的排列。
+	LayoutJSON  string   `json:"layout_json,omitempty"`
+	AccountKeys []string `json:"accountKeys"`
 }
 
 // SolvedWindowRect 求解出的单个窗口矩形：客户区 + 含边框的外框

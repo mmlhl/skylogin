@@ -69,7 +69,7 @@ func TestWebDockHubLifecycleDetachAndMerge(t *testing.T) {
 		"k3": {PID: 103, Label: "小号B"},
 	}
 
-	SetWebDocks(docks, cells, true)
+	SetWebDocks(docks, cells, true, "")
 	if len(launched) != 1 || launched[0] != "dock-main" {
 		t.Fatalf("expected dock-main launched, got %v", launched)
 	}

@@ -10,7 +10,9 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"os"
 	"path"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -167,11 +169,21 @@ type Hooks struct {
 
 	// WebView2 单页容器控制面回调
 	DockState          func(dockID string) (any, bool)
-	DockSaveLayout     func(dockID, layoutJSON string) error
+	DockSaveLayout     func(dockID, layoutJSON string, persist bool) error
 	DockDetach         func(sourceDockID string, pids []uint32, title string, rect win.TargetRect) (string, error)
 	DockMerge          func(sourceDockID, targetDockID, targetSide string) error
 	DockCloseGame      func(dockID string, pid uint32) error
 	DockCloseContainer func(dockID string, stopGames bool) error
+
+	// —— 指令接口（外部 skylogin --ctl 走这些） ——
+	// CtlPing 回报进程号与版本，给 --ctl ping 与 ctl.json 的一致性校验。
+	CtlPing func() map[string]any
+	// CtlDocks 容器清单（静态记录 + 实测窗口矩形），给 --ctl docks。
+	CtlDocks func() []map[string]any
+	// DockCmd 把一条命令转交给指定容器（容器页轮询到新 seq 就执行）。
+	DockCmd func(dockID string, cmd json.RawMessage) error
+	// StopAll 停掉全部客户端，给 --ctl stop。
+	StopAll func() error
 }
 
 // GroupSlotPayload / GroupPayload 是启动组的传输结构。
@@ -212,12 +224,16 @@ type GroupPayload struct {
 	AutoWall    bool   `json:"autoWall"`
 	SmallWindow bool   `json:"smallWindow"`
 	GapSec      int    `json:"gapSec"`
+	// AutoEnter 自动进入总开关：nil = 开（旧前端不传这个字段，行为不变），
+	// false = 组级关掉，成员开关与账号设置全部作废。
+	AutoEnter *bool `json:"autoEnter"`
 	// 窗口形态：free 自由小窗 / native 跟随游戏 / fullscreen 全屏
 	WindowMode string `json:"windowMode"`
 	// 容器形态：independent 各自独立 / dock 多容器分屏
 	ContainerMode string                    `json:"containerMode"`
 	TemplateID    string                    `json:"templateId"`
 	ComposeDSL    string                    `json:"composeDsl"`
+	Preset        string                    `json:"preset"`
 	AutoSwapFocus bool                      `json:"autoSwapFocus"`
 	PrimaryAspect string                    `json:"primaryAspect"`
 	AuxAspect     string                    `json:"auxAspect"`
@@ -252,6 +268,8 @@ type MultiLaunchOptions struct {
 	AutoSwapFocus bool
 	// PrimaryKeys 为空时由后端把第一个账号当主位
 	PrimaryKeys []string
+	// Preset 容器预设（JSON 字段 preset）：本批只透传，多开求解下一批再接。
+	Preset string
 }
 
 // Server 是对外的本地 Web 服务。
@@ -397,6 +415,8 @@ func (s *Server) Handler() http.Handler {
 			AuxAspect     string   `json:"auxAspect"`
 			AutoSwapFocus bool     `json:"autoSwapFocus"`
 			PrimaryKeys   []string `json:"primaryKeys"`
+			// Preset 容器预设：本批只透传，多开求解下一批再接
+			Preset string `json:"preset"`
 		}
 		// 布局 DSL 可能比请求体里其它字段大得多，上限放宽到 256 KB
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<18)).Decode(&body)
@@ -416,6 +436,7 @@ func (s *Server) Handler() http.Handler {
 			AuxAspect:     body.AuxAspect,
 			AutoSwapFocus: body.AutoSwapFocus,
 			PrimaryKeys:   body.PrimaryKeys,
+			Preset:        body.Preset,
 		}
 		var msg string
 		var err error
@@ -1332,6 +1353,8 @@ func (s *Server) Handler() http.Handler {
 		var body struct {
 			DockID     string `json:"dockId"`
 			LayoutJSON string `json:"layoutJson"`
+			// Persist 缺省（nil）= true：调整过程可以只存内存，拖完落一次盘
+			Persist *bool `json:"persist"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
@@ -1341,7 +1364,8 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
 			return
 		}
-		if err := s.hooks.DockSaveLayout(body.DockID, body.LayoutJSON); err != nil {
+		persist := body.Persist == nil || *body.Persist
+		if err := s.hooks.DockSaveLayout(body.DockID, body.LayoutJSON, persist); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
@@ -1448,6 +1472,76 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
+	// —— 指令接口（外部 skylogin --ctl） ——
+	mux.HandleFunc("/api/ctl/ping", func(w http.ResponseWriter, r *http.Request) {
+		out := map[string]any{"ok": true}
+		if s.hooks.CtlPing != nil {
+			for k, v := range s.hooks.CtlPing() {
+				out[k] = v
+			}
+		}
+		writeJSON(w, out)
+	})
+
+	mux.HandleFunc("/api/ctl/groups", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"ok": true, "groups": safeGroups(s.hooks.Groups)})
+	})
+
+	mux.HandleFunc("/api/ctl/docks", func(w http.ResponseWriter, r *http.Request) {
+		docks := []map[string]any{}
+		if s.hooks.CtlDocks != nil {
+			docks = s.hooks.CtlDocks()
+		}
+		if docks == nil {
+			docks = []map[string]any{}
+		}
+		writeJSON(w, map[string]any{"ok": true, "docks": docks})
+	})
+
+	mux.HandleFunc("/api/ctl/dock-cmd", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID string          `json:"dockId"`
+			Cmd    json.RawMessage `json:"cmd"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if body.DockID == "" || len(body.Cmd) == 0 {
+			writeJSON(w, map[string]any{"ok": false, "message": "缺少容器 id 或命令"})
+			return
+		}
+		if s.hooks.DockCmd == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockCmd(body.DockID, body.Cmd); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/ctl/stop", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		if s.hooks.StopAll == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.StopAll(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
 	return mux
 }
 
@@ -1507,9 +1601,19 @@ func (s *Server) runLogin(cancel chan struct{}) {
 	}
 }
 
-// Serve 在随机空闲端口上启动服务，返回访问地址。
+// listenAddr 服务监听地址：SKYLOGIN_HTTP_PORT 是 1–65535 的十进制整数时监听
+// 127.0.0.1:<端口>（调试用；shell 环境变量提权重启会丢，要靠 exe 旁边的
+// skylogin.env 带过来），否则（没设 / 非法）随机空闲端口。
+func listenAddr() string {
+	if p, err := strconv.ParseUint(os.Getenv("SKYLOGIN_HTTP_PORT"), 10, 16); err == nil && p >= 1 {
+		return "127.0.0.1:" + strconv.FormatUint(p, 10)
+	}
+	return "127.0.0.1:0"
+}
+
+// Serve 在随机空闲端口（或 SKYLOGIN_HTTP_PORT 指定端口）上启动服务，返回访问地址。
 func (s *Server) Serve() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := net.Listen("tcp", listenAddr())
 	if err != nil {
 		return "", err
 	}

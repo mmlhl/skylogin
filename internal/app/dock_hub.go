@@ -1,8 +1,11 @@
 package app
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/url"
+	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 
@@ -37,6 +40,14 @@ type WebDockRecord struct {
 	LayoutJSON string         `json:"layoutJson,omitempty"`
 	MergeHint  string         `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
 	Version    int64          `json:"version"`
+	// GroupID 是哪套启动组拉起的；手工脱离出来的容器为空。
+	GroupID string `json:"groupId,omitempty"`
+	// Preset 容器预设：auto/top/right/dual/grid/custom；空 = auto。
+	Preset string `json:"preset,omitempty"`
+	// CmdSeq 已下发给容器页的命令序号；Cmd 是最近一条命令的 JSON
+	//（容器页轮询 /api/dock/state 时看到新的 seq 就执行）。
+	CmdSeq int64  `json:"cmdSeq"`
+	Cmd    string `json:"cmd,omitempty"`
 }
 
 // WebDockStateView 前端轮询 GET /api/dock/state 返回的完整视图。
@@ -81,7 +92,8 @@ func dockPageURL(dockID string) string {
 }
 
 // SetWebDocks 注册本次多容器编排结果，并拉起对应的 WebView2 单页容器子进程。
-func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, autoSwap bool) {
+// groupID 记下这批容器是哪套启动组拉起的（手工脱离 / 与组无关时传空）。
+func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, autoSwap bool, groupID string) {
 	DropAllWebDocks()
 	if len(docks) == 0 {
 		return
@@ -106,6 +118,12 @@ func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, a
 			OuterRect:  win.TargetRect{X: sd.OuterRect.X, Y: sd.OuterRect.Y, W: sd.OuterRect.W, H: sd.OuterRect.H},
 			Slots:      slots,
 			Version:    dockSeq.Add(1),
+			GroupID:    groupID,
+			Preset:     normalizePresetID(sd.Dock.Preset, sd.Dock.TemplateID),
+		}
+		// 记住的排列原样带给容器页，首帧就能恢复上次的侧边栏 / 槽位分配
+		if lj := sd.Dock.LayoutJSON; lj != "" {
+			rec.LayoutJSON = lj
 		}
 		dockRecords[rec.ID] = rec
 		toLaunch = append(toLaunch, cloneWebDockRecord(rec))
@@ -118,10 +136,14 @@ func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, a
 }
 
 func buildWebDockSlots(sd win.SolvedDock, cellsByKey map[string]win.ClientCell) []WebDockSlot {
-	solvedBy := make(map[string]win.SolvedWindowRect, len(sd.Windows))
-	for _, w := range sd.Windows {
-		solvedBy[w.AccountKey] = w
+	// 主位直接按容器配置判定，不再信 Compose 求解结果——
+	// 求解器会把主账号塞进角落、让非主账号占最大区域。
+	// 配了 PrimaryKeys 就看键在不在里面；没配就第一个槽位是主位。
+	primaryKeys := make(map[string]bool, len(sd.Dock.PrimaryKeys))
+	for _, k := range sd.Dock.PrimaryKeys {
+		primaryKeys[k] = true
 	}
+	useKeys := len(primaryKeys) > 0
 	slots := make([]WebDockSlot, 0, len(sd.Dock.AccountKeys))
 	for _, key := range sd.Dock.AccountKeys {
 		cell, ok := cellsByKey[key]
@@ -136,13 +158,18 @@ func buildWebDockSlots(sd win.SolvedDock, cellsByKey map[string]win.ClientCell) 
 		if label == "" {
 			label = key
 		}
-		wr := solvedBy[key]
+		isPrimary := false
+		if useKeys {
+			isPrimary = primaryKeys[key]
+		} else if len(slots) == 0 {
+			isPrimary = true
+		}
 		slots = append(slots, WebDockSlot{
 			PID:        cell.PID,
 			HWND:       uint64(h),
 			AccountKey: key,
 			Label:      label,
-			IsPrimary:  wr.IsPrimary,
+			IsPrimary:  isPrimary,
 			Alive:      true,
 		})
 	}
@@ -261,15 +288,224 @@ func buildWebDockPeersLocked(dockID string) []WebDockPeer {
 }
 
 // SaveWebDockLayout 持久化前端侧边栏展开/收起/宽高/槽位分配 JSON。
-func SaveWebDockLayout(dockID, layoutJSON string) error {
+// persist=true 且容器属于某套启动组时，把排列写回启动组（Preset 归为 custom）；
+// 超过 64KB 的布局直接忽略（只记日志，页面是 fire-and-forget，不报错）。
+func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
+	if len(layoutJSON) > dockLayoutJSONLimit {
+		logf("容器 %s 的布局 JSON 超过 %dKB，已忽略", dockID, dockLayoutJSONLimit>>10)
+		return nil
+	}
+	dockHubMu.Lock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		dockHubMu.Unlock()
+		return fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	rec.LayoutJSON = layoutJSON
+	groupID := rec.GroupID
+	dockHubMu.Unlock()
+
+	if persist && groupID != "" {
+		writeBackDockLayout(groupID, dockID, layoutJSON)
+	}
+	return nil
+}
+
+// writeBackDockLayout 把容器排列写回启动组：磁盘上同 id 的容器改 LayoutJSON
+// 并把 Preset 归为 custom（自定义过的排列不再是预设）。找不到组 / 容器就
+// 什么都不写；落盘失败只记日志，不返回错误（页面是 fire-and-forget）。
+func writeBackDockLayout(groupID, dockID, layoutJSON string) {
+	groupsMu.Lock()
+	defer groupsMu.Unlock()
+	list, err := loadGroups()
+	if err != nil {
+		if !os.IsNotExist(err) {
+			logf("读取启动组失败，容器 %s 的排列未写回: %v", dockID, err)
+		}
+		return
+	}
+	changed := false
+	for gi := range list {
+		if list[gi].ID != groupID {
+			continue
+		}
+		for di := range list[gi].Docks {
+			if list[gi].Docks[di].ID != dockID {
+				continue
+			}
+			list[gi].Docks[di].LayoutJSON = layoutJSON
+			list[gi].Docks[di].Preset = "custom"
+			changed = true
+		}
+	}
+	if !changed {
+		return
+	}
+	if err := saveGroups(list); err != nil {
+		logf("容器 %s 的排列写回启动组失败: %v", dockID, err)
+	}
+}
+
+// SendWebDockCommand 给容器页下发一条命令：cmd 序列化成 JSON 存进记录，
+// CmdSeq 递增。容器页轮询 /api/dock/state 时看到新的 seq 就执行。
+func SendWebDockCommand(dockID string, cmd any) error {
+	b, err := json.Marshal(cmd)
+	if err != nil {
+		return fmt.Errorf("命令序列化失败: %w", err)
+	}
 	dockHubMu.Lock()
 	defer dockHubMu.Unlock()
 	rec, ok := dockRecords[dockID]
 	if !ok {
 		return fmt.Errorf("容器 %s 不存在", dockID)
 	}
-	rec.LayoutJSON = layoutJSON
+	rec.Cmd = string(b)
+	rec.CmdSeq++
 	return nil
+}
+
+// WebDockIDsOfGroup 某套启动组当前活着的容器 id（按 id 排序）。
+func WebDockIDsOfGroup(groupID string) []string {
+	if groupID == "" {
+		return nil
+	}
+	dockHubMu.RLock()
+	defer dockHubMu.RUnlock()
+	ids := make([]string, 0, len(dockRecords))
+	for id, rec := range dockRecords {
+		if rec.GroupID == groupID {
+			ids = append(ids, id)
+		}
+	}
+	sort.Strings(ids)
+	return ids
+}
+
+// closeRemovedGroupDocks 组保存成功后，把"不再属于这组"的容器连同里面的游戏一起收掉：
+//   - 组整体改回非容器模式（!groupDockEnabled）；
+//   - 或者容器被删掉 / 换了 id（id 不在 g.Docks 里）。
+//
+// 页面上的 ✕「关闭容器」已经传 stopGames: true，这里补的是保存路径。
+func closeRemovedGroupDocks(g LaunchGroup) {
+	if g.ID == "" {
+		return
+	}
+	valid := make(map[string]bool, len(g.Docks))
+	for _, d := range g.Docks {
+		valid[d.ID] = true
+	}
+	for _, id := range WebDockIDsOfGroup(g.ID) {
+		if groupDockEnabled(g) && valid[id] {
+			continue
+		}
+		if err := CloseWebDockContainer(id, true); err != nil {
+			logf("启动组 %s 关闭容器 %s 失败: %v", g.Name, id, err)
+			continue
+		}
+		logf("启动组 %s 已关闭容器 %s，已一并停止其中的游戏", g.Name, id)
+	}
+}
+
+// dockSlotRectFn / dockWinRectFn 测试替身：默认接真实 win 层的取矩形函数。
+var (
+	dockSlotRectFn = func(pid uint32) (win.TargetRect, bool) {
+		r, _, ok := win.WindowRectOfPID(pid)
+		return r, ok
+	}
+	dockWinRectFn = win.WebDockWindowRect
+)
+
+// ListWebDocks 给 --ctl docks 用的容器清单：静态记录 + 实测窗口矩形，按容器 id 排序。
+func ListWebDocks() []map[string]any {
+	dockHubMu.RLock()
+	ids := make([]string, 0, len(dockRecords))
+	clones := make(map[string]WebDockRecord, len(dockRecords))
+	for id, rec := range dockRecords {
+		ids = append(ids, id)
+		clones[id] = cloneWebDockRecord(rec)
+	}
+	dockHubMu.RUnlock()
+	sort.Strings(ids)
+
+	out := make([]map[string]any, 0, len(ids))
+	for _, id := range ids {
+		rec := clones[id]
+		item := map[string]any{
+			"id":         rec.ID,
+			"name":       rec.Name,
+			"groupId":    rec.GroupID,
+			"preset":     rec.Preset,
+			"cmdSeq":     rec.CmdSeq,
+			"layoutJson": rec.LayoutJSON,
+			"outerRect": map[string]any{
+				"x": rec.OuterRect.X, "y": rec.OuterRect.Y, "w": rec.OuterRect.W, "h": rec.OuterRect.H,
+			},
+		}
+		// 实测窗口矩形拿不到给 null：容器进程刚被杀掉是常态
+		if r, ok := dockWinRectFn(rec.ID); ok {
+			item["winRect"] = map[string]any{"x": r.X, "y": r.Y, "w": r.W, "h": r.H}
+		} else {
+			item["winRect"] = nil
+		}
+		zones := dockSlotZones(rec.LayoutJSON)
+		slots := make([]map[string]any, 0, len(rec.Slots))
+		for _, sl := range rec.Slots {
+			entry := map[string]any{
+				"pid":        sl.PID,
+				"hwnd":       sl.HWND,
+				"accountKey": sl.AccountKey,
+				"label":      sl.Label,
+				"isPrimary":  sl.IsPrimary,
+				"alive":      sl.Alive,
+				"zone":       zones[sl.PID],
+			}
+			if r, ok := dockSlotRectFn(sl.PID); ok {
+				entry["rect"] = map[string]any{"x": r.X, "y": r.Y, "w": r.W, "h": r.H}
+			} else {
+				entry["rect"] = nil
+			}
+			slots = append(slots, entry)
+		}
+		item["slots"] = slots
+		out = append(out, item)
+	}
+	return out
+}
+
+// dockSlotZones 从容器布局 JSON 里解析每个 pid 的区域：
+// centerSlots → "center"；sidebars.<side>.slots → 该 side。
+// 解析不了或没出现的 pid 拿到空串。
+func dockSlotZones(layoutJSON string) map[uint32]string {
+	zones := map[uint32]string{}
+	if layoutJSON == "" {
+		return zones
+	}
+	var layout struct {
+		CenterSlots []struct {
+			PID uint32 `json:"pid"`
+		} `json:"centerSlots"`
+		Sidebars map[string]struct {
+			Slots []struct {
+				PID uint32 `json:"pid"`
+			} `json:"slots"`
+		} `json:"sidebars"`
+	}
+	if err := json.Unmarshal([]byte(layoutJSON), &layout); err != nil {
+		return zones
+	}
+	for _, sl := range layout.CenterSlots {
+		if sl.PID != 0 {
+			zones[sl.PID] = "center"
+		}
+	}
+	for side, pane := range layout.Sidebars {
+		for _, sl := range pane.Slots {
+			if sl.PID != 0 {
+				zones[sl.PID] = side
+			}
+		}
+	}
+	return zones
 }
 
 // DetachWebDock 从源容器摘出指定 PID，新建独立 WebView2 容器窗口。

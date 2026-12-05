@@ -75,10 +75,14 @@ type LaunchGroup struct {
 	DefFps  int    `json:"def_fps,omitempty"`
 	DefDisp string `json:"def_display,omitempty"`
 	// 启动行为
-	StopFirst   bool `json:"stop_first"`   // 启动前停掉正在跑的客户端（默认开）
-	NoAutoWall  bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
-	SmallWindow bool `json:"small_window,omitempty"`
-	GapSec      int  `json:"gap_sec,omitempty"`
+	StopFirst bool `json:"stop_first"` // 启动前停掉正在跑的客户端（默认开）
+	// AutoEnterOff 自动进入总开关（反向字段）：旧数据没有这个字段 = 开。
+	// 组总开关 + 成员开关都开，才自动进入；总开关一关，成员开关与账号
+	// 自己的设置全部作废。
+	AutoEnterOff bool `json:"auto_enter_off,omitempty"`
+	NoAutoWall   bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
+	SmallWindow  bool `json:"small_window,omitempty"`
+	GapSec       int  `json:"gap_sec,omitempty"`
 	// 窗口形态：free = 自由小窗（Compose 求解）／native = 跟随游戏／fullscreen = 全屏。
 	// 旧数据只有 small_window，没有这个字段；normalizeGroup 会把它推成 free。
 	WindowMode string `json:"window_mode,omitempty"`
@@ -94,6 +98,9 @@ type LaunchGroup struct {
 	AuxAspect     string `json:"aux_aspect,omitempty"`
 	// 主位账号键（按顺序绑定模板里的 primary Slot）
 	PrimaryKeys []string `json:"primary_keys,omitempty"`
+	// 容器预设：auto/top/right/dual/grid/custom；空 = auto。
+	// 本批只透传与规整，几何求解下一批再做。
+	Preset string `json:"preset,omitempty"`
 	// 多容器模式下每个容器的区域与账号分配
 	Docks []win.DockContainerConfig `json:"docks,omitempty"`
 	// 内存里的当前屏幕尺寸（保存时记下，启动时对一对就知道位置还作不作数）
@@ -155,6 +162,7 @@ func normalizeGroup(g LaunchGroup) LaunchGroup {
 	g.SmallWindow = g.WindowMode == "free"
 	g.ContainerMode = normalizeContainerMode(g.ContainerMode, g.Docks)
 	g.TemplateID = strings.TrimSpace(g.TemplateID)
+	g.Preset = normalizePresetID(g.Preset, g.TemplateID)
 	g.PrimaryAspect = normalizePrimaryAspect(g.PrimaryAspect)
 	g.AuxAspect = normalizeAuxAspect(g.AuxAspect)
 	g.PrimaryKeys = normalizeComposeKeys(g.PrimaryKeys)
@@ -227,6 +235,25 @@ func normalizeContainerMode(mode string, docks []win.DockContainerConfig) string
 	default:
 		return "independent"
 	}
+}
+
+// normalizePresetID 规整容器预设 id：合法值原样保留；为空 / 非法时按模板 id 推——
+// 自定义模板（id 以 custom- 开头，见前端 ComposeCodeDrawer.vue）归 custom，
+// 内置网格模板（compact-grid / strip-2row）归 grid，其余归 auto。
+func normalizePresetID(preset, templateID string) string {
+	switch preset {
+	case "auto", "top", "right", "dual", "grid", "custom":
+		return preset
+	}
+	templateID = strings.TrimSpace(templateID)
+	if strings.HasPrefix(templateID, "custom-") {
+		return "custom"
+	}
+	switch templateID {
+	case "compact-grid", "strip-2row":
+		return "grid"
+	}
+	return "auto"
 }
 
 // normalizePrimaryAspect 主位比例只认引擎与前端都支持的那几档，其余按"跟随模板"（空串）。
@@ -309,6 +336,13 @@ func normalizeDocks(in []win.DockContainerConfig) []win.DockContainerConfig {
 			d.H = 0
 		}
 		d.TemplateID = strings.TrimSpace(d.TemplateID)
+		// 预设：为空补 auto，非法也归 auto（认不出来的值只会让容器页无所适从）
+		switch d.Preset {
+		case "auto", "top", "right", "dual", "grid", "custom":
+		default:
+			d.Preset = "auto"
+		}
+		d.LayoutJSON = sanitizeDockLayoutJSON(d.LayoutJSON)
 		d.PrimaryAspect = normalizePrimaryAspect(d.PrimaryAspect)
 		d.AuxAspect = normalizeAuxAspect(d.AuxAspect)
 		d.PrimaryKeys = normalizeComposeKeys(d.PrimaryKeys)
@@ -322,6 +356,27 @@ func normalizeDocks(in []win.DockContainerConfig) []win.DockContainerConfig {
 		return nil
 	}
 	return out
+}
+
+// dockLayoutJSONLimit 单份容器布局 JSON 的上限：超过直接丢弃（只记日志），
+// 别让一份失控的排列 JSON 把 groups.json 撑爆。
+const dockLayoutJSONLimit = 64 << 10
+
+// sanitizeDockLayoutJSON 规整容器布局 JSON：超 64KB 或不是 JSON 对象的清空并记日志。
+func sanitizeDockLayoutJSON(s string) string {
+	if s == "" {
+		return ""
+	}
+	if len(s) > dockLayoutJSONLimit {
+		logf("容器布局 JSON 超过 %dKB，已忽略", dockLayoutJSONLimit>>10)
+		return ""
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(s), &obj); err != nil || obj == nil {
+		logf("容器布局 JSON 不是 JSON 对象，已忽略")
+		return ""
+	}
+	return s
 }
 
 // normalizeSlotZOrders 只改层级数字，不改槽位顺序；启动顺序仍由原数组决定。
@@ -358,15 +413,17 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 		DefFps:    p.DefFps,
 		DefDisp:   p.DefDisplay,
 		StopFirst: p.StopFirst,
-		// 前端是"自动开监控墙"，磁盘上是反向字段
-		NoAutoWall:  !p.AutoWall,
-		SmallWindow: p.SmallWindow,
-		GapSec:      p.GapSec,
+		// 前端是"自动开监控墙"，磁盘上是反向字段；自动进入总开关同理
+		NoAutoWall:   !p.AutoWall,
+		AutoEnterOff: p.AutoEnter != nil && !*p.AutoEnter,
+		SmallWindow:  p.SmallWindow,
+		GapSec:       p.GapSec,
 		// 自由小窗 / 多容器这一层的参数：整份落盘，缺一个下次启动就走回传统排列
 		WindowMode:    p.WindowMode,
 		ContainerMode: p.ContainerMode,
 		TemplateID:    p.TemplateID,
 		ComposeDSL:    p.ComposeDSL,
+		Preset:        p.Preset,
 		AutoSwapFocus: p.AutoSwapFocus,
 		PrimaryAspect: p.PrimaryAspect,
 		AuxAspect:     p.AuxAspect,
@@ -391,7 +448,13 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 			ZOrder:     s.ZOrder,
 		})
 	}
-	return saveGroup(g)
+	id, err := saveGroup(g)
+	if err != nil {
+		return "", err
+	}
+	// 保存后收尾：组里已经不走容器（或容器被删掉）的，连同里面的游戏一起关掉。
+	closeRemovedGroupDocks(g)
+	return id, nil
 }
 
 func loadGroups() ([]LaunchGroup, error) {
@@ -458,17 +521,19 @@ func groupsView() []map[string]any {
 			})
 		}
 		out = append(out, map[string]any{
-			"id":          g.ID,
-			"name":        g.Name,
-			"layout":      g.Layout,
-			"cols":        g.Cols,
-			"rows":        g.Rows,
-			"aspect":      g.Aspect,
-			"defMode":     g.DefMode,
-			"defFps":      g.DefFps,
-			"defDisplay":  g.DefDisp,
-			"stopFirst":   g.StopFirst,
-			"autoWall":    !g.NoAutoWall,
+			"id":         g.ID,
+			"name":       g.Name,
+			"layout":     g.Layout,
+			"cols":       g.Cols,
+			"rows":       g.Rows,
+			"aspect":     g.Aspect,
+			"defMode":    g.DefMode,
+			"defFps":     g.DefFps,
+			"defDisplay": g.DefDisp,
+			"stopFirst":  g.StopFirst,
+			"autoWall":   !g.NoAutoWall,
+			// 自动进入总开关：磁盘上是反向字段，界面要正向
+			"autoEnter":   !g.AutoEnterOff,
 			"smallWindow": g.SmallWindow,
 			"gapSec":      g.GapSec,
 			// 自由小窗 / 多容器：前端草稿组与正式组是同一套字段，必须整份下发，
@@ -477,6 +542,7 @@ func groupsView() []map[string]any {
 			"containerMode": g.ContainerMode,
 			"templateId":    g.TemplateID,
 			"composeDsl":    g.ComposeDSL,
+			"preset":        g.Preset,
 			"autoSwapFocus": g.AutoSwapFocus,
 			"primaryAspect": g.PrimaryAspect,
 			"auxAspect":     g.AuxAspect,
