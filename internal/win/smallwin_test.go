@@ -65,6 +65,8 @@ func TestPlanLayoutSmallFloor(t *testing.T) {
 	if p.MinW != 640 || p.MinH != 360 {
 		t.Fatalf("规划下限应为 640×360，得到 %d×%d", p.MinW, p.MinH)
 	}
+	// 用固定 2560×1390 工作区验证 12 开平铺容量，避免 CI 1024×768 虚拟屏导致误判。
+	p = PlanLayout(LayoutRequest{Count: 12, Mode: "tile"}, TargetRect{W: 2560, H: 1390}, p.MinW, p.MinH)
 	if p.Mode != "tile" || !p.Feasible {
 		t.Fatalf("12 开应可真平铺：mode=%s feasible=%v reason=%s", p.Mode, p.Feasible, p.Reason)
 	}

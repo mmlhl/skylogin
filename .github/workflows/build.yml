@@ -83,6 +83,8 @@ jobs:
           npm run build
 
       - name: 跑测试
+        env:
+          CGO_ENABLED: '0'
         run: go test ./...
 
       - name: 计算更新说明

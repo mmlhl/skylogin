@@ -9,6 +9,10 @@ import (
 )
 
 func TestITaskbarListDeleteAndAddTab(t *testing.T) {
+	trayCls, _ := syscall.UTF16PtrFromString("Shell_TrayWnd")
+	if tray, _, _ := procFindWindowW.Call(uintptr(unsafe.Pointer(trayCls)), 0); tray == 0 {
+		t.Skip("无 Explorer 任务栏会话（如 CI 无头环境），跳过 ITaskbarList 测试")
+	}
 	// 验证 COM STA 线程能成功初始化 ITaskbarList 且对真实 HWND 执行 DeleteTab/AddTab 返回 S_OK
 	cls, _ := syscall.UTF16PtrFromString("STATIC")
 	title, _ := syscall.UTF16PtrFromString("SkyLoginTaskbarTest")
