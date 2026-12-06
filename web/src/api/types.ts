@@ -190,6 +190,9 @@ export interface Settings {
   releaseAnnSeen: number;
   updateDismissed: number;
   updatePending: number;
+  /** 是否已同意当前版本用户协议 */
+  agreementAccepted?: boolean;
+  agreementVersion?: number;
   /** 多开镜像目录（第 2 个客户端从这里启动） */
   mirrorDir: string;
   /** 默认镜像目录（游戏所在盘） */

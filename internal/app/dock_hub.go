@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"skylogin/internal/win"
 )
@@ -87,7 +88,8 @@ type WebDockRecord struct {
 // WebDockStateView 前端轮询 GET /api/dock/state 返回的完整视图。
 type WebDockStateView struct {
 	WebDockRecord
-	OtherDocks []WebDockPeer `json:"otherDocks"`
+	OtherDocks      []WebDockPeer `json:"otherDocks"`
+	AutoEnterActive bool          `json:"autoEnterActive"`
 }
 
 var (
@@ -96,6 +98,10 @@ var (
 	dockHubMu   sync.RWMutex
 	dockRecords = map[string]*WebDockRecord{}
 	dockSeq     atomic.Int64
+
+	dockSyncMu      sync.Mutex
+	dockPendingSync = map[string]bool{}
+	dockSyncedCh    chan struct{}
 
 	// 测试替身（默认接真实 win 层与客户端停止函数）
 	webDockLaunchFn      = win.LaunchWebDockProcess
@@ -167,8 +173,60 @@ func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, a
 	}
 	dockHubMu.Unlock()
 
+	resetWebDockFirstSync(toLaunch)
+
 	for _, rec := range toLaunch {
 		launchWebDockRecord(rec)
+	}
+}
+
+func resetWebDockFirstSync(recs []WebDockRecord) {
+	dockSyncMu.Lock()
+	defer dockSyncMu.Unlock()
+	dockPendingSync = make(map[string]bool, len(recs))
+	for _, r := range recs {
+		dockPendingSync[r.ID] = true
+	}
+	if len(dockPendingSync) == 0 {
+		dockSyncedCh = nil
+		return
+	}
+	dockSyncedCh = make(chan struct{})
+}
+
+func markWebDockSynced(dockID string) {
+	dockSyncMu.Lock()
+	defer dockSyncMu.Unlock()
+	if !dockPendingSync[dockID] {
+		return
+	}
+	delete(dockPendingSync, dockID)
+	if len(dockPendingSync) == 0 && dockSyncedCh != nil {
+		close(dockSyncedCh)
+		dockSyncedCh = nil
+	}
+}
+
+// waitWebDocksFirstSync 等待本批 WebView2 容器首次完成槽位同步，避免窗口还在创建或刚移动时抢点自动进入。
+func waitWebDocksFirstSync(timeout time.Duration) bool {
+	dockSyncMu.Lock()
+	if len(dockPendingSync) == 0 || dockSyncedCh == nil {
+		dockSyncMu.Unlock()
+		return true
+	}
+	ch := dockSyncedCh
+	dockSyncMu.Unlock()
+
+	if timeout <= 0 {
+		return false
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-timer.C:
+		return false
 	}
 }
 
@@ -266,8 +324,9 @@ func GetWebDockState(dockID string) (WebDockStateView, bool) {
 	if fastValid {
 		peers := buildWebDockPeersLocked(dockID)
 		view := WebDockStateView{
-			WebDockRecord: cloneWebDockRecord(rec),
-			OtherDocks:    peers,
+			WebDockRecord:   cloneWebDockRecord(rec),
+			OtherDocks:      peers,
+			AutoEnterActive: isAutoEnterActive(),
 		}
 		dockHubMu.RUnlock()
 		return view, true
@@ -305,8 +364,9 @@ func GetWebDockState(dockID string) (WebDockStateView, bool) {
 	}
 
 	return WebDockStateView{
-		WebDockRecord: cloneWebDockRecord(rec),
-		OtherDocks:    buildWebDockPeersLocked(dockID),
+		WebDockRecord:   cloneWebDockRecord(rec),
+		OtherDocks:      buildWebDockPeersLocked(dockID),
+		AutoEnterActive: isAutoEnterActive(),
 	}, true
 }
 
@@ -580,6 +640,7 @@ func SaveWebDockSlots(dockID, viewportJSON string) error {
 		return fmt.Errorf("容器 %s 不存在", dockID)
 	}
 	rec.Viewport = vp
+	markWebDockSynced(dockID)
 	return nil
 }
 

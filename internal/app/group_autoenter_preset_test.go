@@ -179,3 +179,35 @@ func TestNormalizeDocksPresetAndLayoutJSON(t *testing.T) {
 		t.Fatalf("超过 64KB 的布局应清空：%+v", out[3])
 	}
 }
+
+func TestGroupAutoWallEnabledDockDefaultOffAndExplicitOn(t *testing.T) {
+	dock := []win.DockContainerConfig{{ID: "d1", AccountKeys: []string{"a"}}}
+
+	// 容器组即使 NoAutoWall=false（旧数据或默认结构体），只要没显式开启 DockAutoWall 就默认不开墙
+	gDockDefault := LaunchGroup{
+		WindowMode:    "free",
+		ContainerMode: "dock",
+		Docks:         dock,
+		NoAutoWall:    false,
+	}
+	if groupAutoWallEnabled(gDockDefault) {
+		t.Fatal("容器组默认不应拉起监控墙")
+	}
+
+	// 容器组显式开启 DockAutoWall 时允许开墙
+	gDockOn := gDockDefault
+	gDockOn.DockAutoWall = true
+	if !groupAutoWallEnabled(gDockOn) {
+		t.Fatal("容器组显式开启开关后应允许拉起监控墙")
+	}
+
+	// 非容器组仍完全沿用 !NoAutoWall
+	gTrad := LaunchGroup{WindowMode: "native", NoAutoWall: false}
+	if !groupAutoWallEnabled(gTrad) {
+		t.Fatal("传统组默认应允许拉起监控墙")
+	}
+	gTradOff := LaunchGroup{WindowMode: "native", NoAutoWall: true}
+	if groupAutoWallEnabled(gTradOff) {
+		t.Fatal("传统组关闭开关时不应拉起监控墙")
+	}
+}

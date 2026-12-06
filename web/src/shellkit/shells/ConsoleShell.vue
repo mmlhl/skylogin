@@ -8,7 +8,7 @@ import {
   Flame, LayoutGrid, Monitor, Settings, Eye, EyeOff, Plus, Pencil, Play, Square,
   Layers, RefreshCw, CopyPlus, SlidersHorizontal, ChevronDown,
   // 视图切换是文字分段（.vseg），不用图标——图标表意实测失败
-  ArrowUpDown, ArrowUp, ArrowDown, GripVertical, Search, X, Check, LayoutDashboard,
+  ArrowUpDown, ArrowUp, ArrowDown, GripVertical, Search, X, Check, LayoutDashboard, ExternalLink,
 } from "lucide-vue-next";
 import type { Account, LauncherStore } from "../contract";
 import { orderedAccountTags, tagIdentity, replaceAccountSubsequence, matchesAccount, accountTimeBucket, type AccountListView, type AccountSection, type AccountSort } from "../accountList";
@@ -690,6 +690,7 @@ const lastCheckText = computed(() => {
         <button v-else class="btn primary" @click="store.launch(cur.id)"><Play />启动光遇</button>
         <button class="btn" @click="store.refreshCred(cur.id)"><RefreshCw />刷新凭证</button>
         <button class="btn" title="创建这条账号的副本（可以在另一个区玩，互不影响）" @click="demoUi.openDuplicate(cur.id)"><CopyPlus />创建副本</button>
+        <button class="btn" title="发送该账号到桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(cur.id)"><ExternalLink />桌面快捷方式</button>
         <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
       </div>
 

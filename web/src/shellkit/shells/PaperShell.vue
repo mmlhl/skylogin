@@ -4,7 +4,7 @@
  * 每个账号一条全宽横幅，展开的那条露出操作，运行 / 过期内联处理。
  */
 import { ref, watch } from "vue";
-import { Square, Layers, Plus, Eye, EyeOff, Settings, Pencil, Play, RefreshCw, ChevronDown, LayoutDashboard, SlidersHorizontal, ArrowUp, ArrowDown } from "lucide-vue-next";
+import { Square, Layers, Plus, Eye, EyeOff, Settings, Pencil, Play, RefreshCw, ChevronDown, LayoutDashboard, SlidersHorizontal, ArrowUp, ArrowDown, ExternalLink } from "lucide-vue-next";
 import { channelLabel, fmtRun, type Account, type LauncherStore } from "../contract";
 import { demoUi } from "../ui";
 import { useAccountBrowser } from "../useAccountBrowser";
@@ -96,6 +96,7 @@ function toggle(a: Account) {
                 <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
                 <button class="ico" title="游戏设置（画质 / 帧率）" @click="demoUi.openQuality(a.id)"><SlidersHorizontal /></button>
                 <button class="ico" title="修改别名" @click="demoUi.openRename(a.id)"><Pencil /></button>
+                <button class="ico" title="发送桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(a.id)"><ExternalLink /></button>
               </div>
             </div>
           </div>

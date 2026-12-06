@@ -138,6 +138,21 @@ func setReleaseState(annSeen, dismissedBuild, pendingBuild int) error {
 	})
 }
 
+func isUserAgreementAccepted() bool {
+	return loadConfig().UserAgreementAccepted()
+}
+
+func acceptUserAgreement() error {
+	if err := updateConfig(func(c *Config) error {
+		c.AgreementAcceptedVersion = CurrentAgreementVersion
+		return nil
+	}); err != nil {
+		return err
+	}
+	triggerPendingStartupShortcut()
+	return nil
+}
+
 // buildNumber 把注入的构建号转成整数（本地未注入时 0 = 开发版，不做自动检查）。
 func buildNumber() int {
 	n, _ := strconv.Atoi(Build)
@@ -179,8 +194,10 @@ func settingsView() map[string]any {
 		},
 		"maskTitles":       maskEnabled(),
 		"releaseAnnSeen":   c.ReleaseAnnSeen,
-		"updateDismissed":  c.UpdateDismissedBuild,
-		"updatePending":    c.UpdatePendingBuild,
+		"updateDismissed":   c.UpdateDismissedBuild,
+		"updatePending":     c.UpdatePendingBuild,
+		"agreementAccepted": c.UserAgreementAccepted(),
+		"agreementVersion":  CurrentAgreementVersion,
 		"mirrorDir":        fever.MirrorRoot(exe, c.MirrorDir),
 		"mirrorDefault":    fever.DefaultMirrorRoot(exe),
 		"mirrorSameVolume": fever.SameVolume(fever.MirrorRoot(exe, c.MirrorDir), filepath.Dir(exe)),

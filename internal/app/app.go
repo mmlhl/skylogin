@@ -7,6 +7,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"skylogin/internal/channel"
 	"skylogin/internal/device"
@@ -240,7 +241,18 @@ func RunUI(title string) error {
 			return acc.NickName, acc.PlayerID, nil
 		},
 		Accounts:        accountsView,
-		Start:           launchGame,
+		Start:                 launchGame,
+		StartAccount:          launchAccountByKey,
+		CreateAccountShortcut: createAccountDesktopShortcut,
+		CreateGroupShortcut:   createGroupDesktopShortcut,
+		AcceptAgreement:       acceptUserAgreement,
+		QuitApp: func() {
+			go func() {
+				time.Sleep(80 * time.Millisecond)
+				cleanupOnExit()
+				os.Exit(0)
+			}()
+		},
 		StartMany:       func(ids []string) (string, error) { return launchMany(ids, "", 0) },
 		StartManyLayout: launchManyOptions,
 		Arrange: func(cols, rows, w, h int) error {
@@ -371,6 +383,7 @@ func RunUI(title string) error {
 	}
 	defer removeCtlFile()
 	logf("界面已就绪: %s", url)
+	triggerPendingStartupShortcut()
 
 	// 后台修一下历史遗留的"别名是用户 id"的记录（不阻塞界面）
 	go repairBareAccountNames()

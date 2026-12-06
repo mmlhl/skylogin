@@ -18,10 +18,11 @@ import type { GlobalThemeOverrides } from "naive-ui";
 import ShellHost from "./shellkit/ShellHost.vue";
 import { createRealStore } from "./realStore";
 import { api } from "./api/client";
-import { startPolling, state } from "./composables/useAppState";
+import { startPolling, state, stateLoaded, refresh } from "./composables/useAppState";
 import LaunchAlertDialog from "./components/LaunchAlertDialog.vue";
 import GameUpdateBanner from "./components/GameUpdateBanner.vue";
 import ReleaseNotice from "./components/ReleaseNotice.vue";
+import UserAgreementModal from "./components/UserAgreementModal.vue";
 import type { LoginEntryView } from "./api/types";
 
 import ChannelPicker from "./components/ChannelPicker.vue";
@@ -196,6 +197,31 @@ function saveShellPref(i: number) {
   void api.saveShell(i);
 }
 
+const showMandatoryAgreement = computed(
+  () => stateLoaded.value && !state.settings.agreementAccepted,
+);
+const agreementBusy = ref(false);
+
+async function onAcceptAgreement() {
+  if (agreementBusy.value) return;
+  agreementBusy.value = true;
+  try {
+    await api.acceptAgreement();
+    state.settings.agreementAccepted = true;
+    void refresh();
+  } finally {
+    agreementBusy.value = false;
+  }
+}
+
+async function onDeclineAgreement() {
+  try {
+    await api.quitApp();
+  } catch {
+    window.close();
+  }
+}
+
 let stopPolling: (() => void) | undefined;
 onMounted(() => {
   stopPolling = startPolling(1000);
@@ -215,8 +241,15 @@ onUnmounted(() => {
           <div class="app-body">
             <LaunchAlertDialog />
             <GameUpdateBanner />
-            <ReleaseNotice />
+            <ReleaseNotice v-if="!showMandatoryAgreement" />
             <ShellHost :store="realStore" :default-index="2" :show-switcher="false" :load-pref="loadShellPref" :save-pref="saveShellPref" />
+            <UserAgreementModal
+              :show="showMandatoryAgreement"
+              mandatory
+              :busy="agreementBusy"
+              @accept="onAcceptAgreement"
+              @decline="onDeclineAgreement"
+            />
 
             <ChannelPicker v-model:show="showChannelPicker" :mode="pickerMode" :entries="loginEntries" @pick="onPick" />
             <ChannelWebLoginDialog v-model:show="showBiliLogin" kind="bilibili" />

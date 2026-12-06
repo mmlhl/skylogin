@@ -5,7 +5,7 @@
  * 因为数据量小、来源单一——Go 是唯一的真相来源，前端只负责展示。
  * 这样别的开发者接手时，只要看懂 `state` 一个对象就够了。
  */
-import { reactive, computed } from "vue";
+import { reactive, ref } from "vue";
 import { api } from "../api/client";
 import type { AccountView, AppState } from "../api/types";
 
@@ -46,6 +46,8 @@ function emptyState(): AppState {
       releaseAnnSeen: 0,
       updateDismissed: 0,
       updatePending: 0,
+      agreementAccepted: true,
+      agreementVersion: 1,
       mirrorDir: "",
       mirrorDefault: "",
       mirrorSameVolume: true,
@@ -72,12 +74,15 @@ export const state = reactive<AppState>(emptyState());
 
 /** 最近一次轮询的错误（网络断了之类），给界面提示用 */
 export const pollError = reactive({ message: "" });
+/** 是否已至少成功拉取过一次服务端状态（避免已同意用户首帧闪现协议弹窗） */
+export const stateLoaded = ref(false);
 
 /** 拉一次状态 */
 export async function refresh() {
   try {
     const data = await api.state();
     Object.assign(state, data);
+    stateLoaded.value = true;
     pollError.message = "";
   } catch (e) {
     pollError.message = e instanceof Error ? e.message : String(e);

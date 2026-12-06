@@ -2,9 +2,17 @@ package win
 
 import (
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
+
+var autoEnterSuppress atomic.Bool
+
+// SetAutoEnterSuppress 在自动进入点击期间抑制独立小窗的激活自动切主位。
+func SetAutoEnterSuppress(on bool) {
+	autoEnterSuppress.Store(on)
+}
 
 // —— 激活自动切主位（决策层） ——
 //
@@ -95,7 +103,7 @@ func (c *FocusSwapController) SetAutoSwap(on bool) {
 // 主位 → 只刷新活跃时间，把"该被换掉"的顺序往后推；
 // 辅位且开着自动换位 → 起/重置防抖定时器，到期后复核并交换。
 func (c *FocusSwapController) OnActivated(pid uint32) {
-	if c == nil || pid == 0 {
+	if c == nil || pid == 0 || autoEnterSuppress.Load() {
 		return
 	}
 	c.mu.Lock()

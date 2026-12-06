@@ -29,6 +29,7 @@ import {
   Sparkles,
   Layers,
   SlidersHorizontal,
+  ExternalLink,
 } from "lucide-vue-next";
 import type {
   Account,
@@ -701,6 +702,15 @@ async function createGroup() {
     busy.value = "";
   }
 }
+async function sendGroupShortcut() {
+  if (!draft.value || draft.value.isTemp || busy.value) return;
+  if (dirty.value) {
+    const ok = await commit();
+    if (!ok) return;
+  }
+  await store.createGroupShortcut?.(draft.value.id);
+}
+
 async function copyGroup() {
   if (!draft.value || busy.value) return;
   busy.value = "create";
@@ -1493,6 +1503,7 @@ function applySmartSplit(mode: "tags" | "split6" | "single") {
 
 function setWindowMode(m: "free" | "native" | "fullscreen") {
   if (!draft.value || busy.value) return;
+  const wasDock = draft.value.windowMode === "free" && draft.value.containerMode === "dock";
   draft.value.windowMode = m;
   draft.value.smallWindow = m === "free";
   if (m === "fullscreen") {
@@ -1504,11 +1515,21 @@ function setWindowMode(m: "free" | "native" | "fullscreen") {
     // 自由小窗不再默认写模板：只保证 preset 有值（缺省 auto，旧模板字段保留给 custom）
     if (m === "free" && !draft.value.preset) draft.value.preset = "auto";
   }
+  if (m !== "free" && wasDock) {
+    draft.value.autoWall = true;
+  }
 }
 
 function setContainerMode(c: "independent" | "dock") {
   if (!draft.value || busy.value) return;
+  const prev = draft.value.containerMode;
   draft.value.containerMode = c;
+  if (c === "dock" && prev !== "dock") {
+    // 容器模式默认不拉起监控墙，需用户显式开启组开关
+    draft.value.autoWall = false;
+  } else if (c === "independent" && prev === "dock") {
+    draft.value.autoWall = true;
+  }
   if (c === "dock" && (!draft.value.docks || !draft.value.docks.length)) {
     const wa = freeWorkArea.value;
     const keys = windows.value.map((s) => s.accountKey);
@@ -1883,6 +1904,14 @@ function applyEditorResult(payload: {
             </template>
             <template v-else>
               <button
+                class="icon"
+                title="发送到桌面快捷方式（管理员启动）"
+                aria-label="发送到桌面快捷方式"
+                :disabled="!!busy"
+                @click="sendGroupShortcut"
+              >
+                <ExternalLink /></button
+              ><button
                 class="icon"
                 title="复制当前配置"
                 aria-label="复制当前配置"

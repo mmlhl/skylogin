@@ -115,7 +115,7 @@ function fakeState(): AppState {
         defFps: 30,
         defDisplay: "",
         stopFirst: true,
-        autoWall: true,
+        autoWall: false,
         gapSec: 2,
         screenW: 3840,
         screenH: 1080,
@@ -188,7 +188,7 @@ function fakeState(): AppState {
         defFps: 60,
         defDisplay: "",
         stopFirst: true,
-        autoWall: true,
+        autoWall: false,
         gapSec: 2,
         screenW: 2560,
         screenH: 1440,
@@ -348,6 +348,10 @@ function fakeState(): AppState {
       releaseAnnSeen: 0,
       updateDismissed: 0,
       updatePending: 0,
+      agreementAccepted:
+        typeof window === "undefined" ||
+        new URLSearchParams(window.location.search).get("agreement") !== "1",
+      agreementVersion: 1,
       maskTitles: true,
       mirrorDir: "D:\\SkyLoginMirror",
       mirrorDefault: "D:\\SkyLoginMirror",
@@ -491,6 +495,31 @@ export function installMock() {
           groupMock.screenH,
         ),
       );
+    }
+    if (url.includes("/api/agreement/accept")) {
+      mockState.settings.agreementAccepted = true;
+      return json({ ok: true });
+    }
+    if (url.includes("/api/app/quit")) {
+      return json({ ok: true });
+    }
+    if (url.includes("/api/shortcuts/account")) {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      const acc = mockState.accounts.find((a) => a.id === body.id);
+      return json({
+        ok: true,
+        path: `C:\\Users\\Demo\\Desktop\\光遇 - ${acc?.name || body.id}.lnk`,
+        message: "预览模式：已模拟创建管理员桌面快捷方式",
+      });
+    }
+    if (url.includes("/api/shortcuts/group")) {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      const grp = mockState.groups?.find((g) => g.id === body.id);
+      return json({
+        ok: true,
+        path: `C:\\Users\\Demo\\Desktop\\光遇 - ${grp?.name || body.id}.lnk`,
+        message: "预览模式：已模拟创建管理员桌面快捷方式",
+      });
     }
     if (url.includes("/api/groups/") || url.includes("/api/clients/rects")) {
       const path = new URL(url, window.location.href).pathname;

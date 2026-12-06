@@ -688,6 +688,24 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       demoUi.openGroups();
     },
 
+    async createAccountShortcut(id) {
+      try {
+        const res = await api.createAccountShortcut(id);
+        toast(res.path ? `已发送到桌面：${res.path}` : res.message || "已创建桌面快捷方式");
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "创建桌面快捷方式失败");
+      }
+    },
+
+    async createGroupShortcut(id) {
+      try {
+        const res = await api.createGroupShortcut(id);
+        toast(res.path ? `已发送到桌面：${res.path}` : res.message || "已创建桌面快捷方式");
+      } catch (e) {
+        toast(e instanceof Error ? e.message : "创建桌面快捷方式失败");
+      }
+    },
+
     toast,
   };
   return store;

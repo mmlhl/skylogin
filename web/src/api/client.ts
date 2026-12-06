@@ -129,6 +129,7 @@ export const api = {
         qualityFps,
         // 自由小窗：只有窗口形态是 free 时才带这一层参数，其它模式后端仍走传统网格
         windowMode: free?.windowMode,
+        containerMode: free?.containerMode,
         preset: free?.preset,
         templateId: free?.templateId,
         composeDsl: free?.composeDsl,
@@ -175,6 +176,28 @@ export const api = {
   /** 切换隐私打码（窗口标题 / 监控墙标签 / 列表显示同一开关） */
   setMaskTitles: (on: boolean) =>
     request("/api/ui/mask", { method: "POST", body: JSON.stringify({ on }) }),
+
+  /** 同意当前版本用户协议 */
+  acceptAgreement: () =>
+    request("/api/agreement/accept", { method: "POST" }),
+
+  /** 退出登录器（用户拒绝协议时调用） */
+  quitApp: () =>
+    request("/api/app/quit", { method: "POST" }),
+
+  /** 为单个账号在桌面创建管理员权限快捷方式 */
+  createAccountShortcut: (id: string) =>
+    request<ApiResult & { path?: string }>("/api/shortcuts/account", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
+
+  /** 为启动组在桌面创建管理员权限快捷方式 */
+  createGroupShortcut: (id: string) =>
+    request<ApiResult & { path?: string }>("/api/shortcuts/group", {
+      method: "POST",
+      body: JSON.stringify({ id }),
+    }),
 
   /** 把正在运行的客户端窗口按 cols×rows 网格铺到主屏；w/h 自定义窗口尺寸 */
   arrange: (cols: number, rows: number, size?: { w: number; h: number }) =>

@@ -503,6 +503,7 @@ type multiLaunchPlan struct {
 	display, ovMode          string
 	ovFps                    int
 	free                     bool
+	containerMode            string
 	templateID, composeDSL   string
 	primaryAspect, auxAspect string
 	autoSwapFocus            bool
@@ -529,6 +530,7 @@ func launchManyOptions(o web.MultiLaunchOptions) (string, error) {
 		ids: o.IDs, cols: o.Cols, rows: o.Rows, w: o.W, h: o.H,
 		display: o.Display, ovMode: o.QualityMode, ovFps: o.QualityFps,
 		free:          free,
+		containerMode: strings.ToLower(strings.TrimSpace(o.ContainerMode)),
 		templateID:    o.TemplateID,
 		composeDSL:    o.ComposeDSL,
 		primaryAspect: o.PrimaryAspect,
@@ -551,12 +553,17 @@ func launchManyPlan(p multiLaunchPlan) (string, error) {
 	fullscreen := p.display == "fullscreen" && !p.free
 	nextFullscreen.Store(fullscreen)
 	defer nextFullscreen.Store(false)
+	dockQuick := p.free && p.containerMode == "dock"
 	// 容器模式（小窗容器 / 自由小窗）：显示方式仍是"窗口"，容器框接管样式，
 	// 尺寸由摆放阶段用 SWP_NOSENDCHANGING 压到目标值。
 	containerFS := !fullscreen && (p.free || loadConfig().ContainerFrameEnabled())
 	nextContainerFullscreen.Store(containerFS)
 	defer nextContainerFullscreen.Store(false)
-	if p.free {
+	if dockQuick {
+		win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
+		win.SetContainerFrames(false)
+		win.DropAllFrames()
+	} else if p.free {
 		// 窗口模式启动（不再预写全屏再缩小）：下限放到硬下限，容器框打开，
 		// 让模板切出来的小格子真的能落位。
 		win.SetSmallWindowFloor(true, win.HardSmallFloorW, win.HardSmallFloorH)
@@ -569,7 +576,12 @@ func launchManyPlan(p multiLaunchPlan) (string, error) {
 		syncContainerFrames()
 	}
 	// 多开初始化本批自动进入状态，并与渐进排列、早期监控墙并发协同
-	armAutoEnterBatch(len(p.ids))
+	if dockQuick {
+		// 账号列表自由小窗单容器：默认不拉起监控墙，并等容器首帧同步后再放行自动进入
+		armAutoEnterBatchEx(len(p.ids), false, true)
+	} else {
+		armAutoEnterBatch(len(p.ids))
+	}
 	msg, err := launchMany(p.ids, p.ovMode, p.ovFps)
 	if err != nil {
 		// 没启动起来就没有"窗口稳定"可言，直接放行，别让等待方干等
@@ -685,6 +697,64 @@ func arrangeManyFreeWhenReady(p multiLaunchPlan, generation uint64) string {
 	for i, k := range keys {
 		names[k] = labels[cells[i].PID]
 	}
+
+	if p.containerMode == "dock" {
+		preset := presetForFreeLaunch(p.preset, p.templateID, p.composeDSL)
+		if preset == "" || preset == "auto" {
+			preset = "grid"
+		}
+		dockW := max(960, area.W-40)
+		dockH := max(600, area.H-40)
+		dockCfg := win.DockContainerConfig{
+			ID:            "dock-quick-1",
+			Name:          "容器 1",
+			Monitor:       "primary",
+			X:             area.X + 20,
+			Y:             area.Y + 20,
+			W:             dockW,
+			H:             dockH,
+			Preset:        preset,
+			AutoSwapFocus: p.autoSwapFocus,
+			PrimaryKeys:   primary,
+			AccountKeys:   keys,
+		}
+		solvedDocks := win.SolveDocksLayout([]win.DockContainerConfig{dockCfg}, composeAccountsOf(keys, names), composeMonitors())
+		if len(solvedDocks) == 0 {
+			solvedDocks = []win.SolvedDock{{
+				Dock:      dockCfg,
+				OuterRect: win.ComposeRect{X: dockCfg.X, Y: dockCfg.Y, W: dockCfg.W, H: dockCfg.H},
+			}}
+		}
+		cellsByKey := make(map[string]win.ClientCell, len(cells))
+		for i, k := range keys {
+			cellsByKey[k] = cells[i]
+		}
+		rects := make([]win.TargetRect, len(cells))
+		for i := range cells {
+			rects[i] = win.TargetRect{X: dockCfg.X, Y: dockCfg.Y, W: dockCfg.W, H: dockCfg.H, ZOrder: i + 1}
+		}
+		go func() {
+			defer releaseAutoEnterBatch()
+			go watchLaunchCrashes(cells, generation)
+			moved := arrangeFreeWindows(freeArrangeInput{
+				cells:      cells,
+				rects:      rects,
+				autoSwap:   p.autoSwapFocus,
+				current:    func() bool { return groupLaunchGeneration.Load() == generation },
+				docks:      solvedDocks,
+				cellsByKey: cellsByKey,
+			})
+			if moved == 0 {
+				logf("自由小窗（单容器）：窗口没排动（全屏切不回窗口模式或权限不足）")
+				return
+			}
+			waitWebDocksFirstSync(4 * time.Second)
+			time.Sleep(250 * time.Millisecond)
+			logf("自由小窗（单容器）：%d/%d 个窗口已放入容器均分排列", moved, len(cells))
+		}()
+		return fmt.Sprintf("自由小窗：%d 个窗口放入单容器均分排列", len(cells))
+	}
+
 	solved, solveMsg := solveFreeLaunchTargets(p, keys, names, primary, area)
 	rectsByKey, primaryKeys := solvedToRects(solved)
 	rects := make([]win.TargetRect, 0, len(cells))

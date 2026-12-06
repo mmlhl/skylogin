@@ -69,28 +69,79 @@ var (
 	aeBatchGen atomic.Uint64
 	// aeNoAutoWall 本批多开是否禁止自动打开监控墙。
 	aeNoAutoWall atomic.Bool
+	// aeWaitGate 容器模式下入队前是否等待容器首次同步完成。
+	aeWaitGate atomic.Bool
+	// aeActiveCount 当前正在执行的自动进入任务数（单开或协调队列）。
+	aeActiveCount atomic.Int32
+	// aeCooldownUntil 自动进入结束后的冷却截止时间（UnixNano），吸收尾随的焦点回调。
+	aeCooldownUntil atomic.Int64
 	// 测试可注入的进程存活、签票稳定等待、监控墙状态与点击函数。
 	// autoEnterTryClickFn 为 nil 时默认走带焦点弹跳参数的 autoEnterFocusClickFn（playbtn.TryClickFocus）。
-	autoEnterAliveFn        = fever.ProcessAlive
-	autoEnterSettleDelay    = 1500 * time.Millisecond
-	autoEnterWallWait       = 3 * time.Second
-	autoEnterWallOpenFn     = win.WallOpen
-	autoEnterCountWindowsFn = win.CountClientWindows
-	autoEnterEnsureWallFn   = ensureWallForAutoEnter
-	autoEnterTryClickFn     func(pid uint32, goneWindow time.Duration, logf playbtn.Logf) (found, clicked, gone bool, waited time.Duration)
-	autoEnterFocusClickFn   = playbtn.TryClickFocus
+	autoEnterAliveFn               = fever.ProcessAlive
+	autoEnterSettleDelay           = 1500 * time.Millisecond
+	autoEnterWallWait              = 3 * time.Second
+	autoEnterDockGateTimeout       = 15 * time.Second
+	autoEnterWallOpenFn            = win.WallOpen
+	autoEnterCountWindowsFn        = win.CountClientWindows
+	autoEnterEnsureWallFn          = ensureWallForAutoEnter
+	autoEnterTryClickFn            func(pid uint32, goneWindow time.Duration, logf playbtn.Logf) (found, clicked, gone bool, waited time.Duration)
+	autoEnterFocusClickFn          = playbtn.TryClickFocus
+	autoEnterUserMouseBusyFn       = win.UserMouseButtonsDown
+	autoEnterWallContainsPointFn   = win.WallContainsPoint
+	autoEnterSetWallClickThroughFn = win.SetWallClickThrough
 )
+
+func init() {
+	playbtn.SetClickGuard(autoEnterClickGuard)
+}
+
+func beginAutoEnterActive() {
+	if aeActiveCount.Add(1) > 0 {
+		win.SetAutoEnterSuppress(true)
+	}
+}
+
+func endAutoEnterActive() {
+	aeCooldownUntil.Store(time.Now().Add(1500 * time.Millisecond).UnixNano())
+	if aeActiveCount.Add(-1) <= 0 {
+		aeActiveCount.Store(0)
+		win.SetAutoEnterSuppress(false)
+	}
+}
+
+func isAutoEnterActive() bool {
+	return aeActiveCount.Load() > 0 || aeWaitGate.Load() || time.Now().UnixNano() < aeCooldownUntil.Load()
+}
+
+// autoEnterClickGuard 在每次物理点击（~85ms）前检查用户鼠标状态与监控墙遮挡：
+// 若用户正按着鼠标则礼让跳过；若监控墙盖住点击点，仅在本次点击期间短暂穿透并立即还原。
+func autoEnterClickGuard(sx, sy int) (bool, func()) {
+	if autoEnterUserMouseBusyFn() {
+		return false, nil
+	}
+	if !autoEnterWallContainsPointFn(sx, sy) {
+		return true, nil
+	}
+	holdWallPassthrough(true)
+	return true, func() { holdWallPassthrough(false) }
+}
 
 // armAutoEnterBatch 在多开启动前调用：给这一批挂上闸门和放行信号。
 // want = 这一批要拉起的客户端数。
 func armAutoEnterBatch(want int) {
-	armAutoEnterBatchWithWall(want, true)
+	armAutoEnterBatchEx(want, true, false)
 }
 
 // armAutoEnterBatchWithWall 在多开启动前调用，同时记录本批是否允许自动打开监控墙。
 func armAutoEnterBatchWithWall(want int, allowWall bool) {
+	armAutoEnterBatchEx(want, allowWall, false)
+}
+
+// armAutoEnterBatchEx 在多开启动前调用，可分别控制是否允许自动开墙以及是否等待容器首帧同步后再点击。
+func armAutoEnterBatchEx(want int, allowWall bool, waitDockReady bool) {
 	gen := aeBatchGen.Add(1)
 	aeNoAutoWall.Store(!allowWall)
+	aeWaitGate.Store(waitDockReady)
 	resetClickClaims()
 	resetAutoEnterSettled()
 	armAutoEnterStart()
@@ -110,6 +161,7 @@ func armAutoEnterBatchWithWall(want int, allowWall bool) {
 
 // releaseAutoEnterBatch 在排列完成 / 监控墙拉起之后调用：放行。
 func releaseAutoEnterBatch() {
+	aeWaitGate.Store(false)
 	autoEnterGateMu.Lock()
 	if autoEnterGate != nil {
 		close(autoEnterGate)
@@ -363,9 +415,8 @@ func singleAutoEnter(pid uint32, acc Account) {
 	if !claimClick(pid) {
 		return
 	}
-	// 监控墙可能压住按钮，这期间切成鼠标穿透。
-	holdWallPassthrough(true)
-	defer holdWallPassthrough(false)
+	beginAutoEnterActive()
+	defer endAutoEnterActive()
 
 	time.Sleep(autoEnterDelay)
 	start := time.Now()
@@ -446,12 +497,29 @@ func runAutoEnterBatch(gen uint64) {
 }
 
 // runAutoEnterWindow 签票后先短暂等待游戏消化票据（1500ms），再独立加入统一点击协调队列。
+// 容器模式下额外等待容器首次同步槽位完成，避免与 WebView2 抢焦点或窗口挪动冲突。
 func runAutoEnterWindow(r autoEnterReq) {
 	if autoEnterSettleDelay > 0 {
 		time.Sleep(autoEnterSettleDelay)
 	}
 	if r.batchGen != 0 && aeBatchGen.Load() != r.batchGen {
 		return
+	}
+	if aeWaitGate.Load() {
+		autoEnterGateMu.Lock()
+		gate := autoEnterGate
+		autoEnterGateMu.Unlock()
+		if gate != nil {
+			timer := time.NewTimer(autoEnterDockGateTimeout)
+			select {
+			case <-gate:
+				timer.Stop()
+			case <-timer.C:
+			}
+		}
+		if r.batchGen != 0 && aeBatchGen.Load() != r.batchGen {
+			return
+		}
 	}
 	if !autoEnterAliveFn(r.pid) {
 		logf("自动进入：%s 已退出，跳过", r.name)
@@ -687,9 +755,8 @@ func (c *clickCoordinator) pickNext(visited map[*clickQueueItem]bool) (*clickQue
 
 func (c *clickCoordinator) run(doneCh chan struct{}) {
 	defer close(doneCh)
-	// 监控墙是 TOPMOST，队列有待点窗口期间保持鼠标穿透，队列排空即恢复。
-	holdWallPassthrough(true)
-	defer holdWallPassthrough(false)
+	beginAutoEnterActive()
+	defer endAutoEnterActive()
 
 	visited := make(map[*clickQueueItem]bool)
 	for {
@@ -856,8 +923,8 @@ func holdWallPassthrough(on bool) {
 	defer wallPassMu.Unlock()
 	if on {
 		wallPassN++
-		if wallPassN == 1 || win.WallOpen() {
-			win.SetWallClickThrough(true)
+		if wallPassN == 1 || autoEnterWallOpenFn() {
+			autoEnterSetWallClickThroughFn(true)
 		}
 		return
 	}
@@ -866,7 +933,7 @@ func holdWallPassthrough(on bool) {
 	}
 	wallPassN--
 	if wallPassN == 0 {
-		win.SetWallClickThrough(false)
+		autoEnterSetWallClickThroughFn(false)
 	}
 }
 
@@ -875,6 +942,6 @@ func syncWallPassthrough() {
 	wallPassMu.Lock()
 	defer wallPassMu.Unlock()
 	if wallPassN > 0 {
-		win.SetWallClickThrough(true)
+		autoEnterSetWallClickThroughFn(true)
 	}
 }

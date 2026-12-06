@@ -24,9 +24,11 @@ import { refresh, state } from "../composables/useAppState";
 import { SHELLS, activeShell } from "../shellkit/appearance";
 import type { LauncherStore } from "../shellkit/contract";
 import PromptDialog from "./PromptDialog.vue";
+import UserAgreementModal from "./UserAgreementModal.vue";
 
 const props = defineProps<{ show: boolean; store?: LauncherStore }>();
 const emit = defineEmits<{ (e: "update:show", v: boolean): void }>();
+const showAgreement = ref(false);
 
 // 开发者调试（mpay.dll / game id / 数据目录）默认隐藏。
 // 这几项会直接改变官方登录窗的行为，选错了登录窗就打不开，普通玩家不该看到；
@@ -420,6 +422,12 @@ async function doImport() {
           </span>
         </div>
         <div class="row">
+          <span class="key">用户协议</span>
+          <span class="val">
+            <button class="btn sm" @click="showAgreement = true">查看用户协议与免责声明</button>
+          </span>
+        </div>
+        <div class="row">
           <span class="key">交流群</span>
           <span class="val mono">{{ QQ_GROUP }}</span>
           <button class="act" @click="copyGroup">复制群号</button>
@@ -495,6 +503,7 @@ async function doImport() {
 
 
       <PromptDialog ref="promptRef" />
+      <UserAgreementModal :show="showAgreement" @close="showAgreement = false" />
     </div>
   </div>
 </template>

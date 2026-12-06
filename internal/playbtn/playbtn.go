@@ -34,6 +34,30 @@ const (
 // enterMu 保证同一时刻只有一个窗口在被操作。
 var enterMu sync.Mutex
 
+// ClickGuard 在每次实际落点点击（约 85ms）前后被调用：
+// proceed=false 表示用户正在操作鼠标，本轮礼让跳过；
+// restore!=nil 时在本次点击结束后立刻执行（恢复监控墙非穿透状态）。
+type ClickGuard func(sx, sy int) (proceed bool, restore func())
+
+var (
+	clickGuardMu sync.RWMutex
+	clickGuardFn ClickGuard
+)
+
+// SetClickGuard 注册点击守卫回调（通常由 app 层注入监控墙瞬时穿透与用户鼠标避让）。
+func SetClickGuard(fn ClickGuard) {
+	clickGuardMu.Lock()
+	clickGuardFn = fn
+	clickGuardMu.Unlock()
+}
+
+func currentClickGuard() ClickGuard {
+	clickGuardMu.RLock()
+	fn := clickGuardFn
+	clickGuardMu.RUnlock()
+	return fn
+}
+
 // Logf 是日志函数类型，和 app 包的 logf 签名一致，方便直接透传。
 type Logf func(format string, args ...any)
 
@@ -154,19 +178,14 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 
 	// 点击前先把窗口真正送到前台。并排展开互不遮挡时遮挡检查总是通过，
 	// 以前从不激活，后台窗口的第一下点击会被系统拿去激活窗口——
-	// 所以必须先激活（bounceFocus 时走焦点弹跳），再做遮挡检查。
+	// 所以必须先激活（bounceFocus 时走焦点弹跳），再由 guardedClick 做遮挡检查与瞬时穿透。
 	activateWindowFocus(hwnd, bounceFocus)
 
-	// 点之前确认这一点真的落在游戏窗口上：监控墙（TOPMOST）或别的客户端
-	// 盖住这块画面时，点下去只会落到挡路的窗口上。
-	sx, sy := screenPointOf(hwnd, x, y)
-	if !pointHitsProcess(pid, sx, sy) {
-		logf("自动进入：%s 的按钮被其它窗口挡住（可能是监控墙），本轮跳过", windowLabel(hwnd))
+	// 第 1 下：激活窗口 + 触发进入。
+	hit, _, yielded := guardedClick(hwnd, pid, x, y, logf)
+	if yielded || !hit {
 		return true, false, false
 	}
-
-	// 第 1 下：激活窗口 + 触发进入。
-	click(hwnd, x, y)
 	time.Sleep(firstClickGap)
 	cur, cerr := capture(hwnd)
 	if cerr != nil || cur == nil {
@@ -181,7 +200,10 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 	// 第 2 下：重新压住光标悬停一下再点。
 	moveCursor(hwnd, x, y)
 	time.Sleep(secondClickGap)
-	click(hwnd, x, y)
+	hit2, _, yielded2 := guardedClick(hwnd, pid, x, y, logf)
+	if yielded2 || !hit2 {
+		return true, true, false
+	}
 	time.Sleep(firstClickGap)
 	cur, cerr = capture(hwnd)
 	if cerr != nil || cur == nil {
@@ -197,7 +219,10 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 	// 亮白悬停边框，污染后续的画面比对。
 	moveCursor(hwnd, x, y)
 	time.Sleep(secondClickGap)
-	click(hwnd, x, y)
+	hit3, _, yielded3 := guardedClick(hwnd, pid, x, y, logf)
+	if yielded3 || !hit3 {
+		return true, true, false
+	}
 	moveCursorOff(hwnd)
 
 	// 在 goneWindow 内轮询画面：只有整屏真实切换（超过 changeRatio）才算
@@ -216,6 +241,26 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 		}
 	}
 	logf("自动进入：%s 连点 3 下画面仍未切换（仍在准备界面），下一轮重试", windowLabel(hwnd))
+	return true, true, false
+}
+
+// guardedClick 只在单下物理点击期间（~85ms）触发点击守卫，确认未遮挡后执行点击。
+func guardedClick(hwnd uintptr, pid uint32, x, y int, logf Logf) (hit, clicked, yielded bool) {
+	sx, sy := screenPointOf(hwnd, x, y)
+	if guard := currentClickGuard(); guard != nil {
+		proceed, restore := guard(sx, sy)
+		if restore != nil {
+			defer restore()
+		}
+		if !proceed {
+			return false, false, true
+		}
+	}
+	if !pointHitsProcess(pid, sx, sy) {
+		logf("自动进入：%s 的按钮被其它窗口挡住（可能是监控墙），本轮跳过", windowLabel(hwnd))
+		return false, false, false
+	}
+	click(hwnd, x, y)
 	return true, true, false
 }
 
@@ -257,28 +302,27 @@ func attempt(pid uint32, logf Logf) bool {
 		return false
 	}
 
-	// 点之前确认这一点真的落在游戏窗口上：监控墙（TOPMOST）或别的客户端
-	// 盖住这块画面时，点下去只会落到挡路的窗口上。
-	//
-	// 顺序有意为之：先看命中，只有被挡住时才抢前台。这样窗口本来就在最上面时
-	// 完全不碰 z-order——多开时七个客户端轮流抢前台会把整屏闪成一片。
-	sx, sy := screenPointOf(hwnd, x, y)
-	if !pointHitsProcess(pid, sx, sy) {
+	// guardedClick 在单下点击的极短窗口（~85ms）内按需切换监控墙穿透，并尊重用户鼠标操作。
+	hit, _, yielded := guardedClick(hwnd, pid, x, y, logf)
+	if yielded {
+		return false
+	}
+	if !hit {
 		activate(hwnd)
-		if !pointHitsProcess(pid, sx, sy) {
-			logf("自动进入：%s 的按钮被其它窗口挡住（可能是监控墙），本轮跳过", windowLabel(hwnd))
+		hit, _, yielded = guardedClick(hwnd, pid, x, y, logf)
+		if yielded || !hit {
 			return false
 		}
 	}
-
-	// 第一下：多半只是把窗口/按钮激活（边框转白）。
-	click(hwnd, x, y)
 	time.Sleep(firstClickGap)
 
 	// 第二下：这才是真正触发进入的那一下。中间保持悬停，别把光标挪走。
 	moveCursor(hwnd, x, y)
 	time.Sleep(secondClickGap)
-	click(hwnd, x, y)
+	hit2, _, yielded2 := guardedClick(hwnd, pid, x, y, logf)
+	if yielded2 || !hit2 {
+		return false
+	}
 	time.Sleep(clickWait)
 
 	after, err := capture(hwnd)

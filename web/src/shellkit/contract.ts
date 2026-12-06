@@ -247,6 +247,8 @@ export interface LaunchSlot {
  */
 export interface MultiLaunchFreeOptions {
   windowMode: "free";
+  /** 容器形态：independent = 独立小窗；dock = 单容器均分 */
+  containerMode?: "independent" | "dock";
   /** 布局预设（auto/top/right/dual/grid/custom）；给了 preset 时后端按预设几何求解 */
   preset?: PresetId;
   /** 旧字段：内置模板 id；composeDsl 非空时以 DSL 为准（custom 预设仍可用） */
@@ -400,6 +402,10 @@ export interface CapturedRect {
    * 副本与原件各存各的——传的是哪一行，就只改那一行。
    */
   setTags(id: string, tags: string[]): Promise<boolean>;
+  /** 为单个账号在桌面创建管理员快捷方式 */
+  createAccountShortcut?(id: string): Promise<void>;
+  /** 为启动组在桌面创建管理员快捷方式 */
+  createGroupShortcut?(id: string): Promise<void>;
   /** 标签分组顺序独立保存，不改变账号本身的标签。 */
   readonly tagOrder: string[];
   setTagOrder(tags: string[]): Promise<boolean>;

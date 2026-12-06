@@ -131,6 +131,17 @@ type Config struct {
 	// 用同一个 unique_id 在 a50 再登记一遍即可长期复用。
 	A50DeviceID  string `json:"a50_device_id,omitempty"`
 	A50DeviceKey string `json:"a50_device_key,omitempty"`
+
+	// AgreementAcceptedVersion 用户已同意的协议版本号；< CurrentAgreementVersion 时首次启动弹窗确认。
+	AgreementAcceptedVersion int `json:"agreement_accepted_version,omitempty"`
+}
+
+// CurrentAgreementVersion 当前用户协议版本号。
+const CurrentAgreementVersion = 1
+
+// UserAgreementAccepted 判断用户是否已同意当前版本的用户协议。
+func (c Config) UserAgreementAccepted() bool {
+	return c.AgreementAcceptedVersion >= CurrentAgreementVersion
 }
 
 // MaskTitlesEnabled 返回打码开关，未设置时默认开启。

@@ -4,7 +4,7 @@
  * 一屏只有一个动作，账号切换收进底部 chips。
  */
 import { computed } from "vue";
-import { Square, Layers, Eye, EyeOff, Settings, Pencil, Play, Plus, RefreshCw, LayoutDashboard, SlidersHorizontal, ArrowUp, ArrowDown } from "lucide-vue-next";
+import { Square, Layers, Eye, EyeOff, Settings, Pencil, Play, Plus, RefreshCw, LayoutDashboard, SlidersHorizontal, ArrowUp, ArrowDown, ExternalLink } from "lucide-vue-next";
 import { useAccountBrowser } from "../useAccountBrowser";
 import AccountBrowserBar from "../AccountBrowserBar.vue";
 import AccountSectionHeader from "../AccountSectionHeader.vue";
@@ -46,6 +46,7 @@ const expired = computed(() => cur.value?.cred === "expired");
           <h1>{{ store.maskAll ? cur.maskedName : cur.name }}</h1>
           <button class="ico" title="游戏设置（画质 / 帧率）" @click="demoUi.openQuality(cur.id)"><SlidersHorizontal /></button>
           <button class="ico" title="修改别名" @click="demoUi.openRename(cur.id)"><Pencil /></button>
+          <button class="ico" title="发送桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(cur.id)"><ExternalLink /></button>
         </div>
         <p class="fmeta mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}<template v-if="cur.level"> · 等级 {{ cur.level }}</template></p>
         <AccountTags :store="store" :account="cur" editable />

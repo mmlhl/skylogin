@@ -47,8 +47,13 @@ type LoginState struct {
 type Hooks struct {
 	OnLogin   func(*huawei.Client, *huawei.ScanCode, *huawei.ScanReply) (string, string, error)
 	Accounts  func() []map[string]any
-	Start     func() (string, error)
-	StartMany func(ids []string) (string, error)
+	Start                 func() (string, error)
+	StartAccount          func(id string) (string, error)
+	CreateAccountShortcut func(id string) (string, error)
+	CreateGroupShortcut   func(id string) (string, error)
+	AcceptAgreement       func() error
+	QuitApp               func()
+	StartMany             func(ids []string) (string, error)
 	// StartManyLayout 多开并自动排列。参数结构里同时带着传统网格参数与
 	// 自由小窗参数；WindowMode 为空 = 传统网格，行为与旧版完全一致。
 	StartManyLayout func(o MultiLaunchOptions) (string, error)
@@ -268,6 +273,7 @@ type MultiLaunchOptions struct {
 	QualityFps  int
 	// 自由小窗：WindowMode = "free" 时按 Compose 模板求解矩形
 	WindowMode    string
+	ContainerMode string
 	TemplateID    string
 	ComposeDSL    string
 	PrimaryAspect string
@@ -417,6 +423,7 @@ func (s *Server) Handler() http.Handler {
 			QualityFps  int    `json:"qualityFps"`
 			// 自由小窗（全部可选）：窗口形态与声明式布局参数
 			WindowMode    string   `json:"windowMode"`
+			ContainerMode string   `json:"containerMode"`
 			TemplateID    string   `json:"templateId"`
 			ComposeDSL    string   `json:"composeDsl"`
 			PrimaryAspect string   `json:"primaryAspect"`
@@ -438,6 +445,7 @@ func (s *Server) Handler() http.Handler {
 			QualityMode:   body.QualityMode,
 			QualityFps:    body.QualityFps,
 			WindowMode:    strings.ToLower(strings.TrimSpace(body.WindowMode)),
+			ContainerMode: strings.ToLower(strings.TrimSpace(body.ContainerMode)),
 			TemplateID:    strings.TrimSpace(body.TemplateID),
 			ComposeDSL:    body.ComposeDSL,
 			PrimaryAspect: body.PrimaryAspect,
@@ -1112,6 +1120,76 @@ func (s *Server) Handler() http.Handler {
 			}
 		}
 		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/accounts/launch", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body)
+		if s.hooks.StartAccount == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "单账号快捷启动不可用"})
+			return
+		}
+		msg, err := s.hooks.StartAccount(body.ID)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "message": msg})
+	})
+
+	mux.HandleFunc("/api/shortcuts/account", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body)
+		if s.hooks.CreateAccountShortcut == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "创建桌面快捷方式不可用"})
+			return
+		}
+		p, err := s.hooks.CreateAccountShortcut(body.ID)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "path": p, "message": "已创建桌面快捷方式"})
+	})
+
+	mux.HandleFunc("/api/shortcuts/group", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ID string `json:"id"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body)
+		if s.hooks.CreateGroupShortcut == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "创建桌面快捷方式不可用"})
+			return
+		}
+		p, err := s.hooks.CreateGroupShortcut(body.ID)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "path": p, "message": "已创建桌面快捷方式"})
+	})
+
+	mux.HandleFunc("/api/agreement/accept", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.AcceptAgreement == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "不可用"})
+			return
+		}
+		if err := s.hooks.AcceptAgreement(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/app/quit", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, map[string]any{"ok": true})
+		if s.hooks.QuitApp != nil {
+			s.hooks.QuitApp()
+		}
 	})
 
 	mux.HandleFunc("/api/ui/mask", func(w http.ResponseWriter, r *http.Request) {

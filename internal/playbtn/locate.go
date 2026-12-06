@@ -16,9 +16,8 @@ const (
 	// 预览区在整窗中的比例范围：留足余量，窗口尺寸/DPI 变了也还在框里
 	regionX0Ratio, regionX1Ratio = 52, 90
 	regionY0Ratio, regionY1Ratio = 32, 75
-	// 降采样倍数：1024x720 下掩膜只有 256x180，连通域跑起来是微秒级
-	sampleStep = 4
-	// 三角块的形状范围（降采样后按格算）
+	// 降采样倍数基准（720p 下为 4；自适应缩放按窗口尺寸动态计算步长）
+	// 三角块的形状范围（按采样格算，与窗口缩放无关）
 	blobMinCells = 4
 	blobMaxCells = 10
 	// 暖白阈值
@@ -30,16 +29,30 @@ const (
 
 // locate 在整窗画面里找播放三角，返回它的中心（窗口坐标）。
 func locate(img *image) (int, int, bool) {
-	if img == nil || img.w < 200 || img.h < 150 {
+	if img == nil || img.w < 160 || img.h < 90 {
 		return 0, 0, false
 	}
+	// 自适应采样步长：按窗口较短边（或等效 4:3 高度）缩放，
+	// 360p 以下为 1~2，720p~900p 为 4，1080p 为 6，1440p 为 8，保证 4..10 格连通域稳定命中。
+	refH := img.h
+	if rw := img.w * 3 / 4; rw < refH {
+		refH = rw
+	}
+	step := refH / 180
+	if refH <= 900 && step > 4 {
+		step = 4
+	}
+	if step < 1 {
+		step = 1
+	}
+
 	x0 := img.w * regionX0Ratio / 100
 	x1 := img.w * regionX1Ratio / 100
 	y0 := img.h * regionY0Ratio / 100
 	y1 := img.h * regionY1Ratio / 100
 
-	sw := (x1 - x0 + sampleStep - 1) / sampleStep
-	sh := (y1 - y0 + sampleStep - 1) / sampleStep
+	sw := (x1 - x0 + step - 1) / step
+	sh := (y1 - y0 + step - 1) / step
 	if sw <= 0 || sh <= 0 {
 		return 0, 0, false
 	}
@@ -47,9 +60,9 @@ func locate(img *image) (int, int, bool) {
 	mask := make([]bool, sw*sh)
 	total := 0
 	for sy := 0; sy < sh; sy++ {
-		py := y0 + sy*sampleStep
+		py := y0 + sy*step
 		for sx := 0; sx < sw; sx++ {
-			px := x0 + sx*sampleStep
+			px := x0 + sx*step
 			i := (py*img.w + px) * 4
 			b, g, r := int(img.pix[i]), int(img.pix[i+1]), int(img.pix[i+2])
 			warm := r - b
@@ -59,8 +72,8 @@ func locate(img *image) (int, int, bool) {
 			}
 		}
 	}
-	// 面积太小：不是按钮（可能是纯文字/角标被漏掉后的碎片）
-	if total*sampleStep*sampleStep < 60 {
+	// 面积太小：不是按钮（按采样格计数，等价于 720p 下 64px，且与窗口缩放无关）
+	if total < 4 {
 		return 0, 0, false
 	}
 
@@ -79,12 +92,16 @@ func locate(img *image) (int, int, bool) {
 		return 0, 0, false
 	}
 
-	// 四周必须是深色按钮底：外扩 6px 取 60 分位亮度
-	if !darkSurround(img, x0+minX*sampleStep, y0+minY*sampleStep,
-		x0+maxX*sampleStep, y0+maxY*sampleStep) {
+	// 四周必须是深色按钮底：按步长缩放外扩边距后取 60 分位亮度
+	pad := step * 3 / 2
+	if pad < 3 {
+		pad = 3
+	}
+	if !darkSurround(img, x0+minX*step, y0+minY*step,
+		x0+maxX*step, y0+maxY*step, pad) {
 		return 0, 0, false
 	}
-	return x0 + int(cx)*sampleStep, y0 + int(cy)*sampleStep, true
+	return x0 + int(cx*float64(step)), y0 + int(cy*float64(step)), true
 }
 
 // largestComponent 在二值掩膜上找面积最大的 4 连通块（广度/深度都行，这里用栈）。
@@ -148,8 +165,7 @@ func largestComponent(mask []bool, w, h int) (area int, cx, cy float64, minX, mi
 
 // darkSurround 检查外接框外扩一圈是不是深色（按钮底/深蓝背景），
 // 用来排除游戏画面里的暖色灯光、角色身上的浅色块。
-func darkSurround(img *image, x0, y0, x1, y1 int) bool {
-	const pad = 6
+func darkSurround(img *image, x0, y0, x1, y1, pad int) bool {
 	vx0, vy0 := clampInt(x0-pad, 0, img.w-1), clampInt(y0-pad, 0, img.h-1)
 	vx1, vy1 := clampInt(x1+pad, 0, img.w-1), clampInt(y1+pad, 0, img.h-1)
 	vals := make([]uint8, 0, (vx1-vx0+1)*(vy1-vy0+1))

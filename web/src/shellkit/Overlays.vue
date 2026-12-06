@@ -5,22 +5,18 @@
  */
 import { computed, ref, watch } from "vue";
 import {
+  LayoutGrid,
+  SlidersHorizontal,
+  ArrowRight,
   X,
   QrCode,
   MessageSquare,
   KeyRound,
-  LayoutGrid,
-  SlidersHorizontal,
-  ArrowRight,
-  Star,
 } from "lucide-vue-next";
 import type { LauncherStore, LaunchGroup } from "./contract";
 import LaunchGroups from "../components/LaunchGroups.vue";
-import PresetPicker from "../components/PresetPicker.vue";
 import {
   FREE_CHROME,
-  PRESET_META,
-  normalizePresetId,
   presetRects,
   type PresetId,
 } from "../dock/presetLayout";
@@ -82,8 +78,8 @@ function confirmAdd() {
 const picked = ref<string[]>([]);
 const chosenMode = ref("");
 const multiWinMode = ref<"free" | "native" | "fullscreen">("free");
-/** 自由小窗的布局预设（5 选 1，无 custom）；值随多开请求走 preset 字段 */
-const multiPreset = ref<PresetId>("auto");
+/** 自由小窗在账号列表多开里固定走单容器均分排列 */
+const multiPreset = ref<PresetId>("grid");
 const submitting = ref(false);
 const multiError = ref("");
 const previewAccounts = computed(() =>
@@ -103,18 +99,17 @@ const freeScreen = computed(() => ({
   h: layoutPlan.value?.screenH || 1440,
   workArea: layoutPlan.value?.workArea ?? { x: 0, y: 0, w: 2560, h: 1390 },
 }));
-/** 预设求解的预览窗口：主位 = 第一个待启动账号 */
+/** 单容器均分预览窗口 */
 const freePresetWindows = computed(() => {
   const keys = previewAccounts.value.map((a) => a.id);
   if (!keys.length) return [];
-  const p = normalizePresetId(multiPreset.value);
   const items = presetRects(
-    p === "custom" ? "auto" : p,
+    "grid",
     keys,
     freeScreen.value.workArea.w,
     freeScreen.value.workArea.h,
     FREE_CHROME,
-    keys.slice(0, 1),
+    [],
   );
   return items.map((it, i) => ({
     key: it.key,
@@ -170,7 +165,7 @@ watch(
           .map((a) => a.id);
     chosenMode.value = "";
     multiWinMode.value = "free";
-    multiPreset.value = "auto";
+    multiPreset.value = "grid";
     multiError.value = "";
     const d = store.multiDefaults();
     qMode.value = d.qualityMode;
@@ -253,6 +248,9 @@ function goToGroupFineTune() {
   const accs = previewAccounts.value.length
     ? previewAccounts.value
     : store.accounts.filter((a) => picked.value.includes(a.id));
+  const isFree = multiWinMode.value === "free";
+  const wa = freeScreen.value.workArea;
+  const keys = accs.map((a) => a.id);
   const draft: LaunchGroup = {
     id: `temp-${Date.now()}`,
     name: `临时组合（${accs.length} 个账号）`,
@@ -264,17 +262,32 @@ function goToGroupFineTune() {
     defFps: qFps.value,
     defDisplay: multiWinMode.value === "fullscreen" ? "fullscreen" : "windowed",
     stopFirst: true,
-    autoWall: true,
-    smallWindow: multiWinMode.value === "free",
+    autoWall: !isFree,
+    smallWindow: isFree,
     windowMode: multiWinMode.value,
-    containerMode: "independent",
-    // 预设跟着这次多开的选择走：草稿组复现弹窗里的画面，不再挂模板字段
-    preset: normalizePresetId(multiPreset.value),
+    containerMode: isFree ? "dock" : "independent",
+    preset: isFree ? "grid" : "auto",
     autoEnter: true,
-    autoSwapFocus: true,
+    autoSwapFocus: false,
     primaryAspect: "16:9",
     primaryKeys: accs[0] ? [accs[0].id] : [],
-    docks: [],
+    docks: isFree
+      ? [
+          {
+            id: `dock-${Date.now()}`,
+            name: "容器 1",
+            monitor: "primary",
+            x: Math.round(wa.x + 20),
+            y: Math.round(wa.y + 20),
+            w: Math.round(Math.max(960, wa.w - 40)),
+            h: Math.round(Math.max(600, wa.h - 40)),
+            preset: "grid",
+            autoSwapFocus: false,
+            primaryKeys: accs[0] ? [accs[0].id] : [],
+            accountKeys: keys,
+          },
+        ]
+      : [],
     gapSec: 0,
     screenW: freeScreen.value.w,
     screenH: freeScreen.value.h,
@@ -313,14 +326,14 @@ async function confirmMulti() {
       plan.mode,
       qMode.value,
       qFps.value,
-      // 自由小窗：把预设 / 自动切主位一起交给后端，由它按预设几何求解矩形并套容器框；
+      // 自由小窗：账号列表多开默认单容器均分排列（不拉起监控墙，任务栏仅保留 1 个容器窗口）。
       // 其它形态不传，后端仍按传统网格排列。
       multiWinMode.value === "free"
         ? {
             windowMode: "free",
-            preset: normalizePresetId(multiPreset.value),
-            primaryAspect: "16:9",
-            autoSwapFocus: true,
+            containerMode: "dock",
+            preset: "grid",
+            autoSwapFocus: false,
             primaryKeys: ordered.slice(0, 1),
           }
         : undefined,
@@ -560,21 +573,11 @@ function confirmRename() {
         </button>
       </div>
 
-      <!-- 自由小窗：5 套预设 + 预设几何预览 -->
+      <!-- 自由小窗：单容器均分排列预览 + 精细配置入口 -->
       <template v-if="multiWinMode === 'free'">
-        <PresetPicker
-          :model-value="multiPreset"
-          :count="toLaunch"
-          chrome="free"
-          :area-w="freeScreen.workArea.w"
-          :area-h="freeScreen.workArea.h"
-          :primary-keys="previewAccounts[0] ? [previewAccounts[0].id] : []"
-          @update:model-value="multiPreset = $event"
-        />
-
         <div class="multi-preview-row">
           <div
-            class="multi-canvas"
+            class="multi-canvas multi-dock-canvas"
             :style="{
               aspectRatio: freeScreen.w + '/' + freeScreen.h,
             }"
@@ -583,7 +586,6 @@ function confirmRename() {
               v-for="(w, i) in freePresetWindows"
               :key="w.key"
               class="multi-window"
-              :class="{ primary: i === 0 }"
               :style="{
                 left: `${((freeScreen.workArea.x + w.rect.x) / freeScreen.w) * 100}%`,
                 top: `${((freeScreen.workArea.y + w.rect.y) / freeScreen.h) * 100}%`,
@@ -593,19 +595,23 @@ function confirmRename() {
               }"
               :title="`${w.account ? shownName(w.account) : w.key} · ${Math.round(w.rect.w)}×${Math.round(w.rect.h)}`"
             >
-              <Star v-if="i === 0" class="mstar" />
               <b>{{ i + 1 }}</b>
             </div>
           </div>
           <p class="mhint">
             工作区 {{ freeScreen.workArea.w }}×{{ freeScreen.workArea.h }}<br />
-            当前方案：{{ PRESET_META[multiPreset].label }}<br />
-            {{
-              toLaunch === 1
-                ? "单窗口居中，无多余黑缝"
-                : "主账号占最大区域，其余按数量自动排满"
-            }}
+            单容器 · 均分排列（全部 {{ toLaunch }} 个账号放入同一容器）<br />
+            任务栏仅保留 1 个容器窗口，默认不拉起监控墙。
           </p>
+        </div>
+
+        <!-- 引导到启动组精细配置（仅自由小窗显示） -->
+        <div class="multi-group-guide">
+          <SlidersHorizontal />
+          <span>需要分多个容器、L形主控台/双主预设、多屏画布或规则树 DIY？</span>
+          <button type="button" class="guide-btn" @click="goToGroupFineTune">
+            去启动组精细配置 <ArrowRight />
+          </button>
         </div>
       </template>
 
@@ -670,15 +676,7 @@ function confirmRename() {
         </div>
       </template>
 
-      <!-- 引导到启动组精细配置（临时组，不保存不落盘） -->
-      <div class="multi-group-guide">
-        <SlidersHorizontal />
-        <span>含 5 套预设 + 自定义与全屏画布，支持整箱拖动、自动切主位与 Compose 自定义</span>
-        <button type="button" class="guide-btn" @click="goToGroupFineTune">
-          去启动组精细配置 <ArrowRight />
-        </button>
-      </div>
-      <p v-if="toLaunch >= 5" class="mhint">
+      <p v-if="toLaunch >= 5 && multiWinMode !== 'free'" class="mhint">
         账号较多时，标题与画面无法同时全部展开，建议配合监控墙使用。
       </p>
 
@@ -777,7 +775,7 @@ function confirmRename() {
             submitting
               ? "正在确认布局…"
               : multiWinMode === "free"
-                ? `一起启动（${toLaunch} · ${PRESET_META[multiPreset].label}）`
+                ? `一起启动（${toLaunch} · 单容器均分）`
                 : `一起启动（${toLaunch} · ${layoutPlan ? layoutLabel(layoutPlan.mode) : "等待规划"}）`
           }}
         </button>
@@ -1007,6 +1005,10 @@ function confirmRename() {
   border: 1px solid rgba(255, 255, 255, 0.14);
   overflow: hidden;
   border-radius: 4px;
+}
+.multi-dock-canvas {
+  border-color: color-mix(in srgb, var(--acc) 55%, rgba(255, 255, 255, 0.2));
+  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.06);
 }
 .multi-window {
   position: absolute;

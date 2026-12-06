@@ -195,3 +195,31 @@ func abs(v int) int {
 	}
 	return v
 }
+
+func TestLocateFindsScaledButtonInSmallAndLargeDockSlots(t *testing.T) {
+	cases := []struct {
+		w, h       int
+		halfW, halfH int
+	}{
+		{360, 202, 11, 12},
+		{480, 270, 14, 15},
+		{640, 360, 18, 20},
+		{1024, 720, 30, 33},
+		{1920, 1080, 48, 52},
+	}
+	for _, c := range cases {
+		img := newCanvas(c.w, c.h)
+		cx := c.w * 67 / 100
+		cy := c.h * 52 / 100
+		wantX, wantY := drawButton(img, cx, cy, c.halfW, c.halfH)
+		gotX, gotY, ok := locate(img)
+		if !ok {
+			t.Fatalf("%dx%d：容器缩放尺寸下应该能找到按钮", c.w, c.h)
+		}
+		tol := max(6, c.w/120)
+		if abs(gotX-wantX) > tol || abs(gotY-wantY) > tol {
+			t.Fatalf("%dx%d：定位偏差过大，期望 (%d,%d)，实际 (%d,%d)",
+				c.w, c.h, wantX, wantY, gotX, gotY)
+		}
+	}
+}

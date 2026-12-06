@@ -1,0 +1,232 @@
+package app
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"skylogin/internal/win"
+)
+
+var (
+	shortcutDesktopDirFn = win.DesktopDir
+	shortcutExeFn        = os.Executable
+	shortcutCreateFn     = win.CreateShortcut
+)
+
+var (
+	pendingShortcutMu      sync.Mutex
+	pendingShortcutAccount string
+	pendingShortcutGroup   string
+)
+
+// SetStartupShortcut 记录冷启动时通过桌面快捷方式传入的目标（单账号或启动组）。
+func SetStartupShortcut(accountID, groupID string) {
+	pendingShortcutMu.Lock()
+	pendingShortcutAccount = strings.TrimSpace(accountID)
+	pendingShortcutGroup = strings.TrimSpace(groupID)
+	pendingShortcutMu.Unlock()
+}
+
+// triggerPendingStartupShortcut 在主服务就绪且用户已同意协议后，异步执行一次快捷方式启动。
+func triggerPendingStartupShortcut() {
+	if !isUserAgreementAccepted() {
+		return
+	}
+	pendingShortcutMu.Lock()
+	accID := pendingShortcutAccount
+	grpID := pendingShortcutGroup
+	pendingShortcutAccount = ""
+	pendingShortcutGroup = ""
+	pendingShortcutMu.Unlock()
+
+	if accID == "" && grpID == "" {
+		return
+	}
+	go func() {
+		// 稍等前端/服务初始化完成，避免抢在首个 /api/state 前触发
+		time.Sleep(350 * time.Millisecond)
+		if grpID != "" {
+			if msg, err := launchGroup(grpID); err != nil {
+				logf("桌面快捷方式启动组失败（%s）: %v", grpID, err)
+			} else {
+				logf("桌面快捷方式启动组: %s", msg)
+			}
+			return
+		}
+		if accID != "" {
+			if msg, err := launchAccountByKey(accID); err != nil {
+				logf("桌面快捷方式启动账号失败（%s）: %v", accID, err)
+			} else {
+				logf("桌面快捷方式启动账号: %s", msg)
+			}
+		}
+	}()
+}
+
+// launchAccountByKey 按账号键（accountKey）按配置启动单个账号（不改变列表当前选中项）。
+func launchAccountByKey(accountID string) (string, error) {
+	if !isUserAgreementAccepted() {
+		return "", fmt.Errorf("请先阅读并同意用户协议")
+	}
+	key := strings.TrimSpace(accountID)
+	if key == "" {
+		return "", fmt.Errorf("账号标识不能为空")
+	}
+	accs, err := loadAccounts()
+	if err != nil {
+		return "", err
+	}
+	for _, a := range accs {
+		if accountKey(a) == key {
+			return launchAccount(a)
+		}
+	}
+	return "", fmt.Errorf("找不到账号: %s", key)
+}
+
+func buildShortcutLinkPath(desktopDir, title string) string {
+	safe := win.SanitizeShortcutName(title)
+	return filepath.Join(desktopDir, fmt.Sprintf("光遇 - %s.lnk", safe))
+}
+
+// createAccountDesktopShortcut 为指定账号在桌面创建管理员权限快捷方式。
+func createAccountDesktopShortcut(accountID string) (string, error) {
+	key := strings.TrimSpace(accountID)
+	if key == "" {
+		return "", fmt.Errorf("账号标识不能为空")
+	}
+	accs, err := loadAccounts()
+	if err != nil {
+		return "", err
+	}
+	var found *Account
+	for i := range accs {
+		if accountKey(accs[i]) == key {
+			found = &accs[i]
+			break
+		}
+	}
+	if found == nil {
+		return "", fmt.Errorf("找不到账号: %s", key)
+	}
+	desktop, err := shortcutDesktopDirFn()
+	if err != nil {
+		return "", err
+	}
+	exe, err := shortcutExeFn()
+	if err != nil {
+		return "", err
+	}
+	name := displayName(*found)
+	linkPath := buildShortcutLinkPath(desktop, name)
+	err = shortcutCreateFn(win.ShortcutOptions{
+		LinkPath:    linkPath,
+		TargetPath:  exe,
+		Arguments:   fmt.Sprintf(`--launch-account "%s"`, key),
+		WorkingDir:  filepath.Dir(exe),
+		Description: fmt.Sprintf("光遇账号登录器 - %s", name),
+		IconPath:    exe,
+		RunAsAdmin:  true,
+	})
+	if err != nil {
+		return "", err
+	}
+	return linkPath, nil
+}
+
+// createGroupDesktopShortcut 为指定启动组在桌面创建管理员权限快捷方式。
+func createGroupDesktopShortcut(groupID string) (string, error) {
+	id := strings.TrimSpace(groupID)
+	if id == "" {
+		return "", fmt.Errorf("启动组标识不能为空")
+	}
+	list, err := loadGroups()
+	if err != nil {
+		return "", err
+	}
+	var found *LaunchGroup
+	for i := range list {
+		if list[i].ID == id {
+			found = &list[i]
+			break
+		}
+	}
+	if found == nil {
+		return "", fmt.Errorf("找不到启动组: %s", id)
+	}
+	desktop, err := shortcutDesktopDirFn()
+	if err != nil {
+		return "", err
+	}
+	exe, err := shortcutExeFn()
+	if err != nil {
+		return "", err
+	}
+	linkPath := buildShortcutLinkPath(desktop, found.Name)
+	err = shortcutCreateFn(win.ShortcutOptions{
+		LinkPath:    linkPath,
+		TargetPath:  exe,
+		Arguments:   fmt.Sprintf(`--launch-group "%s"`, id),
+		WorkingDir:  filepath.Dir(exe),
+		Description: fmt.Sprintf("光遇启动组 - %s", found.Name),
+		IconPath:    exe,
+		RunAsAdmin:  true,
+	})
+	if err != nil {
+		return "", err
+	}
+	return linkPath, nil
+}
+
+// DispatchShortcutLaunch 向运行中的管理员登录器实例转发桌面快捷方式启动请求。
+func DispatchShortcutLaunch(accountID, groupID string) error {
+	baseURL, _, err := readCtlEndpoint()
+	if err != nil {
+		return err
+	}
+	var path string
+	var body any
+	switch {
+	case strings.TrimSpace(groupID) != "":
+		path = "/api/groups/launch"
+		body = map[string]string{"id": strings.TrimSpace(groupID)}
+	case strings.TrimSpace(accountID) != "":
+		path = "/api/accounts/launch"
+		body = map[string]string{"id": strings.TrimSpace(accountID)}
+	default:
+		return fmt.Errorf("未指定快捷启动目标")
+	}
+	raw, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	client := &http.Client{Timeout: 20 * time.Second}
+	resp, err := client.Post(ctlURL(baseURL, path), "application/json", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+	var out struct {
+		OK      bool   `json:"ok"`
+		Message string `json:"message"`
+	}
+	if err := json.Unmarshal(respBytes, &out); err != nil {
+		return fmt.Errorf("解析应答失败: %w", err)
+	}
+	if !out.OK {
+		if out.Message == "" {
+			out.Message = "快捷启动失败"
+		}
+		return fmt.Errorf("%s", out.Message)
+	}
+	return nil
+}

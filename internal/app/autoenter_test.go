@@ -8,6 +8,8 @@ package app
 import (
 	"testing"
 	"time"
+
+	"skylogin/internal/playbtn"
 )
 
 func boolPtr(v bool) *bool { return &v }
@@ -226,5 +228,111 @@ func TestRunAutoEnterBatchOpensWallPromptlyWithout90sGateWait(t *testing.T) {
 	case <-done:
 	case <-time.After(1 * time.Second):
 		t.Fatal("runAutoEnterBatch 确认开墙后应及时退出")
+	}
+}
+
+func TestAutoEnterClickGuardScopedPassthrough(t *testing.T) {
+	oldBusy, oldContains, oldSet := autoEnterUserMouseBusyFn, autoEnterWallContainsPointFn, autoEnterSetWallClickThroughFn
+	t.Cleanup(func() {
+		autoEnterUserMouseBusyFn = oldBusy
+		autoEnterWallContainsPointFn = oldContains
+		autoEnterSetWallClickThroughFn = oldSet
+		wallPassMu.Lock()
+		wallPassN = 0
+		wallPassMu.Unlock()
+	})
+
+	var calls []bool
+	autoEnterSetWallClickThroughFn = func(on bool) {
+		calls = append(calls, on)
+	}
+
+	// 1. 监控墙未覆盖点击点：完全不切穿透
+	autoEnterUserMouseBusyFn = func() bool { return false }
+	autoEnterWallContainsPointFn = func(int, int) bool { return false }
+	proceed, restore := autoEnterClickGuard(100, 100)
+	if !proceed || restore != nil {
+		t.Fatalf("未遮挡时应直接放行且无需 restore，实际 proceed=%v restore=%v", proceed, restore != nil)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("未遮挡时不应触碰监控墙穿透，calls=%v", calls)
+	}
+
+	// 2. 用户正按着鼠标：礼让跳过且不切穿透
+	autoEnterUserMouseBusyFn = func() bool { return true }
+	autoEnterWallContainsPointFn = func(int, int) bool { return true }
+	proceed, restore = autoEnterClickGuard(100, 100)
+	if proceed || restore != nil {
+		t.Fatalf("用户按着鼠标时应礼让跳过，实际 proceed=%v restore=%v", proceed, restore != nil)
+	}
+	if len(calls) != 0 {
+		t.Fatalf("礼让时不该切穿透，calls=%v", calls)
+	}
+
+	// 3. 监控墙覆盖点击点：仅在点击周期内开启穿透，restore 后立即还原
+	autoEnterUserMouseBusyFn = func() bool { return false }
+	autoEnterWallContainsPointFn = func(int, int) bool { return true }
+	proceed, restore = autoEnterClickGuard(200, 300)
+	if !proceed || restore == nil {
+		t.Fatalf("遮挡时应放行并提供 restore，实际 proceed=%v restore=%v", proceed, restore != nil)
+	}
+	if len(calls) != 1 || !calls[0] {
+		t.Fatalf("遮挡时点击前应开启穿透，calls=%v", calls)
+	}
+	restore()
+	if len(calls) != 2 || calls[1] {
+		t.Fatalf("点击结束后 restore 应立即关闭穿透，calls=%v", calls)
+	}
+}
+
+func TestAutoEnterDockWaitGateAndActiveFlag(t *testing.T) {
+	oldAlive, oldTry, oldSettle, oldGateTimeout := autoEnterAliveFn, autoEnterTryClickFn, autoEnterSettleDelay, autoEnterDockGateTimeout
+	t.Cleanup(func() {
+		releaseAutoEnterBatch()
+		aeCoordinator.waitIdle(2 * time.Second)
+		autoEnterAliveFn, autoEnterTryClickFn, autoEnterSettleDelay, autoEnterDockGateTimeout = oldAlive, oldTry, oldSettle, oldGateTimeout
+		aeActiveCount.Store(0)
+		aeCooldownUntil.Store(0)
+		resetClickClaims()
+		resetAutoEnterSettled()
+	})
+
+	const pid uint32 = 14001
+	autoEnterSettleDelay = 0
+	autoEnterDockGateTimeout = 2 * time.Second
+	autoEnterAliveFn = func(p uint32) bool { return p == pid }
+	clickedCh := make(chan uint32, 1)
+	autoEnterTryClickFn = func(p uint32, _ time.Duration, _ playbtn.Logf) (bool, bool, bool, time.Duration) {
+		clickedCh <- p
+		return true, true, true, 0
+	}
+
+	armAutoEnterBatchEx(1, false, true)
+	if !isAutoEnterActive() {
+		t.Fatal("容器等待闸门挂起期间 isAutoEnterActive 必须为 true")
+	}
+	gen := aeBatchGen.Load()
+	go runAutoEnterWindow(autoEnterReq{pid: pid, name: "容器窗", batchGen: gen})
+
+	select {
+	case <-clickedCh:
+		t.Fatal("容器尚未完成首帧同步（闸门未放行），不应提前点击")
+	case <-time.After(120 * time.Millisecond):
+	}
+
+	releaseAutoEnterBatch()
+	select {
+	case got := <-clickedCh:
+		if got != pid {
+			t.Fatalf("点击了错误 PID: %d", got)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("闸门放行后应立即触发自动进入点击")
+	}
+	if !aeCoordinator.waitIdle(2 * time.Second) {
+		t.Fatal("协调器未在预期时间内排空")
+	}
+	if !isAutoEnterActive() {
+		t.Fatal("刚结束后的冷却期内 isAutoEnterActive 仍应保持 true")
 	}
 }

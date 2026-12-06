@@ -75,6 +75,7 @@ function menuOf(sectionKey: string, a: Account) {
                   <button @click="store.refreshCred(a.id); menuFor = ''">刷新凭证</button>
                   <button @click="demoUi.openQuality(a.id); menuFor = ''">游戏设置</button>
                   <button @click="demoUi.openRename(a.id); menuFor = ''">修改别名</button>
+                  <button @click="store.createAccountShortcut?.(a.id); menuFor = ''">发送到桌面</button>
                   <button class="del" @click="store.remove(a.id); menuFor = ''">删除账号</button>
                 </div>
               </template>

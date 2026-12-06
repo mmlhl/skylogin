@@ -81,6 +81,9 @@ type LaunchGroup struct {
 	// 自己的设置全部作废。
 	AutoEnterOff bool `json:"auto_enter_off,omitempty"`
 	NoAutoWall   bool `json:"no_auto_wall"` // 反向字段：缺省 = 自动开监控墙
+	// DockAutoWall 容器模式是否自动开监控墙（正向字段）：容器多开默认不拉起监控墙，
+	// 除非用户在启动组配置里显式开启。独立小窗/传统模式仍沿用 !NoAutoWall。
+	DockAutoWall bool `json:"dock_auto_wall,omitempty"`
 	SmallWindow  bool `json:"small_window,omitempty"`
 	GapSec       int  `json:"gap_sec,omitempty"`
 	// 窗口形态：free = 自由小窗（Compose 求解）／native = 跟随游戏／fullscreen = 全屏。
@@ -410,8 +413,9 @@ func saveGroupFromPayload(p web.GroupPayload) (string, error) {
 		DefFps:    p.DefFps,
 		DefDisp:   p.DefDisplay,
 		StopFirst: p.StopFirst,
-		// 前端是"自动开监控墙"，磁盘上是反向字段；自动进入总开关同理
+		// 前端是"自动开监控墙"，磁盘上是反向字段；容器模式默认关闭，仅在显式开启时记录 DockAutoWall
 		NoAutoWall:   !p.AutoWall,
+		DockAutoWall: p.AutoWall && normalizeContainerMode(p.ContainerMode, p.Docks) == "dock",
 		AutoEnterOff: p.AutoEnter != nil && !*p.AutoEnter,
 		SmallWindow:  p.SmallWindow,
 		GapSec:       p.GapSec,
@@ -528,7 +532,7 @@ func groupsView() []map[string]any {
 			"defFps":     g.DefFps,
 			"defDisplay": g.DefDisp,
 			"stopFirst":  g.StopFirst,
-			"autoWall":   !g.NoAutoWall,
+			"autoWall":   groupAutoWallEnabled(g),
 			// 自动进入总开关：磁盘上是反向字段，界面要正向
 			"autoEnter":   !g.AutoEnterOff,
 			"smallWindow": g.SmallWindow,

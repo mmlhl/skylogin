@@ -99,6 +99,8 @@ func main() {
 	dockW := flag.Int("dock-w", 1280, "容器窗口宽")
 	dockH := flag.Int("dock-h", 760, "容器窗口高")
 	dockData := flag.String("dock-data", "", "容器 WebView2 数据根目录")
+	launchAccountFlag := flag.String("launch-account", "", "启动后按配置启动指定账号（桌面快捷方式用）")
+	launchGroupFlag := flag.String("launch-group", "", "启动后按配置启动指定启动组（桌面快捷方式用）")
 	ctl := flag.String("ctl", "", "指令模式：对运行中的登录器发一条指令（ping/groups/launch/docks/dock-rect/preset/slot/side/weights/close/stop）就退出")
 	flag.Parse()
 
@@ -197,10 +199,20 @@ func main() {
 	// 所以界面进程启动时就提权，保证后面能启动游戏并送达票据。
 	win.RequireElevation()
 
-	// 只允许一个实例：重复双击时激活已有窗口，避免窗口叠在一起。
+	// 只允许一个实例：重复双击时激活已有窗口，若从桌面快捷方式带参拉起则转发给已运行实例。
 	if !win.TryAcquireSingleInstance("SkyloginSingletonWindow") {
+		if *launchAccountFlag != "" || *launchGroupFlag != "" {
+			if err := app.DispatchShortcutLaunch(*launchAccountFlag, *launchGroupFlag); err != nil {
+				win.FocusWindowByTitle(windowTitle)
+			}
+			return
+		}
 		win.FocusWindowByTitle(windowTitle)
 		return
+	}
+
+	if *launchAccountFlag != "" || *launchGroupFlag != "" {
+		app.SetStartupShortcut(*launchAccountFlag, *launchGroupFlag)
 	}
 
 	if err := app.RunUI(windowTitle); err != nil {

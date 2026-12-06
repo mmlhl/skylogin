@@ -847,6 +847,8 @@ let pristine = false;
 let lastCmdSeq = 0;
 /** 自动切主位进行中：applyWorkspace 期间不持久化 */
 let autoSwapping = false;
+const autoEnterActive = ref(false);
+let autoEnterCooldownUntil = 0;
 /** 最近一次轮询拿到的远端槽位，供 workspace 指令 reconcile 用 */
 let lastRemoteSlots: DockSlotItem[] = [];
 /** 容器拉伸后的预设重排防抖定时器 */
@@ -1777,6 +1779,11 @@ async function refreshRemoteState() {
     const data = await resp.json();
     if (!data?.ok || !data.dock) return;
     const d = data.dock;
+    const nextAE = Boolean(d.autoEnterActive);
+    if (autoEnterActive.value && !nextAE) {
+      autoEnterCooldownUntil = Date.now() + 1800;
+    }
+    autoEnterActive.value = nextAE;
     otherDocks.value = Array.isArray(d.otherDocks) ? d.otherDocks : [];
     isOrigin.value = d.isOrigin !== false;
     originDockId.value = d.originDockId || "";
@@ -1965,8 +1972,10 @@ onMounted(async () => {
       return;
     }
     // 自动切主位只认用户真的点了这个游戏窗口（byUser = false：启动期登录器自动
-    // 进入的提前台、客户端自己冒出来）。缺省当 true，兼容只带 pid 的调用。
+    // 进入的提前台、客户端自己冒出来）。自动进入活跃及冷却期内一律抑制换位，
+    // 防止容器窗口来回切换导致漏点或位置偏移。
     if (byUser === false) return;
+    if (autoEnterActive.value || Date.now() < autoEnterCooldownUntil) return;
     if (ws.value.autoSwap && ws.value.centerSlots[0]?.pid !== pid) {
       // 自动切主位：只存内存，不写回启动组（persist = false）
       // applyWorkspace 在首个 await 前同步调 persistLayout，这里的标志位覆盖到它即可

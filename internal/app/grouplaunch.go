@@ -371,6 +371,16 @@ func groupDockEnabled(g LaunchGroup) bool {
 	return groupFreeEnabled(g) && g.ContainerMode == "dock" && len(g.Docks) > 0
 }
 
+// groupAutoWallEnabled 返回该启动组是否自动拉起原生监控墙。
+// 容器模式默认不拉起（除非用户显式保存了 dock_auto_wall=true）；
+// 独立小窗与传统模式沿用反向字段 !NoAutoWall（默认拉起）。
+func groupAutoWallEnabled(g LaunchGroup) bool {
+	if groupDockEnabled(g) {
+		return g.DockAutoWall
+	}
+	return !g.NoAutoWall
+}
+
 // freeFrameInsets 求解时按容器框的真实边距预留外框。
 //
 // 必须与 internal/win/frame.go 的 frameBorderPx / frameTitlePx（6 / 34）一致：
@@ -778,8 +788,9 @@ func launchGroup(id string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// 启动组也是多开：自动进入要等各自窗口就位后立即开始，并尊重组的开墙开关
-	armAutoEnterBatchWithWall(len(plan.picked), !g.NoAutoWall)
+	// 启动组也是多开：自动进入要等各自窗口就位后立即开始，并尊重组的开墙开关；
+	// 容器模式需等 WebView2 容器首帧槽位同步完成后再放行自动进入，避免抢焦点/挪位置导致漏点。
+	armAutoEnterBatchEx(len(plan.picked), groupAutoWallEnabled(g), groupDockEnabled(g))
 	started, launchErr := executeGroupBatch(plan, groupBatchOps{
 		precheck: func(a []Account) ([]Account, []string, []string, int) {
 			return precheckGroupAccounts(a, byKey, dev)
@@ -1074,6 +1085,8 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 		for _, c := range byKey {
 			batch = append(batch, c.PID)
 		}
+		wantWall := groupAutoWallEnabled(g)
+		dockModeCfg := groupDockEnabled(g)
 		var wallOnce sync.Once
 		var wallOpened atomic.Bool
 		var wallWg sync.WaitGroup
@@ -1085,11 +1098,13 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 					defer wallWg.Done()
 					hostMu.Lock()
 					defer hostMu.Unlock()
-					if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
+					if shouldAutoOpenGroupWall(!wantWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
 						groupAutoOpenWallFn()
 					}
 				}()
-				releaseAutoEnterBatch()
+				if !dockModeCfg {
+					releaseAutoEnterBatch()
+				}
 			})
 		}
 		// 兜底开墙：若前面没有窗口触发提前开墙，收尾时仍按组配置与世代校验补开一次。
@@ -1098,12 +1113,9 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 			if wallOpened.Load() || groupLaunchGeneration.Load() != generation {
 				return
 			}
-			if groupFreeEnabled(g) && g.WindowMode == "dock" {
-				return
-			}
 			hostMu.Lock()
 			defer hostMu.Unlock()
-			if shouldAutoOpenGroupWall(g.NoAutoWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
+			if shouldAutoOpenGroupWall(!wantWall, generation, groupLaunchGeneration.Load(), batch, groupAliveFn) {
 				groupAutoOpenWallFn()
 			}
 		}()
@@ -1176,17 +1188,12 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 		}
 		var moved int
 		if free {
-			onFirstFree := openEarlyWall
-			if len(freeLayout.docks) > 0 {
-				// WebView2 单页容器模式本身即统一监控与操作舞台，不再自动拉起独立原生监控墙。
-				onFirstFree = nil
-			}
 			moved = arrangeFreeWindows(freeArrangeInput{
 				cells:      cells,
 				rects:      rects,
 				primary:    freeLayout.primaryPIDs(byKey),
 				autoSwap:   freeLayout.autoSwap,
-				onFirst:    onFirstFree,
+				onFirst:    openEarlyWall,
 				current:    func() bool { return groupLaunchGeneration.Load() == generation },
 				docks:      freeLayout.docks,
 				cellsByKey: byKey,
@@ -1210,6 +1217,11 @@ func arrangeGroupWhenReady(g LaunchGroup, plan groupLaunchPlan, started []Accoun
 			return
 		}
 		dockMode := free && len(freeLayout.docks) > 0
+		if dockMode {
+			// 等待 WebView2 容器首次同步槽位，再留一小段窗口给异步 SetWindowPos 落稳，之后由 defer releaseAutoEnterBatch 放行点击。
+			waitWebDocksFirstSync(4 * time.Second)
+			time.Sleep(250 * time.Millisecond)
+		}
 		// 多容器模式下层级由容器壳管：容器窗和它的子窗格必须紧贴在一起，
 		// 再按账号层级重排会把游戏窗推到别的容器上面。
 		if !dockMode {

@@ -1788,3 +1788,38 @@ func setWindowClickThrough(h uintptr, on bool) {
 	procSetWindowPos.Call(h, 0, 0, 0, 0, 0,
 		swpNoMove|swpNoSize|swpNoZOrder|swpNoActivate|swpFrameChanged)
 }
+
+// WallContainsPoint 判断屏幕物理坐标 (x, y) 是否落在可见的监控墙窗口矩形内。
+func WallContainsPoint(x, y int) bool {
+	h := hwndOfWall()
+	if h == 0 {
+		return false
+	}
+	if vis, _, _ := procIsWindowVisible.Call(h); vis == 0 {
+		return false
+	}
+	if isIconic(h) {
+		return false
+	}
+	px, ok := enterPhysicalPixels()
+	if ok {
+		defer px.restore()
+	}
+	rc, ok := getWindowRect(h)
+	if !ok {
+		return false
+	}
+	return int32(x) >= rc.left && int32(x) < rc.right && int32(y) >= rc.top && int32(y) < rc.bottom
+}
+
+// UserMouseButtonsDown 判断用户此刻是否按着鼠标左键或右键（正在点击或拖动）。
+func UserMouseButtonsDown() bool {
+	const vkRButton = 0x02
+	if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8000 != 0 {
+		return true
+	}
+	if k, _, _ := procGetAsyncKeyState.Call(vkRButton); k&0x8000 != 0 {
+		return true
+	}
+	return false
+}
