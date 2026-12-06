@@ -291,6 +291,10 @@ func launchWebDockRecord(rec WebDockRecord) {
 	if h < 320 {
 		h = 760
 	}
+	// 记下登记里的那一份：子进程退出时靠「它还在不在」分辨是不是绕过接口关的容器。
+	dockHubMu.RLock()
+	live := dockRecords[rec.ID]
+	dockHubMu.RUnlock()
 	if err := webDockLaunchFn(win.WebDockProcessOpts{
 		DockID:   rec.ID,
 		URL:      u,
@@ -300,8 +304,50 @@ func launchWebDockRecord(rec WebDockRecord) {
 		W:        w,
 		H:        h,
 		DataRoot: dataDir(),
+		OnExit:   func() { onWebDockProcessGone(live) },
 	}); err != nil {
 		logf("WebView2 容器[%s] 拉起失败: %v", rec.ID, err)
+	}
+}
+
+// onWebDockProcessGone 容器子进程退出了，而它的登记记录还在。
+//
+// 走接口关容器（页面 ✕、系统关闭转过来的请求）都是先删记录再结束进程，所以「进程没了、
+// 记录还在」只可能是绕过接口的关闭：任务栏「结束任务」、任务管理器结束进程、宿主崩溃。
+// 一律按「关容器连带关游戏」收尾——容器没了以后，里面的游戏只是一排无边框小窗。
+//
+// 两种情况不算：登记已经被删或换成了新一轮的记录（指针对不上）；页面一次槽位都没同步过
+// 就退出的（容器窗口没建起来就退了，见 resetWebDockFirstSync）。
+func onWebDockProcessGone(rec *WebDockRecord) {
+	if rec == nil {
+		return
+	}
+	dockSyncMu.Lock()
+	neverSynced := dockPendingSync[rec.ID]
+	dockSyncMu.Unlock()
+
+	dockHubMu.Lock()
+	cur, ok := dockRecords[rec.ID]
+	if !ok || cur != rec || neverSynced {
+		dockHubMu.Unlock()
+		return
+	}
+	pids := make([]uint32, 0, len(cur.Slots))
+	for _, sl := range cur.Slots {
+		if sl.PID != 0 {
+			pids = append(pids, sl.PID)
+		}
+	}
+	name := cur.Name
+	delete(dockRecords, rec.ID)
+	dockHubMu.Unlock()
+
+	if len(pids) == 0 {
+		return
+	}
+	logf("容器「%s」的窗口已被关闭，已一并停止其中的 %d 个游戏", name, len(pids))
+	for _, pid := range pids {
+		go webDockStopPIDFn(pid)
 	}
 }
 
@@ -1127,18 +1173,24 @@ func CloseWebDockContainer(dockID string, stopGames bool) error {
 	dockHubMu.Lock()
 	rec, ok := dockRecords[dockID]
 	var pids []uint32
+	name := ""
 	if ok {
+		name = rec.Name
 		for _, sl := range rec.Slots {
 			if sl.PID != 0 {
 				pids = append(pids, sl.PID)
 			}
 		}
+		// 先删登记再结束进程：onWebDockProcessGone 靠「登记还在」识别绕过接口的关闭。
 		delete(dockRecords, dockID)
 	}
 	dockHubMu.Unlock()
 
 	webDockStopFn(dockID)
 	if stopGames {
+		if len(pids) > 0 {
+			logf("容器「%s」已关闭，已一并停止其中的 %d 个游戏", name, len(pids))
+		}
 		for _, pid := range pids {
 			go webDockStopPIDFn(pid)
 		}
@@ -1148,8 +1200,10 @@ func CloseWebDockContainer(dockID string, stopGames bool) error {
 
 // DropAllWebDocks 关闭所有 WebView2 容器子进程并清空注册表。
 func DropAllWebDocks() {
-	webDockStopAllFn()
+	// 先清登记再结束进程：反过来的话，进程退出时登记还在，会被 onWebDockProcessGone
+	// 当成用户关了容器——重新编排（SetWebDocks）和「全部停止」都会走到这里。
 	dockHubMu.Lock()
 	dockRecords = map[string]*WebDockRecord{}
 	dockHubMu.Unlock()
+	webDockStopAllFn()
 }

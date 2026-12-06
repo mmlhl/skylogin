@@ -5,10 +5,14 @@ package win
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -273,6 +277,10 @@ const (
 	dockMinWinH = 320
 )
 
+// dockCloseAPITimeout 系统关闭容器时等登录器应答的上限。登录器活着时这一下几十毫秒
+// （处理请求时会直接结束本进程）；等不到就按「登录器已经不在」处理。
+const dockCloseAPITimeout = 3 * time.Second
+
 type dockHostRuntime struct {
 	mu              sync.Mutex
 	hwnd            uintptr
@@ -289,12 +297,57 @@ type dockHostRuntime struct {
 	lastWinY        int32
 	lastWinW        int32
 	lastWinH        int32
+
+	// dockID / closeAPI 建窗前写死、之后只读：系统关闭（WM_CLOSE）时要请登录器按
+	// 「关容器连带关游戏」收尾，见 requestBackendClose。
+	dockID   string
+	closeAPI string
+	// closeRequested 已经为关闭容器通知过登录器：此后再来的 WM_CLOSE 直接走默认处理。
+	closeRequested atomic.Bool
 }
 
 var (
 	activeDockHostMu sync.Mutex
 	activeDockHost   *dockHostRuntime
 )
+
+// dockCloseEndpoint 从容器页地址推出登录器的「关闭容器」接口。
+// 页面地址形如 http://127.0.0.1:63009/?mode=dock&dockId=…；推不出来返回空串。
+func dockCloseEndpoint(pageURL string) string {
+	u, err := url.Parse(pageURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: "/api/dock/close-container"}).String()
+}
+
+// dockCloseBody 「关闭容器并连带关游戏」的请求体。
+func dockCloseBody(dockID string) string {
+	return `{"dockId":` + strconv.Quote(dockID) + `,"stopGames":true}`
+}
+
+// requestBackendClose 系统关闭容器（任务栏「关闭窗口」/ 缩略图 ✕ / Alt+F4）时，请登录器
+// 按「关容器连带关游戏」收尾——和页面 ✕ 同一条路。不能直接销毁窗口：游戏窗是独立的
+// 顶层窗口，容器没了它们只会留在原地。
+//
+// 登录器处理这个请求时会直接结束本进程。走到后面说明本进程还活着：请求没送到（登录器
+// 已经没了）或者登记已不在，补一条 WM_CLOSE 完成关闭（closeRequested 已置位，这次直接
+// 走默认处理），不留一个关不掉的窗口。
+func (rt *dockHostRuntime) requestBackendClose() {
+	rt.mu.Lock()
+	hwnd := rt.hwnd
+	rt.mu.Unlock()
+	if rt.closeAPI != "" {
+		client := &http.Client{Timeout: dockCloseAPITimeout}
+		if resp, err := client.Post(rt.closeAPI, "application/json", strings.NewReader(dockCloseBody(rt.dockID))); err == nil {
+			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+			resp.Body.Close()
+		}
+	}
+	if hwnd != 0 {
+		procPostMessageW.Call(hwnd, wmClose, 0, 0)
+	}
+}
 
 func rectDriftExceeds(actual, target windowRect, tol int32) bool {
 	return abs32(actual.left-target.left) > tol ||
@@ -1190,6 +1243,15 @@ var dockHostSubclassCb = syscall.NewCallback(func(hwnd, msg, wparam, lparam, idS
 			}
 		case wmDestroyMsg:
 			rt.releaseAllTracked()
+		case wmClose:
+			// 页面 ✕ 已经通知过登录器（closeRequested 已置位），这里直接放行。其余来源
+			// ——任务栏「关闭窗口」/ 缩略图 ✕ / Alt+F4——先请登录器连带关游戏再关：
+			// 默认处理只是销毁容器窗口，里面的游戏会原样留下。
+			if !rt.closeRequested.CompareAndSwap(false, true) {
+				break
+			}
+			go rt.requestBackendClose()
+			return 0
 		}
 	}
 	r, _, _ := procDefSubclassProc.Call(hwnd, msg, wparam, lparam)
@@ -1296,7 +1358,9 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 	}
 
 	rt := &dockHostRuntime{
-		byHwnd: map[uintptr]int{},
+		byHwnd:   map[uintptr]int{},
+		dockID:   opts.DockID,
+		closeAPI: dockCloseEndpoint(opts.URL),
 	}
 	activeDockHostMu.Lock()
 	activeDockHost = rt
@@ -1447,6 +1511,9 @@ func OpenDockWebView(opts DockWebViewOptions) error {
 				procShowWindow.Call(hwnd, swMaximize)
 			}
 		case "close":
+			// 页面点 ✕：它已经先调过 /api/dock/close-container（连带关游戏），
+			// 这条 WM_CLOSE 只负责把窗口关掉，不要再绕一次登录器。
+			rt.closeRequested.Store(true)
 			rt.releaseAllTracked()
 			procPostMessageW.Call(hwnd, wmClose, 0, 0)
 		}

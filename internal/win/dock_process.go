@@ -19,6 +19,8 @@ type WebDockProcessOpts struct {
 	X, Y     int
 	W, H     int
 	DataRoot string
+	// OnExit 子进程退出后的回调：不管怎么退的都会调（包括被 StopWebDockProcess 结束）。
+	OnExit func()
 }
 
 var (
@@ -72,14 +74,17 @@ func LaunchWebDockProcess(opts WebDockProcessOpts) error {
 	dockProcesses[opts.DockID] = cmd
 	dockProcMu.Unlock()
 
-	go func(id string, c *exec.Cmd) {
+	go func(id string, c *exec.Cmd, onExit func()) {
 		_ = c.Wait()
 		dockProcMu.Lock()
 		if dockProcesses[id] == c {
 			delete(dockProcesses, id)
 		}
 		dockProcMu.Unlock()
-	}(opts.DockID, cmd)
+		if onExit != nil {
+			onExit()
+		}
+	}(opts.DockID, cmd, opts.OnExit)
 
 	return nil
 }
