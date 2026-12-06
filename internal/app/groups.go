@@ -347,9 +347,6 @@ func normalizeDocks(in []win.DockContainerConfig) []win.DockContainerConfig {
 		d.AuxAspect = normalizeAuxAspect(d.AuxAspect)
 		d.PrimaryKeys = normalizeComposeKeys(d.PrimaryKeys)
 		d.AccountKeys = normalizeComposeKeys(d.AccountKeys)
-		if len(d.AccountKeys) == 0 {
-			continue // 没有成员的容器摆出来只是一块空壳
-		}
 		out = append(out, d)
 	}
 	if len(out) == 0 {

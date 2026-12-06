@@ -243,3 +243,17 @@ vivo 的静默续期（`refreshVivoCredential`）失败仍会标过期。那条�
 **关对话框必须调 `/api/channel/login/cancel`**：扫码最长阻塞 5 分钟，
 不取消的话 `tracker.begin` 一直拦着，用户再点就是"没反应"。
 轮询用 `PollCtx` / `PollQQCtx`，取消能立刻断开长轮询。
+
+## WebView2 自由小窗容器与规则树架构（2026-12 更新）
+
+- **单源求解引擎（`web/src/dock/ruleTree.ts` + `RuleTreeEditor.vue`）**：
+  - `LaunchGroups.vue`、`LayoutEditorModal.vue` 与运行时容器页 `DockContainerApp.vue` 共用 `solveRuleTree` 求解器（`Row` / `Column` / `Zone` 树，支持 `minSlots~maxSlots`、拉伸模型 `fit/fill/lock`、`autoStretch` / 虚线留位及 JSON 导出导入）。
+- **多屏记忆与缺屏回退（`internal/win/compose.go` + `internal/web/server.go`）**：
+  - `/api/state` 下发已连接显示器工作区列表 `monitors`；`LayoutEditorModal.vue` 支持总览 / 单屏沉浸编辑 / `+ 预设副屏`，且严格限制容器不可拖出屏幕；实机启动时 `clampDockToConnectedMonitors` 自动将已拔除副屏的容器回落到主屏。
+- **任务栏隐藏与标题同步（`internal/win/taskbar.go` + `taskbar_worker.go` + `dock_webview.go`）**：
+  - 独立 STA COM 线程调用 `ITaskbarList::DeleteTab` / `AddTab`（兼容 `HrInit` 返回 `E_NOTIMPL`），游戏吸附进容器后隐藏其任务栏图标，脱离/关闭或宿主退出时恢复；`__dockSetTitle` 同步系统标题栏与任务栏名称。
+- **冻结缩略图 144Hz 实时跟随缩放（`internal/win/dock_snapshot.go` + `dock_webview.go`）**：
+  - 按下容器边缘或分隔条时，`beginLiveResize` 单次并发抓取可见槽位 480px JPEG Data URL（`PrintWindow(PW_RENDERFULLCONTENT)`，全黑回退 `BitBlt`）下发 `__dockSetSnapshots` 并临时停放真窗，松手后 `syncSlots` 贴回目标矩形。
+- **容器运行时接口（`internal/app/dock_hub.go` + `DockContainerApp.vue`）**：
+  - 默认游玩模式（仅显示账号名 + `✕`）与编辑模式切换；`POST /api/dock/rename` 原地改名、`POST /api/dock/save`（`single` / `group`）多容器保存确认、`isOrigin`/`createdSeq` 稳定排序防合并下拉框跳动。
+  - 离线 Mock 调试入口：`http://127.0.0.1:5173/?mock=1`（主界面与启动组/精细编辑）与 `http://127.0.0.1:5173/?mode=dock&mock=1`（容器页）。

@@ -269,6 +269,8 @@ export interface AppState {
   tags?: { name: string; count: number }[];
   /** 启动组（可重复执行的启动配方） */
   groups?: GroupView[];
+  /** 当前已连接显示器工作区列表（主屏在前） */
+  monitors?: { x: number; y: number; w: number; h: number }[];
   game: string;
   login: LoginState;
   scan: ScanState;

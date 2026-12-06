@@ -231,6 +231,9 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     get groups() {
       return st.groups;
     },
+    get monitors() {
+      return state.monitors ?? [];
+    },
     get current() {
       return st.accounts.find((a) => a.current);
     },

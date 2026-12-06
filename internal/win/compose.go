@@ -11,6 +11,7 @@ package win
 // 分别取整，因此取整后依然严丝合缝，不会重叠也不会越出工作区。
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"regexp"
@@ -58,8 +59,25 @@ type DockContainerConfig struct {
 	Preset string `json:"preset,omitempty"`
 	// LayoutJSON 容器页记住的槽位排列（超过 64KB 或不是 JSON 对象会被规整掉），
 	// 拉起容器时带过去，让容器页首帧能恢复记住的排列。
-	LayoutJSON  string   `json:"layout_json,omitempty"`
+	LayoutJSON  string   `json:"layoutJson,omitempty"`
 	AccountKeys []string `json:"accountKeys"`
+}
+
+// UnmarshalJSON 同时兼容前端 camelCase 的 layoutJson 与历史磁盘数据的 layout_json。
+func (d *DockContainerConfig) UnmarshalJSON(data []byte) error {
+	type alias DockContainerConfig
+	var aux struct {
+		alias
+		LegacyLayoutJSON string `json:"layout_json"`
+	}
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*d = DockContainerConfig(aux.alias)
+	if d.LayoutJSON == "" && aux.LegacyLayoutJSON != "" {
+		d.LayoutJSON = aux.LegacyLayoutJSON
+	}
+	return nil
 }
 
 // SolvedWindowRect 求解出的单个窗口矩形：客户区 + 含边框的外框
@@ -1280,9 +1298,79 @@ func monitorRect(monitor string, monitors []ComposeRect) ComposeRect {
 	return ComposeRect{X: 0, Y: 0, W: 1920, H: 1040}
 }
 
+// clampDockToConnectedMonitors 将容器外框夹紧到当前已连接的显示器工作区内；
+// 若容器保存时所在的副屏已拔掉（中心未落在任何已连接屏内，且无明显交集），则自动回退到主屏。
+// 注意：仅修正运行时外框，不修改磁盘上保存的原始坐标配置。
+func clampDockToConnectedMonitors(rect ComposeRect, monitors []ComposeRect, fallbackIdx int) ComposeRect {
+	if len(monitors) == 0 {
+		return rect
+	}
+	w := rect.W
+	h := rect.H
+	if w <= 0 {
+		w = 960
+	}
+	if h <= 0 {
+		h = 640
+	}
+	cx := rect.X + w/2
+	cy := rect.Y + h/2
+
+	matched := -1
+	for i, m := range monitors {
+		if cx >= m.X && cx < m.X+m.W && cy >= m.Y && cy < m.Y+m.H {
+			matched = i
+			break
+		}
+	}
+	if matched < 0 {
+		minOverlapW := w / 2
+		if minOverlapW > 120 {
+			minOverlapW = 120
+		}
+		minOverlapH := h / 2
+		if minOverlapH > 80 {
+			minOverlapH = 80
+		}
+		for i, m := range monitors {
+			ox := min(rect.X+w, m.X+m.W) - max(rect.X, m.X)
+			oy := min(rect.Y+h, m.Y+m.H) - max(rect.Y, m.Y)
+			if ox >= minOverlapW && oy >= minOverlapH {
+				matched = i
+				break
+			}
+		}
+	}
+
+	if matched >= 0 {
+		m := monitors[matched]
+		if w > m.W {
+			w = m.W
+		}
+		if h > m.H {
+			h = m.H
+		}
+		x := max(m.X, min(rect.X, m.X+m.W-w))
+		y := max(m.Y, min(rect.Y, m.Y+m.H-h))
+		return ComposeRect{X: x, Y: y, W: w, H: h}
+	}
+
+	primary := monitors[0]
+	if w > primary.W {
+		w = primary.W
+	}
+	if h > primary.H {
+		h = primary.H
+	}
+	offset := (fallbackIdx % 5) * 36
+	x := max(primary.X, min(primary.X+offset, primary.X+primary.W-w))
+	y := max(primary.Y, min(primary.Y+offset, primary.Y+primary.H-h))
+	return ComposeRect{X: x, Y: y, W: w, H: h}
+}
+
 // SolveDocksLayout 多容器求解：每个容器预留顶栏 34px、内边距 8px，
 // 在各自 contentRect 里独立求解分配给它的账号。
-// 外框规则：dock 自带宽高则原样尊重（前端传来的已是虚拟坐标）；
+// 外框规则：dock 自带宽高则原样尊重（并按当前已连接屏幕兜底防越界）；
 // 宽高缺失时按 monitor 填对应显示器的完整工作区。
 func SolveDocksLayout(docks []DockContainerConfig, accounts []ComposeAccount, monitors []ComposeRect) []SolvedDock {
 	byKey := map[string]ComposeAccount{}
@@ -1290,6 +1378,7 @@ func SolveDocksLayout(docks []DockContainerConfig, accounts []ComposeAccount, mo
 		byKey[a.AccountKey] = a
 	}
 	out := make([]SolvedDock, 0, len(docks))
+	fallbackIdx := 0
 	for _, dock := range docks {
 		pad := 8
 		topBar := 34
@@ -1297,7 +1386,11 @@ func SolveDocksLayout(docks []DockContainerConfig, accounts []ComposeAccount, mo
 		if dock.W <= 0 || dock.H <= 0 {
 			outerRect = monitorRect(dock.Monitor, monitors)
 		} else {
-			outerRect = ComposeRect{X: dock.X, Y: dock.Y, W: dock.W, H: dock.H}
+			rawRect := ComposeRect{X: dock.X, Y: dock.Y, W: dock.W, H: dock.H}
+			outerRect = clampDockToConnectedMonitors(rawRect, monitors, fallbackIdx)
+			if outerRect.X != rawRect.X || outerRect.Y != rawRect.Y {
+				fallbackIdx++
+			}
 		}
 		contentRect := ComposeRect{
 			X: outerRect.X + pad,

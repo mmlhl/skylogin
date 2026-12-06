@@ -263,6 +263,7 @@ func RunUI(title string) error {
 		Tags:            allTagsView,
 		Reorder:         reorderAccounts,
 		Groups:          groupsView,
+		Monitors:        win.MonitorWorkAreas,
 		SaveGroup:       saveGroupFromPayload,
 		DeleteGroup:     deleteGroup,
 		LaunchGroup:     launchGroup,
@@ -340,6 +341,8 @@ func RunUI(title string) error {
 			return GetWebDockState(dockID)
 		},
 		DockSaveLayout:     SaveWebDockLayout,
+		DockSaveScope:      SaveWebDockScope,
+		DockRename:         RenameWebDock,
 		DockSetPreset:      SetWebDockPreset,
 		DockSetAutoSwap:    SetWebDockAutoSwap,
 		DockSaveSlots:      SaveWebDockSlots,

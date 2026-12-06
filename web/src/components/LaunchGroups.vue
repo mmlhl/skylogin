@@ -27,6 +27,8 @@ import {
   Star,
   Box,
   Sparkles,
+  Layers,
+  SlidersHorizontal,
 } from "lucide-vue-next";
 import type {
   Account,
@@ -63,6 +65,34 @@ import {
   workspaceRects,
   type PresetId,
 } from "../dock/presetLayout";
+import {
+  SIDE_LABEL,
+  addSidebar,
+  buildInitialWorkspace,
+  removeSidebar,
+  setZoneVacancyMode,
+  type DockSide,
+  type DockSlotItem,
+  type DockVacancyMode,
+  type DockWorkspaceState,
+  type DockZoneId,
+} from "../dock/dockState";
+import {
+  applyWidgetComposition,
+  recommendWidgetCompositions,
+  solveWidgetWorkspaceRects,
+  suggestContainerSplit,
+  type SolvedWidgetWorkspace,
+  type WidgetComposition,
+} from "../dock/widgetBlocks";
+import {
+  loadSavedRuleTemplates,
+  recommendRuleTrees,
+  solveRuleTree,
+  workspaceToRuleTree,
+  type RuleTreeTemplate,
+  type SolvedRuleTree,
+} from "../dock/ruleTree";
 import { migrateTemplateToPreset } from "./presetMigration";
 import LayoutMiniThumb from "./LayoutMiniThumb.vue";
 import ComposeCodeDrawer from "./ComposeCodeDrawer.vue";
@@ -108,6 +138,8 @@ const customTemplates = ref<ComposeTemplate[]>(loadCustomTemplates());
 const showCodeDrawer = ref(false);
 const showEditorModal = ref(false);
 const activeDockId = ref("");
+const showSmartSplit = ref(false);
+const showBlockAttrs = ref(false);
 
 /** 内置模板兜底（custom 预设下没有任何模板/DSL 时的 Compose 回退） */
 const FALLBACK_TPL = BUILTIN_TEMPLATES[0];
@@ -1194,6 +1226,271 @@ const dockViewport = computed(() => {
   return { x: minX, y: minY, w: Math.max(1, maxX - minX), h: Math.max(1, maxY - minY) };
 });
 
+function buildDockWorkspaceFor(d: DockContainerConfig): DockWorkspaceState {
+  const keys = (d.accountKeys ?? []).filter((k) =>
+    dockAccounts.value.some((a) => a.accountKey === k),
+  );
+  const pk = d.primaryKeys ?? [];
+  const items: DockSlotItem[] = keys.map((k, idx) => ({
+    pid: idx + 1,
+    hwnd: idx + 1,
+    accountKey: k,
+    label: accOf(k)?.name || k,
+    isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+    alive: true,
+  }));
+  if (d.layoutJson) {
+    try {
+      const parsed = JSON.parse(d.layoutJson) as DockWorkspaceState;
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.centerSlots)) {
+        return parsed;
+      }
+    } catch {
+      // 回退默认推荐结构
+    }
+  }
+  const tpl = normalizePresetId(d.preset);
+  return buildInitialWorkspace(tpl, items, d.id, d.name, Boolean(d.autoSwapFocus));
+}
+
+const currentDockWorkspace = computed<DockWorkspaceState | null>(() => {
+  if (!currentDock.value) return null;
+  return buildDockWorkspaceFor(currentDock.value);
+});
+
+const dockRecommendations = computed<WidgetComposition[]>(() => {
+  const d = currentDock.value;
+  if (!d) return [];
+  const cnt = Math.max(1, d.accountKeys?.length ?? 0);
+  const aw = Math.max(480, (d.w || freeWorkArea.value.w) - 2);
+  const ah = Math.max(320, (d.h || freeWorkArea.value.h) - 36);
+  return recommendWidgetCompositions(cnt, aw, ah);
+});
+
+const savedRuleTemplates = ref<RuleTreeTemplate[]>(loadSavedRuleTemplates());
+function refreshSavedRuleTemplates() {
+  savedRuleTemplates.value = loadSavedRuleTemplates();
+}
+
+const dockRuleRecommendations = computed<RuleTreeTemplate[]>(() => {
+  const d = currentDock.value;
+  if (!d) return [];
+  const cnt = Math.max(1, d.accountKeys?.length ?? 0);
+  const aw = Math.max(480, (d.w || freeWorkArea.value.w) - 2);
+  const ah = Math.max(320, (d.h || freeWorkArea.value.h) - 36);
+  return recommendRuleTrees(cnt, aw, ah);
+});
+
+const showOccupiedAccounts = ref(false);
+
+const currentDockAssignedSlots = computed(() => {
+  const keys = currentDock.value?.accountKeys ?? [];
+  return keys
+    .map((k) => windows.value.find((s) => s.accountKey === k))
+    .filter((s): s is LaunchSlot => Boolean(s));
+});
+
+const unassignedDockSlots = computed(() =>
+  windows.value.filter((s) => !dockIdOfSlot(s.accountKey)),
+);
+
+const otherDockOccupiedSlots = computed(() => {
+  const curId = currentDock.value?.id;
+  return windows.value
+    .map((s) => {
+      const ownerId = dockIdOfSlot(s.accountKey);
+      if (!ownerId || ownerId === curId) return null;
+      const ownerName = draft.value?.docks?.find((d) => d.id === ownerId)?.name || "其他容器";
+      return { slot: s, ownerName };
+    })
+    .filter((x): x is { slot: LaunchSlot; ownerName: string } => Boolean(x));
+});
+
+const unassignedAccountKeys = computed<string[]>(() =>
+  unassignedDockSlots.value.map((s) => s.accountKey),
+);
+
+function toggleSlotInCurrentDock(accKey: string) {
+  if (!currentDock.value) return;
+  const list = [...(currentDock.value.accountKeys ?? [])];
+  const idx = list.indexOf(accKey);
+  if (idx >= 0) {
+    list.splice(idx, 1);
+  } else {
+    for (const d of draft.value?.docks ?? []) {
+      if (d.id !== currentDock.value.id) {
+        d.accountKeys = (d.accountKeys ?? []).filter((k) => k !== accKey);
+      }
+    }
+    list.push(accKey);
+  }
+  currentDock.value.accountKeys = list;
+}
+
+function fillUnassignedIntoCurrentDock() {
+  if (!currentDock.value || !unassignedAccountKeys.value.length) return;
+  currentDock.value.accountKeys = [
+    ...(currentDock.value.accountKeys ?? []),
+    ...unassignedAccountKeys.value,
+  ];
+}
+
+function applyDockRuleTemplate(tpl: RuleTreeTemplate) {
+  if (!currentDock.value || !currentDockWorkspace.value) return;
+  updateCurrentDockWorkspace({
+    ...currentDockWorkspace.value,
+    ruleTree: JSON.parse(JSON.stringify(tpl.root)),
+  });
+}
+
+const dockRuleSolvedById = computed<Record<string, SolvedRuleTree>>(() => {
+  const out: Record<string, SolvedRuleTree> = {};
+  for (const d of draft.value?.docks ?? []) {
+    const ws = buildDockWorkspaceFor(d);
+    const tree = workspaceToRuleTree(ws);
+    const keys = (d.accountKeys ?? []).filter((k) =>
+      dockAccounts.value.some((a) => a.accountKey === k),
+    );
+    const pk = d.primaryKeys ?? [];
+    const items: DockSlotItem[] = keys.map((k, idx) => ({
+      pid: idx + 1,
+      hwnd: idx + 1,
+      accountKey: k,
+      label: accOf(k)?.name || k,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+      alive: true,
+    }));
+    const aw = Math.max(200, (d.w || freeWorkArea.value.w) - 2);
+    const ah = Math.max(150, (d.h || freeWorkArea.value.h) - 36);
+    out[d.id] = solveRuleTree(tree, items, aw, ah, { slotBarH: 0, gap: 3 });
+  }
+  return out;
+});
+
+const dockEmptySlotsById = computed<Record<string, SolvedWidgetWorkspace>>(() => {
+  const out: Record<string, SolvedWidgetWorkspace> = {};
+  for (const d of draft.value?.docks ?? []) {
+    if (!d.layoutJson) continue;
+    const ws = buildDockWorkspaceFor(d);
+    const aw = Math.max(200, (d.w || freeWorkArea.value.w) - 2);
+    const ah = Math.max(150, (d.h || freeWorkArea.value.h) - 36);
+    out[d.id] = solveWidgetWorkspaceRects(ws, aw, ah, DOCK_CHROME);
+  }
+  return out;
+});
+
+function updateCurrentDockWorkspace(ws: DockWorkspaceState) {
+  if (!currentDock.value) return;
+  currentDock.value.preset = "custom";
+  currentDock.value.layoutJson = JSON.stringify(ws);
+}
+
+function applyDockComposition(comp: WidgetComposition) {
+  if (!currentDock.value || !currentDockWorkspace.value) return;
+  const d = currentDock.value;
+  const keys = (d.accountKeys ?? []).filter((k) =>
+    dockAccounts.value.some((a) => a.accountKey === k),
+  );
+  const pk = d.primaryKeys ?? [];
+  const items: DockSlotItem[] = keys.map((k, idx) => ({
+    pid: idx + 1,
+    hwnd: idx + 1,
+    accountKey: k,
+    label: accOf(k)?.name || k,
+    isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+    alive: true,
+  }));
+  const next = applyWidgetComposition(currentDockWorkspace.value, comp, items);
+  updateCurrentDockWorkspace(next);
+}
+
+function toggleDockSidebarZone(side: DockSide) {
+  if (!currentDockWorkspace.value) return;
+  const exists = Boolean(currentDockWorkspace.value.sidebars[side]);
+  const next = exists
+    ? removeSidebar(currentDockWorkspace.value, side)
+    : addSidebar(currentDockWorkspace.value, side);
+  updateCurrentDockWorkspace({ ...next, ruleTree: undefined });
+}
+
+function setDockZoneVacancy(zone: DockZoneId, mode: DockVacancyMode, capacity?: number) {
+  if (!currentDockWorkspace.value) return;
+  updateCurrentDockWorkspace({
+    ...setZoneVacancyMode(currentDockWorkspace.value, zone, mode, capacity),
+    ruleTree: undefined,
+  });
+}
+
+function toggleCenterNormalAspect() {
+  if (!currentDockWorkspace.value) return;
+  const cur = currentDockWorkspace.value.centerAspectPolicy ?? "normal";
+  updateCurrentDockWorkspace({
+    ...currentDockWorkspace.value,
+    centerAspectPolicy: cur === "normal" ? "free" : "normal",
+    ruleTree: undefined,
+  });
+}
+
+function applySmartSplit(mode: "tags" | "split6" | "single") {
+  if (!draft.value) return;
+  showSmartSplit.value = false;
+  const keys = windows.value.map((s) => s.accountKey);
+  if (!keys.length) return;
+  const wa = freeWorkArea.value;
+
+  if (mode === "single") {
+    const first = draft.value.docks?.[0];
+    draft.value.docks = [
+      {
+        id: first?.id || `dock-${Date.now()}`,
+        name: first?.name || "容器 1（主屏）",
+        monitor: "primary",
+        x: Math.round(wa.x + 20),
+        y: Math.round(wa.y + 20),
+        w: Math.round(Math.max(960, wa.w - 40)),
+        h: Math.round(Math.max(600, wa.h - 40)),
+        preset: "auto",
+        autoSwapFocus: true,
+        primaryKeys: first?.primaryKeys?.length ? first.primaryKeys : keys[0] ? [keys[0]] : [],
+        accountKeys: keys,
+      },
+    ];
+    activeDockId.value = draft.value.docks[0].id;
+    return;
+  }
+
+  const tagsByKey: Record<string, string[]> = {};
+  for (const k of keys) {
+    tagsByKey[k] = accOf(k)?.tags ?? [];
+  }
+  const pKeys = draft.value.primaryKeys ?? [];
+  const buckets =
+    mode === "tags"
+      ? suggestContainerSplit(keys, tagsByKey, pKeys, 8)
+      : suggestContainerSplit(keys, {}, pKeys, 6);
+  const gap = 16;
+  const cols = buckets.length > 1 ? 2 : 1;
+  const cellW = Math.max(640, Math.floor((wa.w - 40 - gap * (cols - 1)) / cols));
+  const cellH = Math.max(480, wa.h - 40);
+
+  const nextDocks: DockContainerConfig[] = buckets.map((b, idx) => ({
+    id: `dock-${Date.now()}-${idx + 1}`,
+    name: b.name,
+    monitor: idx === 1 ? "secondary" : "primary",
+    x: idx === 1 ? W.value + 20 : Math.round(wa.x + 20 + (idx % cols) * (cellW + gap)),
+    y: Math.round(wa.y + 20),
+    w: cellW,
+    h: cellH,
+    preset: "auto",
+    autoSwapFocus: idx === 0,
+    primaryKeys: b.primaryKeys,
+    accountKeys: b.accountKeys,
+  }));
+  draft.value.docks = nextDocks;
+  activeDockId.value = nextDocks[0]?.id ?? "";
+  note.value = `已智能拆分为 ${nextDocks.length} 个容器`;
+}
+
 function setWindowMode(m: "free" | "native" | "fullscreen") {
   if (!draft.value || busy.value) return;
   draft.value.windowMode = m;
@@ -1348,15 +1645,20 @@ function addDock() {
   const docks = draft.value.docks ?? [];
   const idx = docks.length + 1;
   const id = `dock-${Date.now()}-${idx}`;
-  const isSecond = idx === 2;
+  const wa = freeWorkArea.value;
+  const w = Math.min(960, Math.max(480, Math.round(wa.w * 0.52)));
+  const h = Math.min(600, Math.max(360, Math.round(wa.h * 0.62)));
+  const offset = ((idx - 1) % 5) * 36;
+  const x = Math.max(wa.x, Math.min(wa.x + wa.w - w, wa.x + 24 + offset));
+  const y = Math.max(wa.y, Math.min(wa.y + wa.h - h, wa.y + 24 + offset));
   docks.push({
     id,
-    name: isSecond ? `容器 ${idx}（副屏）` : `容器 ${idx}`,
-    monitor: isSecond ? "secondary" : "primary",
-    x: isSecond ? W.value + 40 : 60 + idx * 30,
-    y: 40,
-    w: 960,
-    h: 640,
+    name: `容器 ${idx}`,
+    monitor: "primary",
+    x,
+    y,
+    w,
+    h,
     preset: "auto",
     autoSwapFocus: false,
     primaryKeys: [],
@@ -1655,24 +1957,6 @@ function applyEditorResult(payload: {
           <fieldset :disabled="!!busy" class="editor">
             <div v-if="showSettings" class="settings">
               <label
-                >排列方案<select
-                  :value="canonicalLayout(draft.layout)"
-                  @change="
-                    chooseLayout(($event.target as HTMLSelectElement).value)
-                  "
-                >
-                  <option
-                    v-for="option in modeOptions"
-                    :key="option.id"
-                    :value="option.id"
-                    :disabled="!option.enabled"
-                  >
-                    {{ option.label
-                    }}{{ !option.enabled ? "（当前放不下）" : "" }}
-                  </option>
-                </select></label
-              >
-              <label
                 >默认画质<select v-model="draft.defMode">
                   <option v-for="x in QUALITIES" :key="x.v" :value="x.v">
                     {{ x.label }}
@@ -1707,11 +1991,6 @@ function applyEditorResult(payload: {
                 ><label
                   title="总开关关闭后，成员表里的「自动进」全部失效；打开后按每行的勾选执行"
                   ><input v-model="autoEnterMaster" type="checkbox" />自动进入游戏（总开关）</label
-                ><label
-                  ><input
-                    v-model="draft.smallWindow"
-                    type="checkbox"
-                  />小窗口容器（突破 1024×720 并记住位置）</label
                 >
               </div>
               <p class="settinghint">
@@ -1774,7 +2053,7 @@ function applyEditorResult(payload: {
 
               <!-- 自由小窗模式 -->
               <template v-if="windowMode === 'free'">
-                <!-- 聚合容器标签栏 -->
+                <!-- 聚合容器标签栏 + 智能分组 -->
                 <div v-if="containerMode === 'dock'" class="dock-tabs">
                   <button
                     v-for="d in draft.docks || []"
@@ -1794,8 +2073,38 @@ function applyEditorResult(payload: {
                     >×</em>
                   </button>
                   <button type="button" class="dock-add" @click="addDock">
-                    <Plus />新建容器
+                    <Plus />追加容器
                   </button>
+                  <span class="dock-alloc-pill" :class="{ warn: unassignedAccountKeys.length > 0 }">
+                    {{
+                      unassignedAccountKeys.length === 0
+                        ? `已全部分配 ${windows.length}/${windows.length}`
+                        : `剩余 ${unassignedAccountKeys.length} 未分配`
+                    }}
+                  </span>
+                  <button
+                    v-if="unassignedAccountKeys.length > 0 && currentDock"
+                    type="button"
+                    class="dock-add"
+                    @click="fillUnassignedIntoCurrentDock"
+                  >
+                    填入当前容器
+                  </button>
+                  <div class="smart-split-wrap">
+                    <button
+                      type="button"
+                      class="dock-add"
+                      :class="{ active: showSmartSplit }"
+                      @click="showSmartSplit = !showSmartSplit"
+                    >
+                      <Layers />智能分组
+                    </button>
+                    <div v-if="showSmartSplit" class="smart-split-menu">
+                      <button type="button" @click="applySmartSplit('tags')">按账号标签分进多容器</button>
+                      <button type="button" @click="applySmartSplit('split6')">按每箱 ≤6 窗均衡拆分</button>
+                      <button type="button" @click="applySmartSplit('single')">合并为单容器</button>
+                    </div>
+                  </div>
                   <div v-if="currentDock" class="dock-meta">
                     <input
                       v-model="currentDock.name"
@@ -1810,31 +2119,238 @@ function applyEditorResult(payload: {
                   </div>
                 </div>
 
-                <!-- 布局预设：5 套预设 + 自定义（缩略图按当前窗口数真实求解） -->
+                <!-- 聚合容器：逐步装入账号（区分已选 / 未分配 / 已被占用） -->
+                <template v-if="containerMode === 'dock' && currentDock">
+                  <div v-if="windows.length" class="dock-acc-picker">
+                    <div class="dap-group">
+                      <span class="dap-label">当前「{{ currentDock.name }}」已选 ({{ currentDockAssignedSlots.length }})：</span>
+                      <div class="dap-pills">
+                        <button
+                          v-for="s in currentDockAssignedSlots"
+                          :key="s.accountKey"
+                          type="button"
+                          class="dap-pill in"
+                          title="点击移出当前容器"
+                          @click="toggleSlotInCurrentDock(s.accountKey)"
+                        >
+                          <span>{{ slotName(s) }}</span>
+                          <em>×</em>
+                        </button>
+                        <span v-if="!currentDockAssignedSlots.length" class="dap-empty">暂未选择，请从下方未分配账号加入</span>
+                      </div>
+                    </div>
+
+                    <div class="dap-group">
+                      <div class="dap-group-head">
+                        <span class="dap-label">未分配账号 ({{ unassignedDockSlots.length }})：</span>
+                        <button
+                          v-if="unassignedDockSlots.length"
+                          type="button"
+                          class="dap-mini-btn"
+                          @click="fillUnassignedIntoCurrentDock"
+                        >
+                          全部加入
+                        </button>
+                      </div>
+                      <div class="dap-pills">
+                        <button
+                          v-for="s in unassignedDockSlots"
+                          :key="s.accountKey"
+                          type="button"
+                          class="dap-pill"
+                          title="点击加入当前容器"
+                          @click="toggleSlotInCurrentDock(s.accountKey)"
+                        >
+                          <span>+ {{ slotName(s) }}</span>
+                        </button>
+                        <span v-if="!unassignedDockSlots.length" class="dap-empty">全部账号均已分配</span>
+                      </div>
+                    </div>
+
+                    <div v-if="otherDockOccupiedSlots.length" class="dap-group">
+                      <button
+                        type="button"
+                        class="dap-toggle-occupied"
+                        @click="showOccupiedAccounts = !showOccupiedAccounts"
+                      >
+                        {{ showOccupiedAccounts ? "▾" : "▸" }} 已被其他容器占用 ({{ otherDockOccupiedSlots.length }})
+                      </button>
+                      <div v-if="showOccupiedAccounts" class="dap-pills">
+                        <button
+                          v-for="item in otherDockOccupiedSlots"
+                          :key="item.slot.accountKey"
+                          type="button"
+                          class="dap-pill other"
+                          :title="`当前在「${item.ownerName}」，点击可调入当前容器`"
+                          @click="toggleSlotInCurrentDock(item.slot.accountKey)"
+                        >
+                          <span>{{ slotName(item.slot) }}</span>
+                          <small>在 {{ item.ownerName }}</small>
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="widget-rec-strip">
+                    <div class="widget-rec-head">
+                      <span>按当前 {{ currentDock.accountKeys.length || 0 }} 窗推荐正常比例组合</span>
+                      <div class="wrc-head-actions">
+                        <button
+                          type="button"
+                          class="btn small"
+                          @click="showEditorModal = true"
+                        >
+                          <SlidersHorizontal />多屏精细 / 规则树 DIY
+                        </button>
+                        <button
+                          type="button"
+                          class="btn small"
+                          :class="{ primary: showBlockAttrs }"
+                          @click="showBlockAttrs = !showBlockAttrs"
+                        >
+                          积木与空缺属性
+                        </button>
+                      </div>
+                    </div>
+                    <div class="widget-rec-cards">
+                      <button
+                        v-for="tpl in dockRuleRecommendations"
+                        :key="tpl.id"
+                        type="button"
+                        class="widget-rec-card"
+                        :class="{ active: currentDockWorkspace?.ruleTree?.id === tpl.root.id }"
+                        @click="applyDockRuleTemplate(tpl)"
+                      >
+                        <div class="wrc-top">
+                          <b>{{ tpl.name }}</b>
+                        </div>
+                        <small>{{ tpl.desc }}</small>
+                      </button>
+                      <button
+                        v-for="tpl in savedRuleTemplates"
+                        :key="tpl.id"
+                        type="button"
+                        class="widget-rec-card"
+                        @click="applyDockRuleTemplate(tpl)"
+                      >
+                        <div class="wrc-top">
+                          <b>★ {{ tpl.name }}</b>
+                        </div>
+                        <small>{{ tpl.desc || "已保存的自定义规则" }}</small>
+                      </button>
+                      <button
+                        v-for="comp in dockRecommendations"
+                        :key="comp.id"
+                        type="button"
+                        class="widget-rec-card"
+                        :class="{
+                          active:
+                            !currentDockWorkspace?.ruleTree &&
+                            currentDockWorkspace?.centerBlockKind === comp.centerBlockKind &&
+                            Object.keys(currentDockWorkspace?.sidebars || {}).length === comp.sidebars.length,
+                        }"
+                        @click="applyDockComposition(comp)"
+                      >
+                        <div class="wrc-top">
+                          <b>{{ comp.label }}</b>
+                          <span class="wrc-ratio">主 {{ comp.primaryAspectPreview.toFixed(2) }}</span>
+                        </div>
+                        <small>{{ comp.desc }}</small>
+                      </button>
+                    </div>
+                  </div>
+
+                  <!-- 可展开：积木区块开关 + 拉伸填满 / 虚线留位属性 -->
+                  <div v-if="showBlockAttrs && currentDockWorkspace" class="block-attrs-panel">
+                    <div class="block-attr-row">
+                      <span class="ba-label">主视口</span>
+                      <label class="ba-check">
+                        <input
+                          type="checkbox"
+                          :checked="(currentDockWorkspace.centerAspectPolicy ?? 'normal') === 'normal'"
+                          @change="toggleCenterNormalAspect"
+                        />
+                        <span>锁定正常比例</span>
+                      </label>
+                      <div class="ba-seg">
+                        <button
+                          type="button"
+                          :class="{ active: (currentDockWorkspace.centerVacancyMode ?? 'stretch') === 'stretch' }"
+                          @click="setDockZoneVacancy('center', 'stretch')"
+                        >
+                          拉伸填满
+                        </button>
+                        <button
+                          type="button"
+                          :class="{ active: currentDockWorkspace.centerVacancyMode === 'placeholder' }"
+                          @click="setDockZoneVacancy('center', 'placeholder', currentDockWorkspace.centerCapacity ?? Math.max(1, currentDockWorkspace.centerSlots.length))"
+                        >
+                          虚线留位
+                        </button>
+                      </div>
+                      <label v-if="currentDockWorkspace.centerVacancyMode === 'placeholder'" class="ba-cap">
+                        格数
+                        <input
+                          type="number"
+                          min="1"
+                          max="16"
+                          :value="currentDockWorkspace.centerCapacity ?? Math.max(1, currentDockWorkspace.centerSlots.length)"
+                          @change="setDockZoneVacancy('center', 'placeholder', Number(($event.target as HTMLInputElement).value))"
+                        />
+                      </label>
+                    </div>
+
+                    <div v-for="side in (['top', 'right', 'left', 'bottom'] as const)" :key="side" class="block-attr-row">
+                      <label class="ba-check ba-side-toggle">
+                        <input
+                          type="checkbox"
+                          :checked="Boolean(currentDockWorkspace.sidebars[side])"
+                          @change="toggleDockSidebarZone(side)"
+                        />
+                        <span>{{ SIDE_LABEL[side] }}</span>
+                      </label>
+                      <template v-if="currentDockWorkspace.sidebars[side]">
+                        <span class="ba-count">{{ currentDockWorkspace.sidebars[side]!.slots.length }} 窗</span>
+                        <div class="ba-seg">
+                          <button
+                            type="button"
+                            :class="{ active: (currentDockWorkspace.sidebars[side]!.vacancyMode ?? 'stretch') === 'stretch' }"
+                            @click="setDockZoneVacancy(side, 'stretch')"
+                          >
+                            拉伸填满
+                          </button>
+                          <button
+                            type="button"
+                            :class="{ active: currentDockWorkspace.sidebars[side]!.vacancyMode === 'placeholder' }"
+                            @click="setDockZoneVacancy(side, 'placeholder', currentDockWorkspace.sidebars[side]!.capacity ?? Math.max(1, currentDockWorkspace.sidebars[side]!.slots.length))"
+                          >
+                            虚线留位
+                          </button>
+                        </div>
+                        <label v-if="currentDockWorkspace.sidebars[side]!.vacancyMode === 'placeholder'" class="ba-cap">
+                          格数
+                          <input
+                            type="number"
+                            min="1"
+                            max="8"
+                            :value="currentDockWorkspace.sidebars[side]!.capacity ?? Math.max(1, currentDockWorkspace.sidebars[side]!.slots.length)"
+                            @change="setDockZoneVacancy(side, 'placeholder', Number(($event.target as HTMLInputElement).value))"
+                          />
+                        </label>
+                      </template>
+                      <span v-else class="ba-off">未启用</span>
+                    </div>
+                  </div>
+                </template>
+
+                <!-- 独立小窗：沿用紧凑预设选择器 -->
                 <PresetPicker
-                  v-if="containerMode === 'independent' || currentDock"
+                  v-else-if="containerMode === 'independent'"
                   :model-value="currentPreset"
-                  :count="
-                    containerMode === 'dock'
-                      ? currentDock?.accountKeys.length || 0
-                      : windows.length
-                  "
-                  :chrome="containerMode === 'dock' ? 'dock' : 'free'"
-                  :area-w="
-                    containerMode === 'dock'
-                      ? Math.max(1, (currentDock?.w || 0) - 2)
-                      : Math.max(1, freeWorkArea.w)
-                  "
-                  :area-h="
-                    containerMode === 'dock'
-                      ? Math.max(1, (currentDock?.h || 0) - 36)
-                      : Math.max(1, freeWorkArea.h)
-                  "
-                  :primary-keys="
-                    containerMode === 'dock'
-                      ? currentDock?.primaryKeys || []
-                      : draft.primaryKeys || []
-                  "
+                  :count="windows.length"
+                  chrome="free"
+                  :area-w="Math.max(1, freeWorkArea.w)"
+                  :area-h="Math.max(1, freeWorkArea.h)"
+                  :primary-keys="draft.primaryKeys || []"
                   @update:model-value="pickPreset"
                 />
 
@@ -1871,45 +2387,9 @@ function applyEditorResult(payload: {
                   </p>
                 </template>
 
-                <!-- 自定义（聚合容器）：只提示含义 -->
-                <p
-                  v-else-if="containerMode === 'dock' && currentPreset === 'custom'"
-                  class="muted tpl-empty-hint"
-                >
-                  自定义 = 记住你在容器里手动调过的排列；点上面的预设可恢复自动排列。
-                </p>
-
-                <!-- 上下文工具条：主窗比例 + 辅窗比例 + 行列 + 切主位 -->
+                <!-- 简洁上下文工具条 -->
                 <div class="layout-toolbar">
-                  <div class="toolbar-group" role="group" aria-label="主窗比例">
-                    <span class="toolbar-label">主窗</span>
-                    <div class="segmented">
-                      <button
-                        v-for="a in PRIMARY_ASPECTS"
-                        :key="a.v"
-                        type="button"
-                        :class="{ active: curPrimaryAspect === a.v }"
-                        @click="setPrimaryAspect(a.v)"
-                      >
-                        {{ a.label }}
-                      </button>
-                    </div>
-                  </div>
-                  <div class="toolbar-group" role="group" aria-label="辅窗比例">
-                    <span class="toolbar-label">辅窗</span>
-                    <div class="segmented">
-                      <button
-                        v-for="a in AUX_ASPECTS"
-                        :key="a.v"
-                        type="button"
-                        :class="{ active: curAuxAspect === a.v }"
-                        @click="setAuxAspect(a.v)"
-                      >
-                        {{ a.label }}
-                      </button>
-                    </div>
-                  </div>
-                  <template v-if="activeTemplate.supportsGridOverride && containerMode === 'independent'">
+                  <template v-if="containerMode === 'independent' && currentPreset === 'grid'">
                     <div ref="gridPickerEl" class="toolbar-group grid-picker-wrap">
                       <span class="toolbar-label">行列</span>
                       <button
@@ -1956,9 +2436,8 @@ function applyEditorResult(payload: {
                   </template>
 
                   <label
-                    v-if="activeTemplate.supportsAutoSwap || containerMode === 'dock'"
                     class="autoswap-check"
-                    title="开启后，激活或点击某个辅位小窗时，带短防抖平滑放大换入主位（多主位时替换最久未操作的主位）；标题栏始终保留一键置主按钮"
+                    title="开启后，激活或点击某个辅位小窗时，带短防抖平滑放大换入主位"
                   >
                     <input
                       v-if="containerMode === 'dock' && currentDock"
@@ -1966,7 +2445,7 @@ function applyEditorResult(payload: {
                       type="checkbox"
                     />
                     <input v-else v-model="draft.autoSwapFocus" type="checkbox" />
-                    <span>激活小窗自动切主位</span>
+                    <span>点击小窗自动切主位</span>
                   </label>
 
                   <div class="toolbar-right">
@@ -1979,13 +2458,18 @@ function applyEditorResult(payload: {
                     >
                       <Code2 />Compose 代码
                     </button>
-                    <button type="button" class="btn small" @click="capture">
+                    <button
+                      v-if="containerMode === 'independent'"
+                      type="button"
+                      class="btn small"
+                      @click="capture"
+                    >
                       <Crosshair />记住当前位置
                     </button>
                   </div>
                 </div>
 
-                <!-- 折叠 Compose 代码编辑器（仅 custom 预设） -->
+                <!-- 折叠 Compose 代码编辑器（仅独立小窗 custom 预设） -->
                 <div
                   v-if="showCodeDrawer && containerMode === 'independent' && currentPreset === 'custom'"
                   class="inline-code-wrap"
@@ -2064,20 +2548,55 @@ function applyEditorResult(payload: {
                           <span>{{ sd.windows.length }} 窗</span>
                         </div>
                         <div class="dock-preview-inner">
-                          <div
-                            v-for="(w, wi) in sd.windows"
-                            :key="w.accountKey"
-                            class="dock-preview-cell"
-                            :class="{ primary: w.isPrimary }"
-                            :style="{
-                              left: `${((w.outerX - sd.contentRect.x) / Math.max(1, sd.contentRect.w)) * 100}%`,
-                              top: `${((w.outerY - sd.contentRect.y) / Math.max(1, sd.contentRect.h)) * 100}%`,
-                              width: `${(w.outerW / Math.max(1, sd.contentRect.w)) * 100}%`,
-                              height: `${(w.outerH / Math.max(1, sd.contentRect.h)) * 100}%`,
-                            }"
-                          >
-                            <span>{{ wi + 1 }}</span>
-                          </div>
+                          <template v-if="dockRuleSolvedById[sd.dock.id]">
+                            <div
+                              v-for="(sl, si) in dockRuleSolvedById[sd.dock.id].slots"
+                              :key="`${sl.zoneId}-${sl.slotIndex}`"
+                              class="dock-preview-cell"
+                              :class="{ primary: sl.isPrimary, vacant: sl.empty }"
+                              :title="sl.empty ? '虚线留位' : sl.label || `窗口 ${si + 1}`"
+                              :style="{
+                                left: `${(sl.viewportRect.x / Math.max(1, (sd.dock.w || freeWorkArea.w) - 2)) * 100}%`,
+                                top: `${(sl.viewportRect.y / Math.max(1, (sd.dock.h || freeWorkArea.h) - 36)) * 100}%`,
+                                width: `${(sl.viewportRect.w / Math.max(1, (sd.dock.w || freeWorkArea.w) - 2)) * 100}%`,
+                                height: `${(sl.viewportRect.h / Math.max(1, (sd.dock.h || freeWorkArea.h) - 36)) * 100}%`,
+                              }"
+                            >
+                              <span>{{ sl.empty ? "空" : sl.isPrimary ? "主" : si + 1 }}</span>
+                            </div>
+                          </template>
+                          <template v-else-if="dockEmptySlotsById[sd.dock.id]">
+                            <div
+                              v-for="(sl, si) in dockEmptySlotsById[sd.dock.id].slots"
+                              :key="`${sl.zone}-${sl.slotIndex}`"
+                              class="dock-preview-cell"
+                              :class="{ primary: sl.isPrimary, vacant: sl.empty }"
+                              :style="{
+                                left: `${(sl.rect.x / Math.max(1, sd.contentRect.w)) * 100}%`,
+                                top: `${(sl.rect.y / Math.max(1, sd.contentRect.h)) * 100}%`,
+                                width: `${(sl.rect.w / Math.max(1, sd.contentRect.w)) * 100}%`,
+                                height: `${(sl.rect.h / Math.max(1, sd.contentRect.h)) * 100}%`,
+                              }"
+                            >
+                              <span>{{ sl.empty ? "空" : sl.isPrimary ? "主" : si + 1 }}</span>
+                            </div>
+                          </template>
+                          <template v-else>
+                            <div
+                              v-for="(w, wi) in sd.windows"
+                              :key="w.accountKey"
+                              class="dock-preview-cell"
+                              :class="{ primary: w.isPrimary }"
+                              :style="{
+                                left: `${((w.outerX - sd.contentRect.x) / Math.max(1, sd.contentRect.w)) * 100}%`,
+                                top: `${((w.outerY - sd.contentRect.y) / Math.max(1, sd.contentRect.h)) * 100}%`,
+                                width: `${(w.outerW / Math.max(1, sd.contentRect.w)) * 100}%`,
+                                height: `${(w.outerH / Math.max(1, sd.contentRect.h)) * 100}%`,
+                              }"
+                            >
+                              <span>{{ w.isPrimary ? "主" : wi + 1 }}</span>
+                            </div>
+                          </template>
                         </div>
                       </div>
                     </template>
@@ -2497,6 +3016,7 @@ function applyEditorResult(payload: {
       :screen-w="W"
       :screen-h="H"
       :work-area="freeWorkArea"
+      :monitors="store.monitors"
       :accounts="editorAccounts"
       :primary-keys="draft.primaryKeys || []"
       :preset="currentPreset"
@@ -2509,8 +3029,8 @@ function applyEditorResult(payload: {
       :aux-aspect="draft.auxAspect || 'fill'"
       :docks="draft.docks || []"
       :custom-templates="customTemplates"
-      @close="showEditorModal = false"
-      @apply="applyEditorResult"
+      @close="showEditorModal = false; refreshSavedRuleTemplates()"
+      @apply="applyEditorResult($event); refreshSavedRuleTemplates()"
       @capture="capture"
     />
   </div>
@@ -3899,7 +4419,6 @@ select {
   border-radius: 6px;
   border: 1px solid var(--line2);
   background: #0a0a0c;
-  padding-bottom: 22px;
   box-sizing: border-box;
 }
 .free-block {
@@ -3962,19 +4481,24 @@ select {
   border-color: var(--acc);
 }
 .dock-preview-title {
-  flex: none;
+  position: absolute;
+  top: 2px;
+  left: 4px;
+  right: 4px;
+  z-index: 6;
+  pointer-events: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 2px 6px;
-  font-size: 10px;
-  background: rgba(216, 180, 124, 0.14);
+  padding: 1px 5px;
+  font-size: 9px;
+  border-radius: 3px;
+  background: rgba(16, 16, 18, 0.8);
   color: var(--tx);
 }
 .dock-preview-inner {
-  position: relative;
-  flex: 1;
-  min-height: 0;
+  position: absolute;
+  inset: 2px;
 }
 .dock-preview-cell {
   position: absolute;
@@ -4092,5 +4616,271 @@ select {
 .split-handle.dragging::after {
   background: rgba(227, 194, 138, 0.95);
   box-shadow: 0 0 8px rgba(227, 194, 138, 0.55);
+}
+
+.smart-split-wrap {
+  position: relative;
+}
+.smart-split-menu {
+  position: absolute;
+  top: 100%;
+  left: 0;
+  z-index: 40;
+  margin-top: 4px;
+  min-width: 196px;
+  padding: 4px;
+  background: #161619;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.smart-split-menu button {
+  text-align: left;
+  padding: 6px 10px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #f4f2ef;
+  font-size: 12px;
+  cursor: pointer;
+}
+.smart-split-menu button:hover {
+  background: rgba(216, 180, 124, 0.14);
+  color: #d8b47c;
+}
+
+.widget-rec-strip {
+  margin-bottom: 10px;
+}
+.widget-rec-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+  font-size: 12px;
+  color: #a5a29c;
+}
+.widget-rec-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+.widget-rec-card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: #101012;
+  color: #f4f2ef;
+  text-align: left;
+  cursor: pointer;
+  transition: border-color 0.14s, background 0.14s;
+}
+.widget-rec-card:hover {
+  border-color: rgba(255, 255, 255, 0.2);
+  background: #161619;
+}
+.widget-rec-card.active {
+  border-color: #d8b47c;
+  background: rgba(216, 180, 124, 0.08);
+}
+.wrc-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 13px;
+}
+.wrc-ratio {
+  font-size: 11px;
+  font-family: Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(216, 180, 124, 0.14);
+  color: #d8b47c;
+}
+.widget-rec-card small {
+  font-size: 11px;
+  color: #a5a29c;
+  line-height: 1.4;
+}
+
+.block-attrs-panel {
+  margin-bottom: 10px;
+  padding: 8px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+  background: #101012;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.block-attr-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 28px;
+  font-size: 12px;
+  color: #f4f2ef;
+}
+.ba-label,
+.ba-side-toggle {
+  min-width: 88px;
+  font-weight: 500;
+}
+.ba-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  color: #a5a29c;
+}
+.ba-check input {
+  accent-color: #d8b47c;
+}
+.ba-count,
+.ba-off {
+  font-size: 11px;
+  color: #6d6a65;
+  min-width: 36px;
+}
+.ba-seg {
+  display: inline-flex;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 4px;
+  overflow: hidden;
+}
+.ba-seg button {
+  height: 22px;
+  padding: 0 8px;
+  border: none;
+  background: transparent;
+  color: #a5a29c;
+  font-size: 11px;
+  cursor: pointer;
+}
+.ba-seg button.active {
+  background: rgba(216, 180, 124, 0.18);
+  color: #d8b47c;
+}
+.ba-cap {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+  color: #a5a29c;
+}
+.ba-cap input {
+  width: 44px;
+  height: 22px;
+  padding: 0 4px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 4px;
+  background: #161619;
+  color: #f4f2ef;
+  font-size: 11px;
+}
+
+.dock-preview-cell.vacant {
+  background: transparent;
+  border: 1px dashed rgba(216, 180, 124, 0.4);
+  color: #a5a29c;
+}
+.dock-alloc-pill {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 4px;
+  background: rgba(83, 184, 136, 0.14);
+  color: #7dd3a0;
+  border: 1px solid rgba(83, 184, 136, 0.28);
+}
+.dock-alloc-pill.warn {
+  background: rgba(216, 180, 124, 0.14);
+  color: #d8b47c;
+  border-color: rgba(216, 180, 124, 0.35);
+}
+.dock-acc-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  margin-bottom: 10px;
+  background: #101012;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 6px;
+}
+.dap-label {
+  font-size: 11px;
+  color: #a5a29c;
+}
+.dap-pills {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.dap-pill {
+  height: 24px;
+  padding: 0 9px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #161619;
+  color: #a5a29c;
+  font-size: 11px;
+  cursor: pointer;
+}
+.dap-pill.in {
+  border-color: #d8b47c;
+  background: rgba(216, 180, 124, 0.16);
+  color: #f4f2ef;
+}
+.dap-pill.other {
+  opacity: 0.72;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.dap-pill.other small {
+  font-size: 10px;
+  color: #d8b47c;
+}
+.dap-pill em {
+  margin-left: 5px;
+  font-style: normal;
+  opacity: 0.75;
+}
+.dap-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.dap-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+.dap-mini-btn,
+.dap-toggle-occupied {
+  align-self: flex-start;
+  border: none;
+  background: transparent;
+  color: #d8b47c;
+  font-size: 11px;
+  cursor: pointer;
+  padding: 0;
+}
+.dap-empty {
+  font-size: 11px;
+  color: #77736d;
+}
+.wrc-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 </style>

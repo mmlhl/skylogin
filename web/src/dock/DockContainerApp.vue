@@ -1,95 +1,151 @@
 <template>
-  <div class="dock-shell" @click="closeMenus">
+  <div class="dock-shell" :class="{ 'play-mode': !editMode }" @click="closeMenus">
     <!-- 顶部容器标题栏（34px） -->
     <header class="dock-titlebar" @mousedown="onTitleMouseDown" @dblclick="controlWindow('max')">
       <div class="dock-title-left">
         <span class="dock-status-dot" :class="{ motion: inMotion }" :title="inMotion ? '调整布局中' : '已吸附贴合'"></span>
-        <span class="dock-name">{{ ws.name || '游戏容器' }}</span>
+        <span class="dock-origin-badge" :class="{ detached: !isOrigin }">
+          {{ isOrigin ? "原" : originName ? `分窗 · ${originName}` : "分窗" }}
+        </span>
+        <input
+          v-if="editingName"
+          ref="nameInputRef"
+          v-model="draftName"
+          class="dock-name-input"
+          maxlength="32"
+          @mousedown.stop
+          @click.stop
+          @keydown.enter.prevent="commitRename"
+          @keydown.esc.prevent="cancelRename"
+          @blur="commitRename"
+        />
+        <span
+          v-else
+          class="dock-name"
+          :title="editMode ? '双击重命名容器' : ws.name || '游戏容器'"
+          @dblclick.stop="startRename"
+        >
+          {{ ws.name || "游戏容器" }}
+        </span>
+        <button
+          v-if="editMode && !editingName"
+          class="dock-rename-btn"
+          title="重命名容器"
+          data-testid="btn-rename-dock"
+          @mousedown.stop
+          @click.stop="startRename"
+        >
+          ✎
+        </button>
         <span class="dock-count-badge">{{ totalSlotCount }} 窗</span>
         <span v-if="inMotion" class="dock-motion-pill">调整布局中</span>
       </div>
 
       <div class="dock-title-actions" @mousedown.stop>
-        <!-- + 添加侧边栏 -->
-        <div class="dock-menu-wrap">
-          <button
-            class="dock-tool-btn"
-            :class="{ active: openMenu === 'addSidebar' }"
-            data-testid="btn-add-sidebar"
-            @click.stop="toggleMenu('addSidebar')"
-          >
-            + 添加侧边栏
-          </button>
-          <div v-if="openMenu === 'addSidebar'" class="dock-dropdown" @click.stop>
-            <div class="dock-dropdown-title">选择或展开侧边栏方位</div>
+        <template v-if="editMode">
+          <!-- + 添加侧边栏 -->
+          <div class="dock-menu-wrap">
             <button
-              v-for="side in allSides"
-              :key="side"
-              class="dock-dropdown-item"
-              :data-testid="`add-side-${side}`"
-              @click="onAddSidebar(side)"
+              class="dock-tool-btn"
+              :class="{ active: openMenu === 'addSidebar' }"
+              data-testid="btn-add-sidebar"
+              @click.stop="toggleMenu('addSidebar')"
             >
-              <span>{{ sideIcon(side) }} {{ SIDE_LABEL[side] }}</span>
-              <span class="dock-dropdown-meta">
-                {{ ws.sidebars[side] ? (ws.sidebars[side]?.collapsed ? '已收起·点击展开' : '已打开') : '新建' }}
-              </span>
+              + 添加侧边栏
             </button>
+            <div v-if="openMenu === 'addSidebar'" class="dock-dropdown" @click.stop>
+              <div class="dock-dropdown-title">选择或展开侧边栏方位</div>
+              <button
+                v-for="side in allSides"
+                :key="side"
+                class="dock-dropdown-item"
+                :data-testid="`add-side-${side}`"
+                @click="onAddSidebar(side)"
+              >
+                <span>{{ sideIcon(side) }} {{ SIDE_LABEL[side] }}</span>
+                <span class="dock-dropdown-meta">
+                  {{ ws.sidebars[side] ? (ws.sidebars[side]?.collapsed ? "已收起·点击展开" : "已打开") : "新建" }}
+                </span>
+              </button>
+            </div>
           </div>
-        </div>
 
-        <!-- 合并回已有容器（仅存在其它容器时显示） -->
-        <div v-if="otherDocks.length > 0" class="dock-menu-wrap">
-          <button
-            class="dock-tool-btn accent"
-            :class="{ active: openMenu === 'mergeDock' }"
-            data-testid="btn-merge-dock"
-            @click.stop="toggleMenu('mergeDock')"
-          >
-            ↙ 合并回容器
-          </button>
-          <div v-if="openMenu === 'mergeDock'" class="dock-dropdown wide" @click.stop>
-            <div class="dock-dropdown-title">合并到目标容器</div>
-            <div v-for="peer in otherDocks" :key="peer.id" class="dock-merge-group">
-              <div class="dock-merge-peer">{{ peer.name }}（{{ peer.count }} 窗）</div>
-              <div class="dock-merge-targets">
-                <button @click="onMergeToPeer(peer.id, 'center')">主区</button>
-                <button @click="onMergeToPeer(peer.id, 'left')">左侧</button>
-                <button @click="onMergeToPeer(peer.id, 'right')">右侧</button>
-                <button @click="onMergeToPeer(peer.id, 'top')">顶部</button>
-                <button @click="onMergeToPeer(peer.id, 'bottom')">底部</button>
+          <!-- 合并回已有容器（仅存在其它容器时显示，打开时冻结列表防止刷新跳动） -->
+          <div v-if="otherDocks.length > 0" class="dock-menu-wrap">
+            <button
+              class="dock-tool-btn accent"
+              :class="{ active: openMenu === 'mergeDock' }"
+              data-testid="btn-merge-dock"
+              @click.stop="toggleMenu('mergeDock')"
+            >
+              ↙ 合并回容器
+            </button>
+            <div v-if="openMenu === 'mergeDock'" class="dock-dropdown wide" @click.stop>
+              <div class="dock-dropdown-head">
+                <span class="dock-dropdown-title">合并到目标容器（列表已锁定）</span>
+                <button class="dock-refresh-btn" title="手动刷新容器列表" @click="snapshotPeers">刷新</button>
+              </div>
+              <div v-for="peer in frozenPeers" :key="peer.id" class="dock-merge-group">
+                <div class="dock-merge-peer">
+                  <span class="dock-origin-badge mini" :class="{ detached: peer.isOrigin === false }">
+                    {{ peer.isOrigin === false ? "分窗" : "原" }}
+                  </span>
+                  <span>{{ peer.name }}（{{ peer.count }} 窗）</span>
+                </div>
+                <div class="dock-merge-targets">
+                  <button @click="onMergeToPeer(peer.id, 'center')">主区</button>
+                  <button @click="onMergeToPeer(peer.id, 'left')">左侧</button>
+                  <button @click="onMergeToPeer(peer.id, 'right')">右侧</button>
+                  <button @click="onMergeToPeer(peer.id, 'top')">顶部</button>
+                  <button @click="onMergeToPeer(peer.id, 'bottom')">底部</button>
+                </div>
               </div>
             </div>
           </div>
-        </div>
 
-        <!-- 自动切主位开关 -->
+          <!-- 自动切主位开关 -->
+          <button
+            class="dock-tool-btn"
+            :class="{ active: ws.autoSwap }"
+            title="激活辅号时自动与主号换位"
+            @click="toggleAutoSwap"
+          >
+            {{ ws.autoSwap ? "★ 自动切主位" : "☆ 手动主位" }}
+          </button>
+
+          <!-- 重置 -->
+          <button
+            class="dock-tool-btn"
+            data-testid="btn-reset-layout"
+            title="放弃本次的手动调整，回到启动时（或上次保存）的排列"
+            :disabled="!dirty"
+            @click="resetLayout"
+          >
+            重置
+          </button>
+        </template>
+
+        <!-- 游玩 / 编辑模式切换 -->
         <button
           class="dock-tool-btn"
-          :class="{ active: ws.autoSwap }"
-          title="激活辅号时自动与主号换位"
-          @click="toggleAutoSwap"
+          data-testid="btn-edit-mode"
+          :class="{ active: editMode }"
+          :title="editMode ? '返回清爽游玩模式（隐藏复杂占位与编辑按钮）' : '进入编辑布局模式（显示侧边栏与槽位控制）'"
+          @click="toggleEditMode"
         >
-          {{ ws.autoSwap ? '★ 自动切主位' : '☆ 手动主位' }}
+          {{ editMode ? "完成编辑" : "编辑布局" }}
         </button>
 
-        <!-- 重置 / 保存：手动调整只留在本次运行，点了保存才写回启动组 -->
+        <!-- 保存：编辑模式常显，游玩模式仅在未保存时显示 -->
         <button
-          class="dock-tool-btn"
-          data-testid="btn-reset-layout"
-          title="放弃本次的手动调整，回到启动时（或上次保存）的排列"
-          :disabled="!dirty"
-          @click="resetLayout"
-        >
-          重置
-        </button>
-        <button
+          v-if="editMode || dirty"
           class="dock-tool-btn"
           data-testid="btn-save-layout"
           :class="{ active: dirty }"
-          :title="dirty ? '有未保存的调整：写回启动组，下次启动按它摆' : '排列已保存'"
-          @click="saveLayout"
+          :title="dirty ? '有未保存的调整：写回启动组' : '排列已保存'"
+          @click="onClickSave"
         >
-          保存{{ dirty ? ' ●' : '' }}
+          保存{{ dirty ? " ●" : "" }}
         </button>
         <span v-if="toastMsg" class="dock-toast">{{ toastMsg }}</span>
 
@@ -102,10 +158,100 @@
       </div>
     </header>
 
-    <!-- 主体区域：上轨 + 中部（左轨 + 左栏 + 主画布 + 右栏 + 右轨） + 下轨 -->
-    <div class="dock-body">
+    <!-- 主体区域：存在声明式规则树时按规则树统一求解渲染，否则沿用经典侧边栏模式 -->
+    <div ref="bodyEl" class="dock-body">
+      <template v-if="ruleTreeSolved">
+        <div class="dock-ruletree-stage">
+          <div
+            v-for="sl in ruleTreeSolved.slots"
+            :key="`${sl.zoneId}-${sl.slotIndex}-${sl.pid || 'empty'}`"
+            class="dock-slot dock-rt-slot"
+            :class="{
+              'vacant-slot': sl.empty,
+              primary: !sl.empty && sl.isPrimary,
+              focused: !sl.empty && focusedPid === sl.pid,
+            }"
+            :style="{
+              left: `${sl.rect.x}px`,
+              top: `${sl.rect.y}px`,
+              width: `${sl.rect.w}px`,
+              height: `${sl.rect.h}px`,
+            }"
+          >
+            <template v-if="!sl.empty && sl.pid">
+              <div class="slot-bar" @click="focusGame(sl.pid)">
+                <span class="slot-title">{{ editMode ? `#${sl.slotIndex + 1} · ${sl.label}` : sl.label }}</span>
+                <div class="slot-btns" @click.stop>
+                  <template v-if="editMode">
+                    <button
+                      class="slot-star"
+                      :class="{ primary: sl.isPrimary }"
+                      title="置主换位"
+                      @click="onSwapPrimary(sl.pid)"
+                    >{{ sl.isPrimary ? '★' : '☆' }}</button>
+                    <button
+                      title="脱离为独立窗"
+                      @click="onDetachSlot({ pid: sl.pid, hwnd: sl.pid, accountKey: sl.accountKey || '', label: sl.label || '', isPrimary: Boolean(sl.isPrimary), alive: true })"
+                    >↗</button>
+                  </template>
+                  <button
+                    class="danger"
+                    title="关闭该游戏"
+                    @click="onCloseGame({ pid: sl.pid, hwnd: sl.pid, accountKey: sl.accountKey || '', label: sl.label || '', isPrimary: Boolean(sl.isPrimary), alive: true })"
+                  >✕</button>
+                </div>
+              </div>
+              <div class="slot-viewport-wrap">
+                <div
+                  class="slot-viewport"
+                  :data-slot-pid="sl.pid"
+                  :style="{
+                    left: `${Math.max(0, sl.viewportRect.x - sl.rect.x)}px`,
+                    top: `${Math.max(0, sl.viewportRect.y - sl.rect.y - (editMode ? 24 : 20))}px`,
+                    width: `${Math.max(20, sl.viewportRect.w)}px`,
+                    height: `${Math.max(20, sl.viewportRect.h)}px`,
+                  }"
+                >
+                  <div v-if="inMotion && slotSnapshots[sl.pid]" class="slot-frozen-wrap">
+                    <img class="slot-frozen-img" :src="slotSnapshots[sl.pid]" draggable="false" alt="" />
+                    <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                  </div>
+                  <div v-else-if="inMotion" class="slot-placeholder">
+                    <div class="ph-badge" :class="{ primary: sl.isPrimary }">{{ sl.zoneName }}</div>
+                    <div class="ph-name">{{ sl.label }}</div>
+                    <div class="ph-size">{{ slotSizeLabel(sl.pid) }}</div>
+                  </div>
+                </div>
+              </div>
+            </template>
+            <template v-else>
+              <span>虚线留位</span>
+            </template>
+          </div>
+          <template v-if="editMode">
+            <div
+              v-for="sp in ruleTreeSolved.splitters"
+              :key="sp.id"
+              class="dock-rt-splitter"
+              :class="sp.axis"
+              :style="{
+                left: `${sp.x}px`,
+                top: `${sp.y}px`,
+                width: `${sp.axis === 'vertical' ? Math.max(5, sp.w) : sp.w}px`,
+                height: `${sp.axis === 'horizontal' ? Math.max(5, sp.h) : sp.h}px`,
+              }"
+              @pointerdown="startRuleTreeSplitterDrag(sp, $event)"
+            ></div>
+          </template>
+        </div>
+      </template>
+      <template v-else>
       <!-- 顶部 IDEA 边缘停靠轨（仅折叠时显示，展开时省出空间） -->
-      <div v-if="ws.sidebars.top && ws.sidebars.top.collapsed" class="dock-rail horizontal top" data-testid="rail-top">
+      <div
+        v-if="ws.sidebars.top && ws.sidebars.top.collapsed && (editMode || ws.sidebars.top.slots.length > 0)"
+        class="dock-rail horizontal top"
+        data-testid="rail-top"
+      >
         <button
           class="dock-rail-chip"
           :class="{ active: !ws.sidebars.top.collapsed }"
@@ -118,13 +264,13 @@
       </div>
 
       <!-- 顶部展开的侧边栏 -->
-      <template v-if="ws.sidebars.top && !ws.sidebars.top.collapsed">
+      <template v-if="shouldShowSidebar('top') && ws.sidebars.top && !ws.sidebars.top.collapsed">
         <section
           class="dock-sidebar horizontal"
           :style="{ height: ws.sidebars.top.sizePx + 'px' }"
           data-testid="sidebar-top"
         >
-          <div class="sidebar-header">
+          <div v-if="editMode" class="sidebar-header">
             <span class="sidebar-title">顶部栏 · {{ ws.sidebars.top.slots.length }} 窗</span>
             <div class="sidebar-tools">
               <button
@@ -134,6 +280,12 @@
                 :data-testid="'weight-mode-top'"
                 @click="onToggleWeightMode('top')"
               >{{ weightModeOf(ws.sidebars.top) === 'even' ? '均分' : '手动' }}</button>
+              <button
+                class="weight-mode"
+                :class="{ manual: ws.sidebars.top.vacancyMode === 'placeholder' }"
+                title="空缺策略：拉伸填满 / 虚线留位"
+                @click="onToggleVacancy('top')"
+              >{{ ws.sidebars.top.vacancyMode === 'placeholder' ? '留位' : '拉伸' }}</button>
               <button title="移至左侧" @click="onMoveSidebar('top', 'left')">←</button>
               <button title="移至右侧" @click="onMoveSidebar('top', 'right')">→</button>
               <button title="移至底部" @click="onMoveSidebar('top', 'bottom')">↓</button>
@@ -142,25 +294,31 @@
               <button title="移除侧边栏（槽位保留回主区）" @click="onRemoveSidebar('top')">✕</button>
             </div>
           </div>
-          <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.top.slots.length, ws.sidebars.top.weights)">
+          <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.top.slots.length, ws.sidebars.top.weights, placeholderCount(ws.sidebars.top))">
             <template v-for="(slot, idx) in ws.sidebars.top.slots" :key="slot.pid">
               <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
                 <div class="slot-bar" @click="focusGame(slot.pid)">
-                  <span class="slot-title">#{{ slotOrder(slot.pid) }} · {{ slot.label }}</span>
+                  <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
                   <div class="slot-btns" @click.stop>
-                    <button
-                      class="slot-star"
-                      :class="{ primary: slot.isPrimary }"
-                      title="置主换位"
-                      @click="onSwapPrimary(slot.pid)"
-                    >{{ slot.isPrimary ? '★' : '☆' }}</button>
-                    <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
-                    <button title="脱离为独立窗" @click="onDetachSlot(slot)">↗</button>
+                    <template v-if="editMode">
+                      <button
+                        class="slot-star"
+                        :class="{ primary: slot.isPrimary }"
+                        title="置主换位"
+                        @click="onSwapPrimary(slot.pid)"
+                      >{{ slot.isPrimary ? '★' : '☆' }}</button>
+                      <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
+                      <button title="脱离为独立窗" @click="onDetachSlot(slot)">↗</button>
+                    </template>
                     <button class="danger" title="关闭该游戏" @click="onCloseGame(slot)">✕</button>
                   </div>
                 </div>
                 <div class="slot-viewport" :data-slot-pid="slot.pid">
-                  <div v-if="inMotion" class="slot-placeholder">
+                  <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                    <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
+                    <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                  </div>
+                  <div v-else-if="inMotion" class="slot-placeholder">
                     <div class="ph-badge">{{ slot.isPrimary ? '主视口' : '顶部栏' }}</div>
                     <div class="ph-name">{{ slot.label }}</div>
                     <div class="ph-size">{{ slotSizeLabel(slot.pid) }}</div>
@@ -168,12 +326,16 @@
                 </div>
               </div>
               <div
-                v-if="idx < ws.sidebars.top.slots.length - 1"
+                v-if="idx < ws.sidebars.top.slots.length - 1 || placeholderCount(ws.sidebars.top) > 0"
                 class="slot-splitter vertical"
-                @pointerdown="startSlotResize('top', idx, 'x', $event)"
+                @pointerdown="editMode && startSlotResize('top', idx, 'x', $event)"
               ></div>
             </template>
-            <div v-if="ws.sidebars.top.slots.length === 0" class="sidebar-empty">
+            <template v-for="ph in placeholderCount(ws.sidebars.top)" :key="'ph-top-' + ph">
+              <div class="dock-slot vacant-slot"><span>虚线留位</span></div>
+              <div v-if="ph < placeholderCount(ws.sidebars.top)" class="slot-splitter vertical"></div>
+            </template>
+            <div v-if="ws.sidebars.top.slots.length === 0 && placeholderCount(ws.sidebars.top) === 0" class="sidebar-empty">
               点击任意窗口标题条上的方位按钮即可移入顶部栏
             </div>
           </div>
@@ -181,14 +343,18 @@
         <div
           class="dock-splitter horizontal"
           data-testid="splitter-top"
-          @pointerdown="startSidebarResize('top', $event)"
+          @pointerdown="editMode && startSidebarResize('top', $event)"
         ></div>
       </template>
 
       <!-- 中部一行：左轨 + 左侧边栏 + 中央主画布 + 右侧边栏 + 右轨 -->
       <div class="dock-middle-row">
         <!-- 左侧 IDEA 边缘停靠轨（仅折叠时显示） -->
-        <div v-if="ws.sidebars.left && ws.sidebars.left.collapsed" class="dock-rail vertical left" data-testid="rail-left">
+        <div
+          v-if="ws.sidebars.left && ws.sidebars.left.collapsed && (editMode || ws.sidebars.left.slots.length > 0)"
+          class="dock-rail vertical left"
+          data-testid="rail-left"
+        >
           <button
             class="dock-rail-chip vertical"
             :class="{ active: !ws.sidebars.left.collapsed }"
@@ -200,13 +366,13 @@
         </div>
 
         <!-- 左侧展开的侧边栏 -->
-        <template v-if="ws.sidebars.left && !ws.sidebars.left.collapsed">
+        <template v-if="shouldShowSidebar('left') && ws.sidebars.left && !ws.sidebars.left.collapsed">
           <section
             class="dock-sidebar vertical"
             :style="{ width: ws.sidebars.left.sizePx + 'px' }"
             data-testid="sidebar-left"
           >
-            <div class="sidebar-header">
+            <div v-if="editMode" class="sidebar-header">
               <span class="sidebar-title">左侧栏 · {{ ws.sidebars.left.slots.length }}</span>
               <div class="sidebar-tools">
                 <button
@@ -216,6 +382,12 @@
                   :data-testid="'weight-mode-left'"
                   @click="onToggleWeightMode('left')"
                 >{{ weightModeOf(ws.sidebars.left) === 'even' ? '均分' : '手动' }}</button>
+                <button
+                  class="weight-mode"
+                  :class="{ manual: ws.sidebars.left.vacancyMode === 'placeholder' }"
+                  title="空缺策略：拉伸填满 / 虚线留位"
+                  @click="onToggleVacancy('left')"
+                >{{ ws.sidebars.left.vacancyMode === 'placeholder' ? '留位' : '拉伸' }}</button>
                 <button title="移至右侧" @click="onMoveSidebar('left', 'right')">→</button>
                 <button title="移至顶部" @click="onMoveSidebar('left', 'top')">↑</button>
                 <button title="移至底部" @click="onMoveSidebar('left', 'bottom')">↓</button>
@@ -224,25 +396,31 @@
                 <button title="移除" @click="onRemoveSidebar('left')">✕</button>
               </div>
             </div>
-            <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.left.slots.length, ws.sidebars.left.weights)">
+            <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.left.slots.length, ws.sidebars.left.weights, placeholderCount(ws.sidebars.left))">
               <template v-for="(slot, idx) in ws.sidebars.left.slots" :key="slot.pid">
                 <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
                   <div class="slot-bar" @click="focusGame(slot.pid)">
-                    <span class="slot-title">#{{ slotOrder(slot.pid) }} · {{ slot.label }}</span>
+                    <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
                     <div class="slot-btns" @click.stop>
-                      <button
-                        class="slot-star"
-                        :class="{ primary: slot.isPrimary }"
-                        title="置主换位"
-                        @click="onSwapPrimary(slot.pid)"
-                      >{{ slot.isPrimary ? '★' : '☆' }}</button>
-                      <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
-                      <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                      <template v-if="editMode">
+                        <button
+                          class="slot-star"
+                          :class="{ primary: slot.isPrimary }"
+                          title="置主换位"
+                          @click="onSwapPrimary(slot.pid)"
+                        >{{ slot.isPrimary ? '★' : '☆' }}</button>
+                        <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
+                        <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                      </template>
                       <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                     </div>
                   </div>
                   <div class="slot-viewport" :data-slot-pid="slot.pid">
-                    <div v-if="inMotion" class="slot-placeholder">
+                    <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                      <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
+                      <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                    </div>
+                    <div v-else-if="inMotion" class="slot-placeholder">
                       <div class="ph-badge">左侧栏</div>
                       <div class="ph-name">{{ slot.label }}</div>
                       <div class="ph-size">{{ slotSizeLabel(slot.pid) }}</div>
@@ -250,12 +428,16 @@
                   </div>
                 </div>
                 <div
-                  v-if="idx < ws.sidebars.left.slots.length - 1"
+                  v-if="idx < ws.sidebars.left.slots.length - 1 || placeholderCount(ws.sidebars.left) > 0"
                   class="slot-splitter horizontal"
-                  @pointerdown="startSlotResize('left', idx, 'y', $event)"
+                  @pointerdown="editMode && startSlotResize('left', idx, 'y', $event)"
                 ></div>
               </template>
-              <div v-if="ws.sidebars.left.slots.length === 0" class="sidebar-empty">
+              <template v-for="ph in placeholderCount(ws.sidebars.left)" :key="'ph-left-' + ph">
+                <div class="dock-slot vacant-slot"><span>虚线留位</span></div>
+                <div v-if="ph < placeholderCount(ws.sidebars.left)" class="slot-splitter horizontal"></div>
+              </template>
+              <div v-if="ws.sidebars.left.slots.length === 0 && placeholderCount(ws.sidebars.left) === 0" class="sidebar-empty">
                 空闲侧边栏 · 可从主区或他处移入游戏
               </div>
             </div>
@@ -263,7 +445,7 @@
           <div
             class="dock-splitter vertical"
             data-testid="splitter-left"
-            @pointerdown="startSidebarResize('left', $event)"
+            @pointerdown="editMode && startSidebarResize('left', $event)"
           ></div>
         </template>
 
@@ -277,23 +459,29 @@
               :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }"
             >
               <div class="slot-bar" @click="focusGame(slot.pid)">
-                <span class="slot-title">#{{ slotOrder(slot.pid) }} · {{ slot.label }}</span>
+                <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
                 <div class="slot-btns" @click.stop>
-                  <button
-                    class="slot-star"
-                    :class="{ primary: slot.isPrimary }"
-                    title="置主换位"
-                    @click="onSwapPrimary(slot.pid)"
-                  >{{ slot.isPrimary ? '★' : '☆' }}</button>
-                  <button title="移入左侧栏" @click="onMoveSlot(slot.pid, 'left')">◧</button>
-                  <button title="移入右侧栏" @click="onMoveSlot(slot.pid, 'right')">◨</button>
-                  <button title="移入底部栏" @click="onMoveSlot(slot.pid, 'bottom')">⬓</button>
-                  <button title="脱离为独立窗" @click="onDetachSlot(slot)">↗</button>
+                  <template v-if="editMode">
+                    <button
+                      class="slot-star"
+                      :class="{ primary: slot.isPrimary }"
+                      title="置主换位"
+                      @click="onSwapPrimary(slot.pid)"
+                    >{{ slot.isPrimary ? '★' : '☆' }}</button>
+                    <button title="移入左侧栏" @click="onMoveSlot(slot.pid, 'left')">◧</button>
+                    <button title="移入右侧栏" @click="onMoveSlot(slot.pid, 'right')">◨</button>
+                    <button title="移入底部栏" @click="onMoveSlot(slot.pid, 'bottom')">⬓</button>
+                    <button title="脱离为独立窗" @click="onDetachSlot(slot)">↗</button>
+                  </template>
                   <button class="danger" title="关闭该游戏" @click="onCloseGame(slot)">✕</button>
                 </div>
               </div>
               <div class="slot-viewport" :data-slot-pid="slot.pid">
-                <div v-if="inMotion" class="slot-placeholder center">
+                <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                  <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
+                  <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                </div>
+                <div v-else-if="inMotion" class="slot-placeholder center">
                   <div class="ph-badge" :class="{ primary: slot.isPrimary }">
                     {{ slot.isPrimary ? '★ 主控视口' : '主画布窗口' }}
                   </div>
@@ -303,24 +491,24 @@
               </div>
             </div>
             <div v-if="ws.centerSlots.length === 0" class="center-empty">
-              主视口区暂无游戏 · 点击侧边栏窗口上的 ⊞ 按钮即可移回主区
+              主视口区暂无游戏 · {{ editMode ? '点击侧边栏窗口上的 ⊞ 按钮即可移回主区' : '点击右上角「编辑布局」调整' }}
             </div>
           </div>
         </main>
 
         <!-- 右侧展开的侧边栏 -->
-        <template v-if="ws.sidebars.right && !ws.sidebars.right.collapsed">
+        <template v-if="shouldShowSidebar('right') && ws.sidebars.right && !ws.sidebars.right.collapsed">
           <div
             class="dock-splitter vertical"
             data-testid="splitter-right"
-            @pointerdown="startSidebarResize('right', $event)"
+            @pointerdown="editMode && startSidebarResize('right', $event)"
           ></div>
           <section
             class="dock-sidebar vertical"
             :style="{ width: ws.sidebars.right.sizePx + 'px' }"
             data-testid="sidebar-right"
           >
-            <div class="sidebar-header">
+            <div v-if="editMode" class="sidebar-header">
               <span class="sidebar-title">右侧栏 · {{ ws.sidebars.right.slots.length }}</span>
               <div class="sidebar-tools">
                 <button
@@ -330,6 +518,12 @@
                   :data-testid="'weight-mode-right'"
                   @click="onToggleWeightMode('right')"
                 >{{ weightModeOf(ws.sidebars.right) === 'even' ? '均分' : '手动' }}</button>
+                <button
+                  class="weight-mode"
+                  :class="{ manual: ws.sidebars.right.vacancyMode === 'placeholder' }"
+                  title="空缺策略：拉伸填满 / 虚线留位"
+                  @click="onToggleVacancy('right')"
+                >{{ ws.sidebars.right.vacancyMode === 'placeholder' ? '留位' : '拉伸' }}</button>
                 <button title="移至左侧" data-testid="move-right-to-left" @click="onMoveSidebar('right', 'left')">←</button>
                 <button title="移至顶部" @click="onMoveSidebar('right', 'top')">↑</button>
                 <button title="移至底部" @click="onMoveSidebar('right', 'bottom')">↓</button>
@@ -338,25 +532,31 @@
                 <button title="移除" @click="onRemoveSidebar('right')">✕</button>
               </div>
             </div>
-            <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.right.slots.length, ws.sidebars.right.weights)">
+            <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.right.slots.length, ws.sidebars.right.weights, placeholderCount(ws.sidebars.right))">
               <template v-for="(slot, idx) in ws.sidebars.right.slots" :key="slot.pid">
                 <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
                   <div class="slot-bar" @click="focusGame(slot.pid)">
-                    <span class="slot-title">#{{ slotOrder(slot.pid) }} · {{ slot.label }}</span>
+                    <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
                     <div class="slot-btns" @click.stop>
-                      <button
-                        class="slot-star"
-                        :class="{ primary: slot.isPrimary }"
-                        title="置主换位"
-                        @click="onSwapPrimary(slot.pid)"
-                      >{{ slot.isPrimary ? '★' : '☆' }}</button>
-                      <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
-                      <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                      <template v-if="editMode">
+                        <button
+                          class="slot-star"
+                          :class="{ primary: slot.isPrimary }"
+                          title="置主换位"
+                          @click="onSwapPrimary(slot.pid)"
+                        >{{ slot.isPrimary ? '★' : '☆' }}</button>
+                        <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
+                        <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                      </template>
                       <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                     </div>
                   </div>
                   <div class="slot-viewport" :data-slot-pid="slot.pid">
-                    <div v-if="inMotion" class="slot-placeholder">
+                    <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                      <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
+                      <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                    </div>
+                    <div v-else-if="inMotion" class="slot-placeholder">
                       <div class="ph-badge">右侧栏</div>
                       <div class="ph-name">{{ slot.label }}</div>
                       <div class="ph-size">{{ slotSizeLabel(slot.pid) }}</div>
@@ -364,12 +564,16 @@
                   </div>
                 </div>
                 <div
-                  v-if="idx < ws.sidebars.right.slots.length - 1"
+                  v-if="idx < ws.sidebars.right.slots.length - 1 || placeholderCount(ws.sidebars.right) > 0"
                   class="slot-splitter horizontal"
-                  @pointerdown="startSlotResize('right', idx, 'y', $event)"
+                  @pointerdown="editMode && startSlotResize('right', idx, 'y', $event)"
                 ></div>
               </template>
-              <div v-if="ws.sidebars.right.slots.length === 0" class="sidebar-empty">
+              <template v-for="ph in placeholderCount(ws.sidebars.right)" :key="'ph-right-' + ph">
+                <div class="dock-slot vacant-slot"><span>虚线留位</span></div>
+                <div v-if="ph < placeholderCount(ws.sidebars.right)" class="slot-splitter horizontal"></div>
+              </template>
+              <div v-if="ws.sidebars.right.slots.length === 0 && placeholderCount(ws.sidebars.right) === 0" class="sidebar-empty">
                 空闲侧边栏 · 可从主区或他处移入游戏
               </div>
             </div>
@@ -377,7 +581,11 @@
         </template>
 
         <!-- 右侧 IDEA 边缘停靠轨（仅折叠时显示） -->
-        <div v-if="ws.sidebars.right && ws.sidebars.right.collapsed" class="dock-rail vertical right" data-testid="rail-right">
+        <div
+          v-if="ws.sidebars.right && ws.sidebars.right.collapsed && (editMode || ws.sidebars.right.slots.length > 0)"
+          class="dock-rail vertical right"
+          data-testid="rail-right"
+        >
           <button
             class="dock-rail-chip vertical"
             :class="{ active: !ws.sidebars.right.collapsed }"
@@ -390,18 +598,18 @@
       </div>
 
       <!-- 底部展开的侧边栏 -->
-      <template v-if="ws.sidebars.bottom && !ws.sidebars.bottom.collapsed">
+      <template v-if="shouldShowSidebar('bottom') && ws.sidebars.bottom && !ws.sidebars.bottom.collapsed">
         <div
           class="dock-splitter horizontal"
           data-testid="splitter-bottom"
-          @pointerdown="startSidebarResize('bottom', $event)"
+          @pointerdown="editMode && startSidebarResize('bottom', $event)"
         ></div>
         <section
           class="dock-sidebar horizontal"
           :style="{ height: ws.sidebars.bottom.sizePx + 'px' }"
           data-testid="sidebar-bottom"
         >
-          <div class="sidebar-header">
+          <div v-if="editMode" class="sidebar-header">
             <span class="sidebar-title">底部栏 · {{ ws.sidebars.bottom.slots.length }} 窗</span>
             <div class="sidebar-tools">
               <button
@@ -411,6 +619,12 @@
                 :data-testid="'weight-mode-bottom'"
                 @click="onToggleWeightMode('bottom')"
               >{{ weightModeOf(ws.sidebars.bottom) === 'even' ? '均分' : '手动' }}</button>
+              <button
+                class="weight-mode"
+                :class="{ manual: ws.sidebars.bottom.vacancyMode === 'placeholder' }"
+                title="空缺策略：拉伸填满 / 虚线留位"
+                @click="onToggleVacancy('bottom')"
+              >{{ ws.sidebars.bottom.vacancyMode === 'placeholder' ? '留位' : '拉伸' }}</button>
               <button title="移至左侧" @click="onMoveSidebar('bottom', 'left')">←</button>
               <button title="移至右侧" @click="onMoveSidebar('bottom', 'right')">→</button>
               <button title="移至顶部" @click="onMoveSidebar('bottom', 'top')">↑</button>
@@ -419,25 +633,31 @@
               <button title="移除" @click="onRemoveSidebar('bottom')">✕</button>
             </div>
           </div>
-          <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.bottom.slots.length, ws.sidebars.bottom.weights)">
+          <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.bottom.slots.length, ws.sidebars.bottom.weights, placeholderCount(ws.sidebars.bottom))">
             <template v-for="(slot, idx) in ws.sidebars.bottom.slots" :key="slot.pid">
               <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
                 <div class="slot-bar" @click="focusGame(slot.pid)">
-                  <span class="slot-title">#{{ slotOrder(slot.pid) }} · {{ slot.label }}</span>
+                  <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
                   <div class="slot-btns" @click.stop>
-                    <button
-                      class="slot-star"
-                      :class="{ primary: slot.isPrimary }"
-                      title="置主换位"
-                      @click="onSwapPrimary(slot.pid)"
-                    >{{ slot.isPrimary ? '★' : '☆' }}</button>
-                    <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
-                    <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                    <template v-if="editMode">
+                      <button
+                        class="slot-star"
+                        :class="{ primary: slot.isPrimary }"
+                        title="置主换位"
+                        @click="onSwapPrimary(slot.pid)"
+                      >{{ slot.isPrimary ? '★' : '☆' }}</button>
+                      <button title="移至主区" @click="onMoveSlot(slot.pid, 'center')">⊞</button>
+                      <button title="脱离" @click="onDetachSlot(slot)">↗</button>
+                    </template>
                     <button class="danger" title="关闭" @click="onCloseGame(slot)">✕</button>
                   </div>
                 </div>
                 <div class="slot-viewport" :data-slot-pid="slot.pid">
-                  <div v-if="inMotion" class="slot-placeholder">
+                  <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                    <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
+                    <span class="slot-frozen-badge">调整中 · 松手贴合</span>
+                  </div>
+                  <div v-else-if="inMotion" class="slot-placeholder">
                     <div class="ph-badge">底部栏</div>
                     <div class="ph-name">{{ slot.label }}</div>
                     <div class="ph-size">{{ slotSizeLabel(slot.pid) }}</div>
@@ -445,12 +665,16 @@
                 </div>
               </div>
               <div
-                v-if="idx < ws.sidebars.bottom.slots.length - 1"
+                v-if="idx < ws.sidebars.bottom.slots.length - 1 || placeholderCount(ws.sidebars.bottom) > 0"
                 class="slot-splitter vertical"
-                @pointerdown="startSlotResize('bottom', idx, 'x', $event)"
+                @pointerdown="editMode && startSlotResize('bottom', idx, 'x', $event)"
               ></div>
             </template>
-            <div v-if="ws.sidebars.bottom.slots.length === 0" class="sidebar-empty">
+            <template v-for="ph in placeholderCount(ws.sidebars.bottom)" :key="'ph-bottom-' + ph">
+              <div class="dock-slot vacant-slot"><span>虚线留位</span></div>
+              <div v-if="ph < placeholderCount(ws.sidebars.bottom)" class="slot-splitter vertical"></div>
+            </template>
+            <div v-if="ws.sidebars.bottom.slots.length === 0 && placeholderCount(ws.sidebars.bottom) === 0" class="sidebar-empty">
               空闲底部栏 · 点击任意窗口标题条上的 ⬓ 即可移入
             </div>
           </div>
@@ -458,7 +682,11 @@
       </template>
 
       <!-- 底部 IDEA 边缘停靠轨（仅折叠时显示） -->
-      <div v-if="ws.sidebars.bottom && ws.sidebars.bottom.collapsed" class="dock-rail horizontal bottom" data-testid="rail-bottom">
+      <div
+        v-if="ws.sidebars.bottom && ws.sidebars.bottom.collapsed && (editMode || ws.sidebars.bottom.slots.length > 0)"
+        class="dock-rail horizontal bottom"
+        data-testid="rail-bottom"
+      >
         <button
           class="dock-rail-chip"
           :class="{ active: !ws.sidebars.bottom.collapsed }"
@@ -469,6 +697,7 @@
           <span class="rail-state">{{ ws.sidebars.bottom.collapsed ? '展开' : '收起' }}</span>
         </button>
       </div>
+      </template>
     </div>
 
     <!-- 窗口边缘缩放条：网页内容窗口会把鼠标吃掉，容器窗口原生的边缘命中测试收不到消息，
@@ -480,6 +709,23 @@
       :data-testid="'resize-' + edge"
       @pointerdown="startWindowResize(edge, $event)"
     ></div>
+
+    <!-- 多容器保存范围确认弹窗 -->
+    <div v-if="saveModalOpen" class="dock-modal-backdrop" @click.self="closeSaveModal">
+      <div class="dock-modal-card" role="dialog" aria-modal="true" aria-label="保存容器布局">
+        <h4>保存容器布局</h4>
+        <p>当前启动组存在多个容器或分窗，请选择保存范围：</p>
+        <div class="dock-modal-actions">
+          <button type="button" class="dock-modal-btn" data-testid="btn-save-single" @click="performSave('single')">
+            仅保存当前容器
+          </button>
+          <button type="button" class="dock-modal-btn primary" data-testid="btn-save-group" @click="performSave('group')">
+            保存启动组全部容器及窗口
+          </button>
+          <button type="button" class="dock-modal-btn ghost" @click="closeSaveModal">取消</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -498,6 +744,7 @@ import {
   removeSidebar,
   resizeSidebar,
   setSidebarWeightMode,
+  setZoneVacancyMode,
   swapSlotWithPrimary,
   toggleSidebarCollapse,
   weightModeOf,
@@ -509,8 +756,21 @@ import {
 } from "./dockState";
 import { buildPresetWorkspace, normalizePresetId, type BuiltinPreset, type PresetId } from "./presetLayout";
 import { refitWorkspace, shouldRestoreLayout } from "./dockPresetApply";
+import {
+  dragRuleSplitter,
+  solveRuleTree,
+  type RuleSplitter,
+  type SolvedRuleTree,
+} from "./ruleTree";
 
-type PeerDock = { id: string; name: string; count: number };
+type PeerDock = {
+  id: string;
+  name: string;
+  count: number;
+  isOrigin?: boolean;
+  originName?: string;
+  createdSeq?: number;
+};
 
 declare global {
   interface Window {
@@ -520,6 +780,8 @@ declare global {
     __dockSyncSlots?: (payloadJson: string) => Promise<void> | void;
     __dockFocusGame?: (pid: number) => Promise<void> | void;
     __dockControl?: (action: "min" | "max" | "close") => Promise<void> | void;
+    __dockSetTitle?: (title: string) => Promise<void> | void;
+    __dockSetSnapshots?: (snapshots: Record<string, string>) => void;
     __dockSetNativeMotion?: (active: boolean) => void;
     __dockOnDragEnd?: () => void;
     __dockOnNativeResize?: () => void;
@@ -545,7 +807,22 @@ const ws = ref<DockWorkspaceState>(
   buildInitialWorkspace("l_top_right", [], dockIdParam, "主游戏容器", true)
 );
 const otherDocks = ref<PeerDock[]>([]);
+const frozenPeers = ref<PeerDock[]>([]);
+const editMode = ref(false);
+const isOrigin = ref(true);
+const originDockId = ref("");
+const originName = ref("");
+const editingName = ref(false);
+const draftName = ref("");
+const nameInputRef = ref<HTMLInputElement | null>(null);
+const saveModalOpen = ref(false);
 const inMotion = ref(false);
+const slotSnapshots = ref<Record<number, string>>({});
+const bodyEl = ref<HTMLElement | null>(null);
+const bodySize = ref({
+  w: Math.max(480, window.innerWidth - 2),
+  h: Math.max(320, window.innerHeight - 36),
+});
 const openMenu = ref<"" | "addSidebar" | "mergeDock">("");
 const focusedPid = ref<number>(0);
 const slotSizes = ref<Record<number, { w: number; h: number }>>({});
@@ -595,6 +872,30 @@ const totalSlotCount = computed(() => {
   return n;
 });
 
+const ruleTreeSolved = computed<SolvedRuleTree | null>(() => {
+  if (!ws.value.ruleTree) return null;
+  const slots = allMockSlots();
+  return solveRuleTree(ws.value.ruleTree, slots, bodySize.value.w, bodySize.value.h, {
+    slotBarH: editMode.value ? 24 : 20,
+    gap: editMode.value ? 4 : 2,
+  });
+});
+
+function makeMockSnapshot(label: string, isPrimary?: boolean): string {
+  const bg = isPrimary ? "#1d1810" : "#12151c";
+  const fg = isPrimary ? "#d8b47c" : "#a5a29c";
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="320" height="180"><rect width="320" height="180" fill="${bg}"/><rect x="8" y="8" width="304" height="164" fill="none" stroke="${fg}" stroke-opacity="0.35" stroke-dasharray="6 4"/><text x="160" y="96" fill="${fg}" font-size="16" font-family="sans-serif" text-anchor="middle">${label.replace(/[<>&"]/g, "")}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
+function populateMockSnapshots() {
+  const next: Record<number, string> = {};
+  for (const sl of allMockSlots()) {
+    next[sl.pid] = makeMockSnapshot(sl.label, sl.isPrimary);
+  }
+  slotSnapshots.value = next;
+}
+
 const centerGridStyle = computed(() => {
   const n = ws.value.centerSlots.length;
   const centerCols = ws.value.centerCols;
@@ -617,24 +918,42 @@ const centerGridStyle = computed(() => {
   };
 });
 
-function rowGridStyle(len: number, weights: number[]) {
-  if (len <= 0) return {};
+function placeholderCount(sb?: DockSidebarPane): number {
+  if (!sb || sb.vacancyMode !== "placeholder") return 0;
+  return Math.max(0, (sb.capacity ?? sb.slots.length) - sb.slots.length);
+}
+
+function shouldShowSidebar(side: DockSide): boolean {
+  const sb = ws.value.sidebars[side];
+  if (!sb) return false;
+  if (!editMode.value && sb.slots.length === 0 && placeholderCount(sb) === 0) return false;
+  return true;
+}
+
+function rowGridStyle(len: number, weights: number[], phCount = 0) {
+  const total = len + phCount;
+  if (total <= 0) return {};
   const w = normalizeWeights(len, weights);
+  const fullW = phCount > 0 ? [...w, ...Array(phCount).fill(len > 0 ? w.reduce((a, b) => a + b, 0) / len : 1)] : w;
+  const seam = editMode.value ? "5px" : "2px";
   const parts: string[] = [];
-  for (let i = 0; i < w.length; i++) {
-    parts.push(`${w[i]}fr`);
-    if (i < w.length - 1) parts.push("5px");
+  for (let i = 0; i < fullW.length; i++) {
+    parts.push(`${fullW[i]}fr`);
+    if (i < fullW.length - 1) parts.push(seam);
   }
   return { gridTemplateColumns: parts.join(" ") };
 }
 
-function colGridStyle(len: number, weights: number[]) {
-  if (len <= 0) return {};
+function colGridStyle(len: number, weights: number[], phCount = 0) {
+  const total = len + phCount;
+  if (total <= 0) return {};
   const w = normalizeWeights(len, weights);
+  const fullW = phCount > 0 ? [...w, ...Array(phCount).fill(len > 0 ? w.reduce((a, b) => a + b, 0) / len : 1)] : w;
+  const seam = editMode.value ? "5px" : "2px";
   const parts: string[] = [];
-  for (let i = 0; i < w.length; i++) {
-    parts.push(`${w[i]}fr`);
-    if (i < w.length - 1) parts.push("5px");
+  for (let i = 0; i < fullW.length; i++) {
+    parts.push(`${fullW[i]}fr`);
+    if (i < fullW.length - 1) parts.push(seam);
   }
   return { gridTemplateRows: parts.join(" ") };
 }
@@ -705,8 +1024,22 @@ function setMotion(active: boolean) {
 function closeMenus() {
   if (openMenu.value) {
     openMenu.value = "";
-    setCover(false);
+    if (!saveModalOpen.value) {
+      setCover(false);
+    }
   }
+}
+
+function snapshotPeers() {
+  frozenPeers.value = [...otherDocks.value].sort((a, b) => {
+    const ao = a.isOrigin === false ? 1 : 0;
+    const bo = b.isOrigin === false ? 1 : 0;
+    if (ao !== bo) return ao - bo;
+    const as = a.createdSeq ?? 0;
+    const bs = b.createdSeq ?? 0;
+    if (as !== bs) return as - bs;
+    return a.id.localeCompare(b.id);
+  });
 }
 
 function toggleMenu(menu: "addSidebar" | "mergeDock") {
@@ -714,8 +1047,52 @@ function toggleMenu(menu: "addSidebar" | "mergeDock") {
     closeMenus();
     return;
   }
+  if (menu === "mergeDock") {
+    snapshotPeers();
+  }
   openMenu.value = menu;
   setCover(true);
+}
+
+async function toggleEditMode() {
+  editMode.value = !editMode.value;
+  if (!editMode.value) {
+    editingName.value = false;
+    closeMenus();
+  }
+  await nextTick();
+  performSyncSlots(true);
+}
+
+async function startRename() {
+  if (!editMode.value && !isMock) return;
+  draftName.value = ws.value.name || "游戏容器";
+  editingName.value = true;
+  await nextTick();
+  nameInputRef.value?.focus();
+  nameInputRef.value?.select();
+}
+
+function cancelRename() {
+  editingName.value = false;
+}
+
+function commitRename() {
+  if (!editingName.value) return;
+  editingName.value = false;
+  const trimmed = draftName.value.trim();
+  if (!trimmed || trimmed === ws.value.name) return;
+  ws.value = { ...ws.value, name: trimmed };
+  window.__dockSetTitle?.(trimmed);
+  dirty.value = true;
+  if (!isMock) {
+    fetch("/api/dock/rename", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dockId: ws.value.dockId, name: trimmed }),
+    }).catch(() => {});
+  }
+  showToast("已重命名");
 }
 
 function onTitleMouseDown(e: MouseEvent) {
@@ -777,17 +1154,49 @@ function showToast(msg: string) {
   }, 1500);
 }
 
-/** 保存：把当前排列写回启动组（容器预设随之记成自定义），下次启动按它摆 */
-function saveLayout() {
-  if (isMock) {
-    dirty.value = false;
-    showToast("已保存");
+/** 保存入口：单原始容器直接保存，存在多容器或分窗时弹出范围确认 */
+function onClickSave() {
+  if (otherDocks.value.length === 0 && isOrigin.value) {
+    void performSave("single");
     return;
   }
-  persistLayout(true);
-  dirty.value = false;
-  rememberSaved();
-  showToast("已保存");
+  closeMenus();
+  saveModalOpen.value = true;
+  setCover(true);
+}
+
+function closeSaveModal() {
+  if (!saveModalOpen.value) return;
+  saveModalOpen.value = false;
+  if (!openMenu.value) {
+    setCover(false);
+  }
+}
+
+async function performSave(scope: "single" | "group") {
+  closeSaveModal();
+  if (isMock) {
+    dirty.value = false;
+    rememberSaved();
+    showToast(scope === "group" ? "已保存全部容器" : "已保存当前容器");
+    return;
+  }
+  try {
+    await fetch("/api/dock/save", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        dockId: ws.value.dockId,
+        layoutJson: JSON.stringify(ws.value),
+        scope,
+      }),
+    });
+    dirty.value = false;
+    rememberSaved();
+    showToast(scope === "group" ? "已保存全部容器" : "已保存当前容器");
+  } catch {
+    showToast("保存失败");
+  }
 }
 
 /** 重置：放弃本次的手动调整，回到启动时（或上次保存 / 切预设时）的排列 */
@@ -819,6 +1228,14 @@ function onToggleWeightMode(side: DockSide) {
   if (!pane) return;
   const next = weightModeOf(pane) === "even" ? "manual" : "even";
   applyWorkspace(setSidebarWeightMode(ws.value, side, next));
+}
+
+function onToggleVacancy(side: DockSide) {
+  const pane = ws.value.sidebars[side];
+  if (!pane) return;
+  const nextMode = pane.vacancyMode === "placeholder" ? "stretch" : "placeholder";
+  const nextCap = nextMode === "placeholder" ? Math.max(pane.capacity ?? 0, pane.slots.length + 1, 2) : pane.slots.length;
+  applyWorkspace(setZoneVacancyMode(ws.value, side, nextMode, nextCap));
 }
 
 function onAddSidebar(side: DockSide) {
@@ -867,6 +1284,9 @@ function toggleAutoSwap() {
  */
 function runSplitterDrag(ev: PointerEvent, onMove: (e: PointerEvent) => void) {
   ev.preventDefault();
+  if (isMock) {
+    populateMockSnapshots();
+  }
   inMotion.value = true;
   setMotion(true);
   let finished = false;
@@ -883,11 +1303,28 @@ function runSplitterDrag(ev: PointerEvent, onMove: (e: PointerEvent) => void) {
     persistLayout(false);
     await nextTick();
     performSyncSlots();
+    window.setTimeout(() => {
+      if (!inMotion.value) slotSnapshots.value = {};
+    }, 120);
   };
   window.addEventListener("pointermove", onMove);
   window.addEventListener("pointerup", finish);
   window.addEventListener("pointercancel", finish);
   window.addEventListener("blur", finish);
+}
+
+function startRuleTreeSplitterDrag(sp: RuleSplitter, ev: PointerEvent) {
+  if (!ws.value.ruleTree) return;
+  const startCoord = sp.axis === "vertical" ? ev.clientX : ev.clientY;
+  const totalPx = Math.max(120, sp.axis === "vertical" ? bodySize.value.w : bodySize.value.h);
+  const baseTree = ws.value.ruleTree;
+  runSplitterDrag(ev, (e) => {
+    const delta = (sp.axis === "vertical" ? e.clientX : e.clientY) - startCoord;
+    ws.value = {
+      ...ws.value,
+      ruleTree: dragRuleSplitter(baseTree, sp.parentId, sp.index, delta / totalPx),
+    };
+  });
 }
 
 function startSidebarResize(side: DockSide, ev: PointerEvent) {
@@ -1140,7 +1577,7 @@ async function runDockCommand(json: string) {
       return;
     }
     case "save": {
-      saveLayout();
+      void performSave("single");
       return;
     }
     case "reset": {
@@ -1226,21 +1663,31 @@ function performSyncSlots(force = false) {
   const nextSizes: Record<number, { w: number; h: number }> = {};
   const viewportRects = collectViewportRects();
 
-  for (const sl of ws.value.centerSlots) {
-    const r = viewportRects.get(sl.pid);
-    if (r) {
-      visibleMap.set(sl.pid, r);
-      nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
-    }
-  }
-  for (const s of allSides) {
-    const sb = ws.value.sidebars[s];
-    if (!sb || sb.collapsed) continue;
-    for (const sl of sb.slots) {
+  if (ruleTreeSolved.value) {
+    for (const sl of allMockSlots()) {
       const r = viewportRects.get(sl.pid);
       if (r) {
         visibleMap.set(sl.pid, r);
         nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
+      }
+    }
+  } else {
+    for (const sl of ws.value.centerSlots) {
+      const r = viewportRects.get(sl.pid);
+      if (r) {
+        visibleMap.set(sl.pid, r);
+        nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
+      }
+    }
+    for (const s of allSides) {
+      const sb = ws.value.sidebars[s];
+      if (!sb || sb.collapsed) continue;
+      for (const sl of sb.slots) {
+        const r = viewportRects.get(sl.pid);
+        if (r) {
+          visibleMap.set(sl.pid, r);
+          nextSizes[sl.pid] = { w: Math.round(r.width), h: Math.round(r.height) };
+        }
       }
     }
   }
@@ -1331,6 +1778,12 @@ async function refreshRemoteState() {
     if (!data?.ok || !data.dock) return;
     const d = data.dock;
     otherDocks.value = Array.isArray(d.otherDocks) ? d.otherDocks : [];
+    isOrigin.value = d.isOrigin !== false;
+    originDockId.value = d.originDockId || "";
+    originName.value = d.originName || "";
+    if (!editingName.value && d.name && d.name !== ws.value.name) {
+      ws.value = { ...ws.value, name: d.name };
+    }
     const remoteSlots: DockSlotItem[] = Array.isArray(d.slots) ? d.slots : [];
     lastRemoteSlots = remoteSlots;
 
@@ -1435,10 +1888,38 @@ function loadMockWorkspace() {
   pristine = true;
   lastPresetW = window.innerWidth - 2;
   lastPresetH = window.innerHeight - 36;
-  otherDocks.value = [{ id: "dock-peer-1", name: "副屏容器", count: 2 }];
+  isOrigin.value = true;
+  originDockId.value = "dock-mock";
+  originName.value = "";
+  otherDocks.value = [
+    { id: "dock-peer-1", name: "副屏容器", count: 2, isOrigin: true, createdSeq: 1 },
+    { id: "dock-peer-2", name: "小号 · 霞谷（分窗）", count: 1, isOrigin: false, originName: "IDEA 游戏工作台", createdSeq: 2 },
+  ];
+}
+
+function onDocKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    if (saveModalOpen.value) {
+      closeSaveModal();
+    } else if (openMenu.value) {
+      closeMenus();
+    }
+  }
 }
 
 onMounted(async () => {
+  window.__dockSetSnapshots = (snaps: Record<string, string>) => {
+    const next: Record<number, string> = {};
+    if (snaps && typeof snaps === "object") {
+      for (const [k, v] of Object.entries(snaps)) {
+        const pid = Number(k);
+        if (pid > 0 && typeof v === "string" && v) {
+          next[pid] = v;
+        }
+      }
+    }
+    slotSnapshots.value = next;
+  };
   window.__dockSetNativeMotion = (active: boolean) => {
     inMotion.value = active;
     if (!active) {
@@ -1446,6 +1927,9 @@ onMounted(async () => {
       // 缩放过程中预设重排被 inMotion 挡掉了（用户停住超过防抖时间再松手时不会再有
       // 尺寸事件），结束时补排一次，否则预设排列要等下次缩放才跟上
       schedulePresetRefit();
+      window.setTimeout(() => {
+        if (!inMotion.value) slotSnapshots.value = {};
+      }, 120);
     }
   };
   window.__dockOnDragEnd = () => {
@@ -1461,10 +1945,15 @@ onMounted(async () => {
     schedulePresetRefit();
   };
   window.__dockCloseMenus = () => {
+    if (saveModalOpen.value) {
+      closeSaveModal();
+    }
     if (openMenu.value) {
       openMenu.value = "";
+      setCover(false);
     }
   };
+  window.addEventListener("keydown", onDocKeyDown);
   window.__dockRebuildPreset = (preset: string) => {
     const p = normalizePresetId(preset);
     if (p === "custom") return;
@@ -1491,12 +1980,21 @@ onMounted(async () => {
   };
 
   ro = new ResizeObserver(() => {
+    if (bodyEl.value) {
+      const br = bodyEl.value.getBoundingClientRect();
+      if (br.width > 100 && br.height > 100) {
+        bodySize.value = { w: Math.round(br.width), h: Math.round(br.height) };
+      }
+    }
     if (!inMotion.value) {
       scheduleSyncSlots(30);
       schedulePresetRefit();
     }
   });
   ro.observe(document.documentElement);
+  if (bodyEl.value) {
+    ro.observe(bodyEl.value);
+  }
 
   if (isMock) {
     loadMockWorkspace();
@@ -1513,6 +2011,7 @@ onMounted(async () => {
 });
 
 onBeforeUnmount(() => {
+  window.removeEventListener("keydown", onDocKeyDown);
   if (syncTimer !== null) window.clearTimeout(syncTimer);
   if (pollTimer !== null) window.clearInterval(pollTimer);
   if (healTimer !== null) window.clearInterval(healTimer);
@@ -1528,9 +2027,9 @@ onBeforeUnmount(() => {
   height: 100vh;
   display: flex;
   flex-direction: column;
-  background: #0d1016;
-  color: #e4e8f0;
-  border: 1px solid #262d3d;
+  background: #09090a;
+  color: #f4f2ef;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   overflow: hidden;
   user-select: none;
   font-family: "Microsoft YaHei UI", "Segoe UI", sans-serif;
@@ -1543,52 +2042,99 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 0 8px 0 10px;
-  background: #141923;
-  border-bottom: 1px solid #252c3b;
+  background: #101012;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   cursor: move;
 }
 
 .dock-title-left {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   min-width: 0;
 }
 
 .dock-status-dot {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
-  background: #38d399;
-  box-shadow: 0 0 8px rgba(56, 211, 153, 0.5);
+  background: #53b888;
 }
 
 .dock-status-dot.motion {
-  background: #e5a93c;
-  box-shadow: 0 0 8px rgba(229, 169, 60, 0.65);
+  background: #d8b47c;
+}
+
+.dock-origin-badge {
+  font-size: 10px;
+  padding: 1px 5px;
+  border-radius: 3px;
+  background: rgba(216, 180, 124, 0.14);
+  color: #d8b47c;
+  border: 1px solid rgba(216, 180, 124, 0.35);
+  white-space: nowrap;
+}
+
+.dock-origin-badge.detached {
+  background: rgba(255, 255, 255, 0.06);
+  color: #a5a29c;
+  border-color: rgba(255, 255, 255, 0.14);
+}
+
+.dock-origin-badge.mini {
+  margin-right: 5px;
 }
 
 .dock-name {
   font-size: 13px;
   font-weight: 600;
+  color: #f4f2ef;
   white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dock-name-input {
+  width: 150px;
+  height: 22px;
+  padding: 0 6px;
+  border-radius: 4px;
+  border: 1px solid #d8b47c;
+  background: #161619;
+  color: #f4f2ef;
+  font-size: 12px;
+  outline: none;
+}
+
+.dock-rename-btn {
+  border: none;
+  background: transparent;
+  color: #a5a29c;
+  font-size: 12px;
+  cursor: pointer;
+  padding: 0 3px;
+}
+
+.dock-rename-btn:hover {
+  color: #d8b47c;
 }
 
 .dock-count-badge {
   font-size: 11px;
   padding: 1px 6px;
   border-radius: 4px;
-  background: #1e2533;
-  color: #9ba7be;
+  background: #161619;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #a5a29c;
 }
 
 .dock-motion-pill {
   font-size: 11px;
   padding: 1px 7px;
   border-radius: 4px;
-  background: rgba(229, 169, 60, 0.16);
-  color: #f3c46b;
-  border: 1px solid rgba(229, 169, 60, 0.35);
+  background: rgba(216, 180, 124, 0.14);
+  color: #d8b47c;
+  border: 1px solid rgba(216, 180, 124, 0.35);
 }
 
 .dock-title-actions {
@@ -1607,49 +2153,70 @@ onBeforeUnmount(() => {
   padding: 0 8px;
   font-size: 11px;
   border-radius: 4px;
-  border: 1px solid #2a3244;
-  background: #1a202c;
-  color: #cbd5e1;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #161619;
+  color: #cfccc6;
   cursor: pointer;
 }
 
 .dock-tool-btn:hover {
-  background: #232b3b;
-  color: #fff;
+  background: #1e1e22;
+  color: #f4f2ef;
 }
 
 .dock-tool-btn.active {
-  border-color: #e5a93c;
-  color: #f5ca73;
-  background: rgba(229, 169, 60, 0.12);
+  border-color: #d8b47c;
+  color: #d8b47c;
+  background: rgba(216, 180, 124, 0.14);
 }
 
 .dock-tool-btn.accent {
-  border-color: #3b5998;
-  color: #93c5fd;
+  border-color: rgba(216, 180, 124, 0.35);
+  color: #d8b47c;
 }
 
 .dock-dropdown {
   position: absolute;
   top: 28px;
   right: 0;
-  min-width: 196px;
-  background: #161b26;
-  border: 1px solid #30394d;
+  min-width: 204px;
+  background: #161619;
+  border: 1px solid rgba(255, 255, 255, 0.12);
   border-radius: 6px;
   padding: 6px;
-  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.55);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.65);
   z-index: 999;
 }
 
 .dock-dropdown.wide {
-  min-width: 240px;
+  min-width: 256px;
+}
+
+.dock-dropdown-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 2px 6px 6px;
 }
 
 .dock-dropdown-title {
   font-size: 11px;
-  color: #8290a8;
-  padding: 2px 6px 6px;
+  color: #a5a29c;
+}
+
+.dock-refresh-btn {
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #101012;
+  color: #cfccc6;
+  font-size: 10px;
+  border-radius: 3px;
+  padding: 1px 6px;
+  cursor: pointer;
+}
+
+.dock-refresh-btn:hover {
+  border-color: #d8b47c;
+  color: #d8b47c;
 }
 
 .dock-dropdown-item {
@@ -1835,42 +2402,48 @@ onBeforeUnmount(() => {
 .dock-sidebar {
   display: flex;
   flex-direction: column;
-  background: #121722;
+  background: #101012;
   flex-shrink: 0;
   min-width: 140px;
   min-height: 120px;
 }
 
 .sidebar-header {
-  height: 26px;
-  flex: 0 0 26px;
+  min-height: 26px;
+  flex: 0 0 auto;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 0 6px 0 8px;
-  background: #161c29;
-  border-bottom: 1px solid #242b3a;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 3px 6px 3px 8px;
+  background: #161619;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
 }
 
 .sidebar-title {
   font-size: 11px;
   font-weight: 600;
-  color: #a8b3c7;
+  color: #a5a29c;
+  white-space: nowrap;
 }
 
 .sidebar-tools {
   display: flex;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 2px;
 }
 
 .sidebar-tools button {
   height: 20px;
-  padding: 0 5px;
+  padding: 0 4px;
   border: none;
   border-radius: 3px;
   background: transparent;
   color: #8b97ad;
-  font-size: 11px;
+  font-size: 10px;
+  white-space: nowrap;
   cursor: pointer;
 }
 
@@ -1996,14 +2569,14 @@ onBeforeUnmount(() => {
 /* 分割线 */
 .dock-splitter,
 .slot-splitter {
-  background: #1b2230;
+  background: rgba(255, 255, 255, 0.06);
   transition: background 0.12s;
   flex-shrink: 0;
 }
 
 .dock-splitter:hover,
 .slot-splitter:hover {
-  background: #3b82f6;
+  background: #d8b47c;
 }
 
 .dock-splitter.vertical,
@@ -2018,13 +2591,36 @@ onBeforeUnmount(() => {
   cursor: row-resize;
 }
 
+.dock-shell.play-mode .dock-splitter.vertical,
+.dock-shell.play-mode .slot-splitter.vertical {
+  width: 2px;
+  cursor: default;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.dock-shell.play-mode .dock-splitter.horizontal,
+.dock-shell.play-mode .slot-splitter.horizontal {
+  height: 2px;
+  cursor: default;
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.dock-shell.play-mode .dock-splitter:hover,
+.dock-shell.play-mode .slot-splitter:hover {
+  background: rgba(255, 255, 255, 0.04);
+}
+
 /* 中央主视口区 */
 .dock-center {
   flex: 1;
   min-width: 0;
   min-height: 0;
   padding: 5px;
-  background: #0d1016;
+  background: #09090a;
+}
+
+.dock-shell.play-mode .dock-center {
+  padding: 3px;
 }
 
 .center-grid {
@@ -2034,24 +2630,37 @@ onBeforeUnmount(() => {
   gap: 5px;
 }
 
+.dock-shell.play-mode .center-grid {
+  gap: 3px;
+}
+
 /* 单个游戏槽位 */
 .dock-slot {
   display: flex;
   flex-direction: column;
   min-width: 0;
   min-height: 0;
-  border: 1px solid #262e40;
+  border: 1px solid rgba(255, 255, 255, 0.08);
   border-radius: 4px;
   overflow: hidden;
-  background: #090b10;
+  background: #09090a;
 }
 
 .dock-slot.focused {
-  border-color: #38bdf8;
+  border-color: rgba(255, 255, 255, 0.28);
 }
 
 .dock-slot.primary {
-  border-color: #d99b32;
+  border-color: rgba(216, 180, 124, 0.65);
+}
+
+.dock-slot.vacant-slot {
+  border: 1px dashed rgba(255, 255, 255, 0.18);
+  background: rgba(255, 255, 255, 0.02);
+  align-items: center;
+  justify-content: center;
+  color: #7a7670;
+  font-size: 11px;
 }
 
 .slot-bar {
@@ -2061,26 +2670,32 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: space-between;
   padding: 0 4px 0 8px;
-  background: #181e2b;
-  border-bottom: 1px solid #242c3c;
+  background: #161619;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
 }
 
+.dock-shell.play-mode .slot-bar {
+  height: 20px;
+  flex: 0 0 20px;
+  background: #101012;
+}
+
 .dock-slot.primary .slot-bar {
-  background: #272014;
-  border-bottom-color: #5c4319;
+  background: #1d1912;
+  border-bottom-color: rgba(216, 180, 124, 0.35);
 }
 
 .slot-title {
   font-size: 11px;
-  color: #dce3f0;
+  color: #f4f2ef;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
 .dock-slot.primary .slot-title {
-  color: #f8d38a;
+  color: #d8b47c;
   font-weight: 600;
 }
 
@@ -2166,5 +2781,130 @@ onBeforeUnmount(() => {
   font-size: 12px;
   font-family: Consolas, monospace;
   color: #8b9bb4;
+}
+
+.dock-modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  z-index: 1200;
+}
+
+.dock-modal-card {
+  width: 340px;
+  max-width: 90vw;
+  background: #161619;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 8px;
+  padding: 16px;
+  color: #f4f2ef;
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.72);
+}
+
+.dock-modal-card h4 {
+  margin: 0 0 8px;
+  font-size: 14px;
+  color: #f4f2ef;
+}
+
+.dock-modal-card p {
+  margin: 0 0 14px;
+  font-size: 12px;
+  color: #a5a29c;
+  line-height: 1.5;
+}
+
+.dock-modal-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dock-modal-btn {
+  height: 32px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #101012;
+  color: #f4f2ef;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.dock-modal-btn:hover {
+  border-color: #d8b47c;
+}
+
+.dock-modal-btn.primary {
+  background: #d8b47c;
+  border-color: #d8b47c;
+  color: #141210;
+  font-weight: 600;
+}
+
+.dock-modal-btn.ghost {
+  background: transparent;
+  color: #a5a29c;
+}
+.slot-frozen-wrap {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  background: #09090a;
+}
+.slot-frozen-img {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  display: block;
+  user-select: none;
+  pointer-events: none;
+}
+.slot-frozen-badge {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(9, 9, 10, 0.78);
+  border: 1px solid rgba(216, 180, 124, 0.4);
+  color: #d8b47c;
+  font-size: 10px;
+}
+.dock-ruletree-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background: #09090a;
+}
+.dock-rt-slot {
+  position: absolute;
+}
+.slot-viewport-wrap {
+  flex: 1;
+  min-height: 0;
+  position: relative;
+  background: #080a0f;
+}
+.dock-rt-slot .slot-viewport {
+  position: absolute;
+}
+.dock-rt-splitter {
+  position: absolute;
+  z-index: 30;
+  background: rgba(216, 180, 124, 0.25);
+  transition: background 0.12s;
+}
+.dock-rt-splitter:hover {
+  background: #d8b47c;
+}
+.dock-rt-splitter.vertical {
+  cursor: col-resize;
+}
+.dock-rt-splitter.horizontal {
+  cursor: row-resize;
 }
 </style>

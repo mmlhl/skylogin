@@ -275,6 +275,45 @@ func TestComposeDocksLayout(t *testing.T) {
 	}
 }
 
+// TestSolveDocksLayoutMissingMonitorFallback 副屏拔掉后，保存于副屏坐标的容器应自动回落到主屏工作区内。
+func TestSolveDocksLayoutMissingMonitorFallback(t *testing.T) {
+	onlyPrimary := []ComposeRect{{X: 0, Y: 0, W: 1920, H: 1040}}
+	docks := []DockContainerConfig{
+		{
+			ID:          "d-unplugged",
+			Name:        "副屏容器",
+			Monitor:     "secondary",
+			X:           2560,
+			Y:           0,
+			W:           1280,
+			H:           800,
+			TemplateID:  "compact-grid",
+			AccountKeys: []string{"acc-1", "acc-2"},
+		},
+		{
+			ID:          "d-oversize",
+			Name:        "超宽容器",
+			Monitor:     "primary",
+			X:           1600,
+			Y:           800,
+			W:           960,
+			H:           600,
+			TemplateID:  "compact-grid",
+			AccountKeys: []string{"acc-3"},
+		},
+	}
+	solved := SolveDocksLayout(docks, composeTestAccounts(3), onlyPrimary)
+	if len(solved) != 2 {
+		t.Fatalf("应返回 2 个容器，实际 %d", len(solved))
+	}
+	for _, s := range solved {
+		if s.OuterRect.X < 0 || s.OuterRect.Y < 0 ||
+			s.OuterRect.X+s.OuterRect.W > 1920 || s.OuterRect.Y+s.OuterRect.H > 1040 {
+			t.Fatalf("容器 %s 未回落/夹紧到主屏工作区：%+v", s.Dock.ID, s.OuterRect)
+		}
+	}
+}
+
 // TestComposeFallback DSL 与 TemplateID 均为空、或解析失败时回退 compact-grid 且正常返回
 func TestComposeFallback(t *testing.T) {
 	wa := ComposeRect{X: 0, Y: 0, W: 1920, H: 1040}

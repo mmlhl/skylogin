@@ -7,14 +7,18 @@
  */
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import {
+  ArrowDown,
+  ArrowUp,
   Code2,
   Crosshair,
   Lock,
   Magnet,
   Maximize2,
   Minimize2,
+  Plus,
   RotateCcw,
   Star,
+  Trash2,
   X,
 } from "lucide-vue-next";
 import {
@@ -36,8 +40,35 @@ import {
   workspaceRects,
   type PresetId,
 } from "../dock/presetLayout";
+import {
+  SIDE_LABEL,
+  addSidebar,
+  buildInitialWorkspace,
+  moveSlotToZone,
+  removeSidebar,
+  setZoneVacancyMode,
+  swapSlotsInWorkspace,
+  type DockSide,
+  type DockSlotItem,
+  type DockVacancyMode,
+  type DockWorkspaceState,
+  type DockZoneId,
+} from "../dock/dockState";
+import {
+  applyWidgetComposition,
+  recommendWidgetCompositions,
+  solveWidgetWorkspaceRects,
+  type SolvedWidgetWorkspace,
+  type WidgetComposition,
+} from "../dock/widgetBlocks";
+import {
+  solveRuleTree,
+  workspaceToRuleTree,
+  type RuleNode,
+} from "../dock/ruleTree";
 import ComposeCodeDrawer from "./ComposeCodeDrawer.vue";
 import PresetPicker from "./PresetPicker.vue";
+import RuleTreeEditor from "./RuleTreeEditor.vue";
 
 export interface EditorAccountInput {
   accountKey: string;
@@ -70,6 +101,7 @@ const props = defineProps<{
   screenW: number;
   screenH: number;
   workArea: { x: number; y: number; w: number; h: number };
+  monitors?: { x: number; y: number; w: number; h: number }[];
   accounts: EditorAccountInput[];
   primaryKeys: string[];
   /** 布局预设（5 套内置 + custom）；缺省 = auto */
@@ -178,27 +210,192 @@ const safeWorkArea = computed<Rect>(() =>
     : { x: 0, y: 0, w: safeScreenW.value, h: safeScreenH.value - 48 },
 );
 
-/** 画布自适应尺寸：把真实桌面完整居中摆进中央区域 */
+/** 容器模式顶部视角：desktop = 多容器桌面排布；inside = 当前容器内部窗口/积木编排 */
+const dockEditorView = ref<"desktop" | "inside">("desktop");
+const dragSourceKey = ref("");
+
+/** IDE 式屏幕与规则树切换页签：all = 全部屏幕总览；screen:<id> = 单屏沉浸编辑；tree = 规则树 DIY */
+const editorTab = ref<string>("all");
+const showAddScreen = ref(false);
+const customScreenW = ref(1920);
+const customScreenH = ref(1080);
+const customScreenSide = ref<"right" | "left" | "top" | "bottom">("right");
+
+interface VirtualScreen {
+  id: string;
+  name: string;
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  connected: boolean;
+}
+
+const VIRTUAL_SCREEN_STORAGE = "skylogin.virtualScreens.v1";
+const virtualPresets = ref<VirtualScreen[]>(loadVirtualPresets());
+
+function loadVirtualPresets(): VirtualScreen[] {
+  try {
+    const raw = localStorage.getItem(VIRTUAL_SCREEN_STORAGE);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveVirtualPresets() {
+  try {
+    localStorage.setItem(VIRTUAL_SCREEN_STORAGE, JSON.stringify(virtualPresets.value));
+  } catch {
+    // ignore
+  }
+}
+
+const screens = computed<VirtualScreen[]>(() => {
+  const real = props.monitors && props.monitors.length > 0
+    ? props.monitors.map((m, i) => ({
+        id: `real-${i}`,
+        name: i === 0 ? "主屏" : `副屏 ${i}`,
+        x: m.x,
+        y: m.y,
+        w: m.w,
+        h: m.h,
+        connected: true,
+      }))
+    : [
+        {
+          id: "real-0",
+          name: "主屏",
+          x: 0,
+          y: 0,
+          w: safeScreenW.value,
+          h: safeScreenH.value,
+          connected: true,
+        },
+      ];
+  const out = [...real];
+  for (const vp of virtualPresets.value) {
+    const overlaps = real.some(
+      (r) =>
+        Math.min(r.x + r.w, vp.x + vp.w) - Math.max(r.x, vp.x) > 80 &&
+        Math.min(r.y + r.h, vp.y + vp.h) - Math.max(r.y, vp.y) > 80,
+    );
+    if (!overlaps) {
+      out.push({ ...vp, connected: false });
+    }
+  }
+  return out;
+});
+
+const activeScreen = computed<VirtualScreen | null>(() => {
+  if (!editorTab.value.startsWith("screen:")) return null;
+  const id = editorTab.value.slice(7);
+  return screens.value.find((s) => s.id === id) ?? null;
+});
+
+function addVirtualScreenPreset(w: number, h: number, side: "right" | "left" | "top" | "bottom") {
+  const all = screens.value;
+  const primary = all[0] ?? { x: 0, y: 0, w: safeScreenW.value, h: safeScreenH.value };
+  let x = Math.max(...all.map((s) => s.x + s.w));
+  let y = primary.y;
+  if (side === "left") {
+    x = Math.min(...all.map((s) => s.x)) - w;
+  } else if (side === "top") {
+    x = primary.x;
+    y = Math.min(...all.map((s) => s.y)) - h;
+  } else if (side === "bottom") {
+    x = primary.x;
+    y = Math.max(...all.map((s) => s.y + s.h));
+  }
+  const idx = virtualPresets.value.length + 1;
+  const scr: VirtualScreen = {
+    id: `virt-${Date.now().toString(36)}`,
+    name: `预设副屏 ${idx}`,
+    x,
+    y,
+    w,
+    h,
+    connected: false,
+  };
+  virtualPresets.value = [...virtualPresets.value, scr];
+  saveVirtualPresets();
+  showAddScreen.value = false;
+  editorTab.value = `screen:${scr.id}`;
+}
+
+function removeVirtualScreen(id: string) {
+  virtualPresets.value = virtualPresets.value.filter((s) => s.id !== id);
+  saveVirtualPresets();
+  if (editorTab.value === `screen:${id}`) {
+    editorTab.value = "all";
+  }
+}
+
+/** 跨屏桌面包围盒（单屏模式只显示当前屏，总览模式包住所有已连接屏与预设屏） */
+const dockDesktopBounds = computed<Rect>(() => {
+  if (props.containerMode !== "dock") {
+    return { x: 0, y: 0, w: safeScreenW.value, h: safeScreenH.value };
+  }
+  if (activeScreen.value) {
+    return {
+      x: activeScreen.value.x,
+      y: activeScreen.value.y,
+      w: activeScreen.value.w,
+      h: activeScreen.value.h,
+    };
+  }
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  for (const s of screens.value) {
+    minX = Math.min(minX, s.x);
+    minY = Math.min(minY, s.y);
+    maxX = Math.max(maxX, s.x + s.w);
+    maxY = Math.max(maxY, s.y + s.h);
+  }
+  for (const d of localDocks.value) {
+    minX = Math.min(minX, d.x);
+    minY = Math.min(minY, d.y);
+    maxX = Math.max(maxX, d.x + Math.max(MIN_DOCK_W, d.w));
+    maxY = Math.max(maxY, d.y + Math.max(MIN_DOCK_H, d.h));
+  }
+  if (!Number.isFinite(minX)) {
+    return { x: 0, y: 0, w: safeScreenW.value, h: safeScreenH.value };
+  }
+  return { x: minX, y: minY, w: Math.max(safeScreenW.value, maxX - minX), h: Math.max(safeScreenH.value, maxY - minY) };
+});
+
+/** 画布自适应尺寸：独立模式按单屏，容器模式按跨屏包围盒 */
 const canvasScale = computed(() => {
   const padW = 36;
   const padH = 36;
   const availW = Math.max(240, stageBounds.value.w - padW);
   const availH = Math.max(180, stageBounds.value.h - padH);
-  return Math.min(availW / safeScreenW.value, availH / safeScreenH.value);
+  const bw = props.containerMode === "dock" ? dockDesktopBounds.value.w : safeScreenW.value;
+  const bh = props.containerMode === "dock" ? dockDesktopBounds.value.h : safeScreenH.value;
+  return Math.min(availW / bw, availH / bh);
 });
 
-const canvasBoxStyle = computed(() => ({
-  width: `${Math.round(safeScreenW.value * canvasScale.value)}px`,
-  height: `${Math.round(safeScreenH.value * canvasScale.value)}px`,
-}));
+const canvasBoxStyle = computed(() => {
+  const bw = props.containerMode === "dock" ? dockDesktopBounds.value.w : safeScreenW.value;
+  const bh = props.containerMode === "dock" ? dockDesktopBounds.value.h : safeScreenH.value;
+  return {
+    width: `${Math.round(bw * canvasScale.value)}px`,
+    height: `${Math.round(bh * canvasScale.value)}px`,
+  };
+});
 
 const workAreaStyle = computed(() => {
   const wa = safeWorkArea.value;
+  const bounds = props.containerMode === "dock" ? dockDesktopBounds.value : { x: 0, y: 0, w: safeScreenW.value, h: safeScreenH.value };
   return {
-    left: `${(wa.x / safeScreenW.value) * 100}%`,
-    top: `${(wa.y / safeScreenH.value) * 100}%`,
-    width: `${(wa.w / safeScreenW.value) * 100}%`,
-    height: `${(wa.h / safeScreenH.value) * 100}%`,
+    left: `${((wa.x - bounds.x) / bounds.w) * 100}%`,
+    top: `${((wa.y - bounds.y) / bounds.h) * 100}%`,
+    width: `${(wa.w / bounds.w) * 100}%`,
+    height: `${(wa.h / bounds.h) * 100}%`,
   };
 });
 
@@ -256,6 +453,18 @@ watch(
     if (v) initFromProps();
   },
   { immediate: true },
+);
+
+watch(
+  () => props.docks,
+  (next) => {
+    if (!props.open || props.containerMode !== "dock") return;
+    localDocks.value = cloneDocks(next);
+    if (!localDocks.value.some((d) => d.id === selectedDockId.value)) {
+      selectedDockId.value = localDocks.value[0]?.id ?? "";
+    }
+  },
+  { deep: true },
 );
 
 watch(
@@ -419,10 +628,7 @@ function startEditorSplitDrag(sp: LayoutSplitter, e: PointerEvent) {
 const solvedDocks = computed<SolvedDock[]>(() => {
   const accounts = props.accounts.map((a) => ({ accountKey: a.accountKey, name: a.name }));
   return solveDocksLayout(localDocks.value, accounts, safeWorkArea.value).map((sd) => {
-    // sd.dock 是 Compose 的基础类型；传进来的对象其实带着 preset / layoutJson
     const d = sd.dock as DockContainerConfig;
-    const preset = normalizePresetId(d.preset);
-    if (preset === "custom" && !d.layoutJson) return sd;
     const content: Rect = {
       x: d.x + 1,
       y: d.y + 36,
@@ -433,50 +639,109 @@ const solvedDocks = computed<SolvedDock[]>(() => {
       accounts.some((a) => a.accountKey === k),
     );
     const pk = d.primaryKeys ?? [];
-    let rects: Map<string, Rect>;
-    if (preset === "custom") {
-      rects = new Map();
-      try {
-        const ws = JSON.parse(d.layoutJson ?? "") as Parameters<typeof workspaceRects>[0];
-        const solved = workspaceRects(ws, content.w, content.h, DOCK_CHROME);
-        for (const k of keys) if (solved[k]) rects.set(k, solved[k]);
-      } catch {
-        return sd; // layoutJson 损坏时退回 Compose 求解
-      }
-    } else {
-      rects = new Map(
-        presetRects(preset, keys, content.w, content.h, DOCK_CHROME, pk).map((it) => [
-          it.key,
-          it.rect,
-        ]),
-      );
-    }
+    const items: DockSlotItem[] = keys.map((k, idx) => ({
+      pid: idx + 1,
+      hwnd: idx + 1,
+      accountKey: k,
+      label: accounts.find((a) => a.accountKey === k)?.name || k,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+      alive: true,
+    }));
+    const ws = buildSelDockWorkspace(d);
+    const tree = workspaceToRuleTree(ws);
+    const solved = solveRuleTree(tree, items, content.w, content.h, { slotBarH: 20, gap: 3 });
     return {
       dock: d,
       outerRect: sd.outerRect,
       contentRect: content,
-      windows: keys
-        .filter((k) => rects.has(k))
-        .map((k, i) => {
-          const r = rects.get(k)!;
-          return {
-            accountKey: k,
-            index: i,
-            x: content.x + r.x,
-            y: content.y + r.y,
-            w: r.w,
-            h: r.h,
-            outerX: content.x + r.x,
-            outerY: content.y + r.y,
-            outerW: r.w,
-            outerH: r.h,
-            isPrimary: pk.includes(k) || (!pk.length && i === 0),
-            slotLabel: `位置 ${i + 1}`,
-          };
-        }),
+      windows: solved.slots
+        .filter((sl) => !sl.empty && sl.accountKey)
+        .map((sl, i) => ({
+          accountKey: sl.accountKey!,
+          index: i,
+          x: Math.round(content.x + sl.viewportRect.x),
+          y: Math.round(content.y + sl.viewportRect.y),
+          w: Math.round(sl.viewportRect.w),
+          h: Math.round(sl.viewportRect.h),
+          outerX: Math.round(content.x + sl.rect.x),
+          outerY: Math.round(content.y + sl.rect.y),
+          outerW: Math.round(sl.rect.w),
+          outerH: Math.round(sl.rect.h),
+          isPrimary: Boolean(sl.isPrimary),
+          slotLabel: sl.label || sl.accountKey!,
+        })),
     };
   });
 });
+
+const selDockRuleTree = computed<RuleNode>(() => {
+  if (!selDockWorkspace.value) {
+    return workspaceToRuleTree(buildInitialWorkspace("auto", [], "dock-main", "容器", false));
+  }
+  return workspaceToRuleTree(selDockWorkspace.value);
+});
+
+const selDockRuleAccounts = computed(() => {
+  if (!selDock.value) return [];
+  const pk = selDock.value.primaryKeys ?? [];
+  const byKey = new Map(props.accounts.map((a) => [a.accountKey, a]));
+  return selDock.value.accountKeys
+    .filter((k) => byKey.has(k))
+    .map((k, idx) => ({
+      accountKey: k,
+      name: byKey.get(k)!.name,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+    }));
+});
+
+function onUpdateSelDockRuleTree(nextTree: RuleNode) {
+  if (!selDockWorkspace.value) return;
+  saveSelDockWorkspace({ ...selDockWorkspace.value, ruleTree: nextTree });
+}
+
+function clampRectToScreen(r: Rect, scr: VirtualScreen): Rect {
+  const w = Math.max(MIN_DOCK_W, Math.min(scr.w, Math.round(r.w)));
+  const h = Math.max(MIN_DOCK_H, Math.min(scr.h, Math.round(r.h)));
+  const x = Math.max(scr.x, Math.min(scr.x + scr.w - w, Math.round(r.x)));
+  const y = Math.max(scr.y, Math.min(scr.y + scr.h - h, Math.round(r.y)));
+  return { x, y, w, h };
+}
+
+function pickTargetScreenForRect(r: Rect): VirtualScreen {
+  if (activeScreen.value) return activeScreen.value;
+  const cx = r.x + r.w / 2;
+  const cy = r.y + r.h / 2;
+  for (const s of screens.value) {
+    if (cx >= s.x && cx <= s.x + s.w && cy >= s.y && cy <= s.y + s.h) {
+      return s;
+    }
+  }
+  let best = screens.value[0];
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (const s of screens.value) {
+    const sx = Math.max(s.x, Math.min(s.x + s.w, cx));
+    const sy = Math.max(s.y, Math.min(s.y + s.h, cy));
+    const dist = (cx - sx) ** 2 + (cy - sy) ** 2;
+    if (dist < bestDist) {
+      bestDist = dist;
+      best = s;
+    }
+  }
+  return best;
+}
+
+function moveDockToScreen(scr: VirtualScreen) {
+  if (!selDock.value) return;
+  const clamped = clampRectToScreen(
+    { x: scr.x + 24, y: scr.y + 24, w: Math.min(selDock.value.w, scr.w - 48), h: Math.min(selDock.value.h, scr.h - 48) },
+    scr,
+  );
+  selDock.value.x = clamped.x;
+  selDock.value.y = clamped.y;
+  selDock.value.w = clamped.w;
+  selDock.value.h = clamped.h;
+  selDock.value.monitor = scr.id === screens.value[0]?.id ? "primary" : "secondary";
+}
 
 /** 代码区变化时，独立小窗立即重算预览；容器模式则更新当前选中容器的 DSL */
 function onDslChange(code: string) {
@@ -709,6 +974,18 @@ function onPointerMove(e: PointerEvent) {
   const newGuides: { x?: number; y?: number }[] = [];
 
   if (activeDrag.mode === "move") {
+    if (activeDrag.kind === "dock") {
+      const raw: Rect = { x: b.x + dx, y: b.y + dy, w: b.w, h: b.h };
+      const targetScr = pickTargetScreenForRect(raw);
+      const clamped = clampRectToScreen(raw, targetScr);
+      const d = localDocks.value.find((x) => x.id === activeDrag!.id);
+      if (d) {
+        d.monitor = targetScr.id === screens.value[0]?.id ? "primary" : "secondary";
+      }
+      guides.value = [];
+      applyRectToTarget("dock", activeDrag.id, clamped);
+      return;
+    }
     let nx = Math.max(0, Math.min(safeScreenW.value - b.w, b.x + dx));
     let ny = Math.max(0, Math.min(safeScreenH.value - b.h, b.y + dy));
     // 尝试吸附左边或右边
@@ -743,28 +1020,33 @@ function onPointerMove(e: PointerEvent) {
   let top = b.y;
   let bottom = b.y + b.h;
 
+  const targetScr = activeDrag.kind === "dock" ? pickTargetScreenForRect(b) : null;
+  const maxBoundE = targetScr ? targetScr.x + targetScr.w : safeScreenW.value;
+  const minBoundW = targetScr ? targetScr.x : 0;
+  const maxBoundS = targetScr ? targetScr.y + targetScr.h : safeScreenH.value;
+  const minBoundN = targetScr ? targetScr.y : 0;
   if (dir.includes("e")) {
-    const raw = Math.min(safeScreenW.value, Math.max(left + minW, right + dx));
+    const raw = Math.min(maxBoundE, Math.max(left + minW, right + dx));
     const sn = snapValue(raw, xs);
-    right = Math.max(left + minW, sn.v);
+    right = Math.min(maxBoundE, Math.max(left + minW, sn.v));
     if (sn.hit !== undefined) newGuides.push({ x: sn.hit });
   }
   if (dir.includes("w")) {
-    const raw = Math.max(0, Math.min(right - minW, left + dx));
+    const raw = Math.max(minBoundW, Math.min(right - minW, left + dx));
     const sn = snapValue(raw, xs);
-    left = Math.min(right - minW, sn.v);
+    left = Math.max(minBoundW, Math.min(right - minW, sn.v));
     if (sn.hit !== undefined) newGuides.push({ x: sn.hit });
   }
   if (dir.includes("s")) {
-    const raw = Math.min(safeScreenH.value, Math.max(top + minH, bottom + dy));
+    const raw = Math.min(maxBoundS, Math.max(top + minH, bottom + dy));
     const sn = snapValue(raw, ys);
-    bottom = Math.max(top + minH, sn.v);
+    bottom = Math.min(maxBoundS, Math.max(top + minH, sn.v));
     if (sn.hit !== undefined) newGuides.push({ y: sn.hit });
   }
   if (dir.includes("n")) {
-    const raw = Math.max(0, Math.min(bottom - minH, top + dy));
+    const raw = Math.max(minBoundN, Math.min(bottom - minH, top + dy));
     const sn = snapValue(raw, ys);
-    top = Math.min(bottom - minH, sn.v);
+    top = Math.max(minBoundN, Math.min(bottom - minH, sn.v));
     if (sn.hit !== undefined) newGuides.push({ y: sn.hit });
   }
 
@@ -838,6 +1120,206 @@ function toggleDockAccount(accKey: string) {
     }
     list.push(accKey);
   }
+  if (selDock.value.layoutJson) {
+    // 同步清理或重建内部工作区
+    syncDockWorkspaceWithAccounts(selDock.value);
+  }
+}
+
+function addDockInModal() {
+  const idx = localDocks.value.length + 1;
+  const id = `dock-${Date.now()}-${idx}`;
+  const targetScr = activeScreen.value ?? screens.value[0];
+  const w = Math.min(960, Math.max(MIN_DOCK_W, Math.round(targetScr.w * 0.52)));
+  const h = Math.min(640, Math.max(MIN_DOCK_H, Math.round(targetScr.h * 0.62)));
+  const offset = ((idx - 1) % 5) * 36;
+  const clamped = clampRectToScreen(
+    { x: targetScr.x + 24 + offset, y: targetScr.y + 24 + offset, w, h },
+    targetScr,
+  );
+  const next: DockContainerConfig = {
+    id,
+    name: `容器 ${idx}`,
+    monitor: targetScr.id === screens.value[0]?.id ? "primary" : "secondary",
+    x: clamped.x,
+    y: clamped.y,
+    w: clamped.w,
+    h: clamped.h,
+    preset: "auto",
+    autoSwapFocus: false,
+    primaryKeys: [],
+    accountKeys: [],
+  };
+  localDocks.value.push(next);
+  selectedDockId.value = id;
+}
+
+function ownerDockNameFor(accKey: string, excludeDockId?: string): string {
+  const owner = localDocks.value.find((d) => d.id !== excludeDockId && d.accountKeys.includes(accKey));
+  return owner?.name || "";
+}
+
+function removeDockInModal(id: string) {
+  if (localDocks.value.length <= 1) return;
+  localDocks.value = localDocks.value.filter((d) => d.id !== id);
+  if (selectedDockId.value === id) {
+    selectedDockId.value = localDocks.value[0]?.id ?? "";
+  }
+}
+
+function moveDockAccountOrder(accKey: string, delta: -1 | 1) {
+  if (!selDock.value) return;
+  const list = selDock.value.accountKeys;
+  const idx = list.indexOf(accKey);
+  const nextIdx = idx + delta;
+  if (idx < 0 || nextIdx < 0 || nextIdx >= list.length) return;
+  const [item] = list.splice(idx, 1);
+  list.splice(nextIdx, 0, item);
+  if (selDock.value.layoutJson) {
+    selDock.value.layoutJson = undefined;
+  }
+}
+
+function buildSelDockWorkspace(d: DockContainerConfig): DockWorkspaceState {
+  const accMap = new Map(props.accounts.map((a) => [a.accountKey, a]));
+  const pk = d.primaryKeys ?? [];
+  const items: DockSlotItem[] = (d.accountKeys ?? [])
+    .filter((k) => accMap.has(k))
+    .map((k, idx) => ({
+      pid: idx + 1,
+      hwnd: idx + 1,
+      accountKey: k,
+      label: accMap.get(k)?.name || k,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+      alive: true,
+    }));
+  if (d.layoutJson) {
+    try {
+      const parsed = JSON.parse(d.layoutJson) as DockWorkspaceState;
+      if (parsed && typeof parsed === "object" && Array.isArray(parsed.centerSlots)) {
+        return parsed;
+      }
+    } catch {
+      // 回退默认构建
+    }
+  }
+  return buildInitialWorkspace(normalizePresetId(d.preset), items, d.id, d.name, Boolean(d.autoSwapFocus));
+}
+
+function syncDockWorkspaceWithAccounts(d: DockContainerConfig) {
+  const ws = buildSelDockWorkspace(d);
+  const accMap = new Map(props.accounts.map((a) => [a.accountKey, a]));
+  const pk = d.primaryKeys ?? [];
+  const items: DockSlotItem[] = (d.accountKeys ?? [])
+    .filter((k) => accMap.has(k))
+    .map((k, idx) => ({
+      pid: idx + 1,
+      hwnd: idx + 1,
+      accountKey: k,
+      label: accMap.get(k)?.name || k,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+      alive: true,
+    }));
+  const comp = recommendWidgetCompositions(Math.max(1, items.length), Math.max(480, d.w - 2), Math.max(320, d.h - 36))[0];
+  if (comp) {
+    d.preset = "custom";
+    d.layoutJson = JSON.stringify(applyWidgetComposition(ws, comp, items));
+  }
+}
+
+const selDockWorkspace = computed<DockWorkspaceState | null>(() => {
+  if (!selDock.value) return null;
+  return buildSelDockWorkspace(selDock.value);
+});
+
+const selDockRecommendations = computed<WidgetComposition[]>(() => {
+  if (!selDock.value) return [];
+  return recommendWidgetCompositions(
+    Math.max(1, selDock.value.accountKeys.length),
+    Math.max(480, selDock.value.w - 2),
+    Math.max(320, selDock.value.h - 36),
+  );
+});
+
+const selDockInsideSolved = computed<SolvedWidgetWorkspace | null>(() => {
+  if (!selDock.value || !selDockWorkspace.value) return null;
+  return solveWidgetWorkspaceRects(
+    selDockWorkspace.value,
+    Math.max(480, selDock.value.w - 2),
+    Math.max(320, selDock.value.h - 36),
+    DOCK_CHROME,
+  );
+});
+
+function saveSelDockWorkspace(ws: DockWorkspaceState) {
+  if (!selDock.value) return;
+  selDock.value.preset = "custom";
+  selDock.value.layoutJson = JSON.stringify(ws);
+}
+
+function applySelDockComposition(comp: WidgetComposition) {
+  if (!selDock.value || !selDockWorkspace.value) return;
+  const accMap = new Map(props.accounts.map((a) => [a.accountKey, a]));
+  const pk = selDock.value.primaryKeys ?? [];
+  const items: DockSlotItem[] = selDock.value.accountKeys
+    .filter((k) => accMap.has(k))
+    .map((k, idx) => ({
+      pid: idx + 1,
+      hwnd: idx + 1,
+      accountKey: k,
+      label: accMap.get(k)?.name || k,
+      isPrimary: pk.includes(k) || (!pk.length && idx === 0),
+      alive: true,
+    }));
+  saveSelDockWorkspace(applyWidgetComposition(selDockWorkspace.value, comp, items));
+}
+
+function toggleSelDockSidebar(side: DockSide) {
+  if (!selDockWorkspace.value) return;
+  const ws = selDockWorkspace.value;
+  const next = ws.sidebars[side] ? removeSidebar(ws, side) : addSidebar(ws, side);
+  saveSelDockWorkspace({ ...next, ruleTree: undefined });
+}
+
+function setSelDockVacancy(zone: DockZoneId, mode: DockVacancyMode, cap?: number) {
+  if (!selDockWorkspace.value) return;
+  saveSelDockWorkspace({
+    ...setZoneVacancyMode(selDockWorkspace.value, zone, mode, cap),
+    ruleTree: undefined,
+  });
+}
+
+function onInsideSlotDrop(targetKey: string) {
+  const srcKey = dragSourceKey.value;
+  dragSourceKey.value = "";
+  if (!srcKey || srcKey === targetKey || !selDockWorkspace.value) return;
+  const ws = selDockWorkspace.value;
+  const findPid = (k: string): number => {
+    const c = ws.centerSlots.find((s) => s.accountKey === k);
+    if (c) return c.pid;
+    for (const side of ["top", "right", "left", "bottom"] as const) {
+      const s = ws.sidebars[side]?.slots.find((x) => x.accountKey === k);
+      if (s) return s.pid;
+    }
+    return 0;
+  };
+  const pA = findPid(srcKey);
+  const pB = findPid(targetKey);
+  if (pA && pB) {
+    saveSelDockWorkspace({ ...swapSlotsInWorkspace(ws, pA, pB), ruleTree: undefined });
+  }
+}
+
+function moveSelDockKeyToZone(accKey: string, zone: DockZoneId) {
+  if (!selDockWorkspace.value) return;
+  const ws = selDockWorkspace.value;
+  const all = [
+    ...ws.centerSlots,
+    ...(["top", "right", "left", "bottom"] as const).flatMap((s) => ws.sidebars[s]?.slots ?? []),
+  ];
+  const slot = all.find((x) => x.accountKey === accKey);
+  if (!slot) return;
+  saveSelDockWorkspace({ ...moveSlotToZone(ws, slot.pid, zone), ruleTree: undefined });
 }
 
 function commitApply() {
@@ -897,6 +1379,43 @@ watch(showCode, () => setTimeout(measureStage, 30));
             }}</span>
           </div>
           <div class="le-tools">
+            <div v-if="containerMode === 'dock'" class="le-seg" role="tablist" aria-label="画布视图">
+              <button
+                type="button"
+                class="le-seg-btn"
+                :class="{ on: dockEditorView === 'desktop' }"
+                @click="dockEditorView = 'desktop'"
+              >
+                桌面排布
+              </button>
+              <button
+                type="button"
+                class="le-seg-btn"
+                :class="{ on: dockEditorView === 'inside' }"
+                @click="dockEditorView = 'inside'"
+              >
+                容器内编排
+              </button>
+            </div>
+            <button
+              v-if="containerMode === 'dock'"
+              type="button"
+              class="tbtn"
+              title="新增一个聚合容器"
+              @click="addDockInModal"
+            >
+              + 新建容器
+            </button>
+            <button
+              v-if="containerMode === 'dock' && selDock"
+              type="button"
+              class="tbtn"
+              :disabled="localDocks.length <= 1"
+              title="删除当前选中的容器"
+              @click="removeDockInModal(selDock.id)"
+            >
+              删除容器
+            </button>
             <button
               type="button"
               class="tbtn"
@@ -926,6 +1445,7 @@ watch(showCode, () => setTimeout(measureStage, 30));
               <RotateCcw />按模板重置
             </button>
             <button
+              v-if="containerMode === 'independent'"
               type="button"
               class="tbtn"
               title="读取屏幕上当前运行中游戏窗口的实际坐标"
@@ -959,8 +1479,86 @@ watch(showCode, () => setTimeout(measureStage, 30));
           </div>
         </header>
 
+        <!-- IDE 式屏幕与规则树页签栏（仅聚合容器模式） -->
+        <div v-if="containerMode === 'dock'" class="le-ide-tabs">
+          <button
+            type="button"
+            class="le-ide-tab"
+            :class="{ on: editorTab === 'all' }"
+            @click="editorTab = 'all'; dockEditorView = 'desktop'"
+          >
+            全部屏幕总览
+          </button>
+          <div v-for="scr in screens" :key="scr.id" class="le-ide-tab-wrap">
+            <button
+              type="button"
+              class="le-ide-tab"
+              :class="{ on: editorTab === `screen:${scr.id}`, virtual: !scr.connected }"
+              @click="editorTab = `screen:${scr.id}`; dockEditorView = 'desktop'"
+            >
+              <span>{{ scr.name }} ({{ scr.w }}×{{ scr.h }})</span>
+              <em v-if="!scr.connected">未连接</em>
+            </button>
+            <button
+              v-if="!scr.connected"
+              type="button"
+              class="le-ide-tab-del"
+              title="移除预设副屏"
+              @click.stop="removeVirtualScreen(scr.id)"
+            >
+              ×
+            </button>
+          </div>
+          <div class="le-add-scr-wrap">
+            <button type="button" class="le-ide-tab add" @click="showAddScreen = !showAddScreen">
+              + 预设副屏
+            </button>
+            <div v-if="showAddScreen" class="le-add-scr-pop">
+              <div class="le-pop-row">
+                <span>位置</span>
+                <select v-model="customScreenSide">
+                  <option value="right">主屏右侧</option>
+                  <option value="left">主屏左侧</option>
+                  <option value="top">主屏上方</option>
+                  <option value="bottom">主屏下方</option>
+                </select>
+              </div>
+              <div class="le-pop-presets">
+                <button type="button" @click="addVirtualScreenPreset(1920, 1080, customScreenSide)">1920×1080</button>
+                <button type="button" @click="addVirtualScreenPreset(2560, 1440, customScreenSide)">2560×1440</button>
+                <button type="button" @click="addVirtualScreenPreset(3840, 2160, customScreenSide)">4K 3840×2160</button>
+                <button type="button" @click="addVirtualScreenPreset(2560, 1080, customScreenSide)">带鱼屏 2560×1080</button>
+                <button type="button" @click="addVirtualScreenPreset(1440, 2560, customScreenSide)">竖屏 1440×2560</button>
+              </div>
+              <div class="le-pop-custom">
+                <input v-model.number="customScreenW" type="number" min="800" max="7680" />
+                <span>×</span>
+                <input v-model.number="customScreenH" type="number" min="600" max="4320" />
+                <button type="button" class="sbtn on" @click="addVirtualScreenPreset(customScreenW, customScreenH, customScreenSide)">添加</button>
+              </div>
+            </div>
+          </div>
+          <button
+            type="button"
+            class="le-ide-tab tree"
+            :class="{ on: editorTab === 'tree' }"
+            @click="editorTab = 'tree'"
+          >
+            规则树 DIY（高级）
+          </button>
+        </div>
+
         <!-- 主体 -->
-        <div class="le-body">
+        <div v-if="containerMode === 'dock' && editorTab === 'tree' && selDock" class="le-body le-tree-body">
+          <RuleTreeEditor
+            :model-value="selDockRuleTree"
+            :accounts="selDockRuleAccounts"
+            :container-w="selDock.w"
+            :container-h="selDock.h"
+            @update:model-value="onUpdateSelDockRuleTree"
+          />
+        </div>
+        <div v-else class="le-body">
           <!-- 中央超大画布 -->
           <div ref="stageRef" class="le-stage">
             <div class="le-screen" :style="canvasBoxStyle">
@@ -1042,17 +1640,42 @@ watch(showCode, () => setTimeout(measureStage, 30));
               </template>
 
               <!-- 聚合容器模式 -->
-              <template v-else>
+              <template v-else-if="dockEditorView === 'desktop'">
                 <div
-                  v-for="sd in solvedDocks"
+                  v-for="scr in screens"
+                  :key="scr.id"
+                  class="le-screen-box"
+                  :class="{ virtual: !scr.connected, active: activeScreen?.id === scr.id }"
+                  :style="{
+                    left: `${((scr.x - dockDesktopBounds.x) / Math.max(1, dockDesktopBounds.w)) * 100}%`,
+                    top: `${((scr.y - dockDesktopBounds.y) / Math.max(1, dockDesktopBounds.h)) * 100}%`,
+                    width: `${(scr.w / Math.max(1, dockDesktopBounds.w)) * 100}%`,
+                    height: `${(scr.h / Math.max(1, dockDesktopBounds.h)) * 100}%`,
+                  }"
+                >
+                  <button
+                    type="button"
+                    class="le-screen-badge"
+                    title="点击切换到此屏幕沉浸编辑"
+                    @click.stop="editorTab = `screen:${scr.id}`"
+                  >
+                    {{ scr.name }} {{ scr.w }}×{{ scr.h }}{{ scr.connected ? "" : "（预设）" }}
+                  </button>
+                </div>
+                <div
+                  v-for="sd in activeScreen ? solvedDocks.filter((x) => {
+                    const cx = x.outerRect.x + x.outerRect.w / 2;
+                    const cy = x.outerRect.y + x.outerRect.h / 2;
+                    return cx >= activeScreen!.x && cx <= activeScreen!.x + activeScreen!.w && cy >= activeScreen!.y && cy <= activeScreen!.y + activeScreen!.h;
+                  }) : solvedDocks"
                   :key="sd.dock.id"
                   class="le-dock"
                   :class="{ on: selectedDockId === sd.dock.id }"
                   :style="{
-                    left: `${(sd.outerRect.x / safeScreenW) * 100}%`,
-                    top: `${(sd.outerRect.y / safeScreenH) * 100}%`,
-                    width: `${(sd.outerRect.w / safeScreenW) * 100}%`,
-                    height: `${(sd.outerRect.h / safeScreenH) * 100}%`,
+                    left: `${((sd.outerRect.x - dockDesktopBounds.x) / Math.max(1, dockDesktopBounds.w)) * 100}%`,
+                    top: `${((sd.outerRect.y - dockDesktopBounds.y) / Math.max(1, dockDesktopBounds.h)) * 100}%`,
+                    width: `${(sd.outerRect.w / Math.max(1, dockDesktopBounds.w)) * 100}%`,
+                    height: `${(sd.outerRect.h / Math.max(1, dockDesktopBounds.h)) * 100}%`,
                     zIndex: selectedDockId === sd.dock.id ? 50 : 10,
                   }"
                   @pointerdown.stop.prevent="startMove($event, 'dock', sd.dock.id, sd.outerRect)"
@@ -1087,6 +1710,45 @@ watch(showCode, () => setTimeout(measureStage, 30));
                   />
                 </div>
               </template>
+
+              <!-- 聚合容器内部编排视图 -->
+              <template v-else>
+                <div v-if="selDock && selDockInsideSolved" class="le-inside-wrap">
+                  <div class="le-inside-head">
+                    <b>{{ selDock.name }}</b>
+                    <span>{{ selDock.w }}×{{ selDock.h }} · 主窗比例 {{ selDockInsideSolved.primaryAspect.toFixed(2) }} · 拖拽槽位可互换位置</span>
+                  </div>
+                  <div class="le-inside-box">
+                    <div
+                      v-for="(sl, idx) in selDockInsideSolved.slots"
+                      :key="`${sl.zone}-${sl.slotIndex}-${sl.accountKey || 'empty'}`"
+                      class="le-inside-slot"
+                      :class="{ empty: sl.empty, primary: sl.isPrimary }"
+                      :draggable="!sl.empty"
+                      :style="{
+                        left: `${(sl.rect.x / Math.max(1, selDock.w - 2)) * 100}%`,
+                        top: `${(sl.rect.y / Math.max(1, selDock.h - 36)) * 100}%`,
+                        width: `${(sl.rect.w / Math.max(1, selDock.w - 2)) * 100}%`,
+                        height: `${(sl.rect.h / Math.max(1, selDock.h - 36)) * 100}%`,
+                      }"
+                      @dragstart="sl.accountKey && (dragSourceKey = sl.accountKey)"
+                      @dragover.prevent
+                      @drop="sl.accountKey && onInsideSlotDrop(sl.accountKey)"
+                    >
+                      <template v-if="!sl.empty">
+                        <div class="le-inside-slot-top">
+                          <span v-if="sl.isPrimary" class="le-tag-primary">主</span>
+                          <b>{{ sl.label || sl.accountKey }}</b>
+                        </div>
+                        <small>{{ sl.zone }} · {{ sl.rect.w }}×{{ sl.rect.h }} ({{ sl.viewAspect.toFixed(2) }})</small>
+                      </template>
+                      <template v-else>
+                        <small class="le-empty-label">虚线留位 #{{ idx + 1 }}</small>
+                      </template>
+                    </div>
+                  </div>
+                </div>
+              </template>
             </div>
             <p class="le-stage-tip">
               屏幕基准 {{ safeScreenW }}×{{ safeScreenH }} · 拖动移动 · 四边与四角自由缩放 · {{ snapEnabled ? "已开启磁吸对齐" : "自由像素对齐" }}
@@ -1095,7 +1757,7 @@ watch(showCode, () => setTimeout(measureStage, 30));
 
           <!-- 右侧检查器 -->
           <aside class="le-side">
-            <section class="le-sec">
+            <section v-if="containerMode === 'independent'" class="le-sec">
               <h4>布局预设</h4>
               <PresetPicker
                 :model-value="activePreset"
@@ -1168,6 +1830,18 @@ watch(showCode, () => setTimeout(measureStage, 30));
 
             <!-- 聚合容器选中属性 -->
             <section v-else-if="containerMode === 'dock' && selDock" class="le-sec">
+              <div v-if="localDocks.length > 1" class="le-dock-tabs">
+                <button
+                  v-for="d in localDocks"
+                  :key="d.id"
+                  type="button"
+                  class="le-dock-tab"
+                  :class="{ on: selectedDockId === d.id }"
+                  @click="selectedDockId = d.id"
+                >
+                  {{ d.name }} ({{ d.accountKeys.length }})
+                </button>
+              </div>
               <div class="le-sec-head">
                 <h4>容器属性</h4>
                 <select v-model="selDock.monitor" class="le-sel">
@@ -1177,34 +1851,141 @@ watch(showCode, () => setTimeout(measureStage, 30));
                 </select>
               </div>
               <label class="le-field">名称<input v-model="selDock.name" type="text" /></label>
+              <div class="le-scr-pills">
+                <span class="le-label">快速归位屏幕：</span>
+                <button
+                  v-for="scr in screens"
+                  :key="scr.id"
+                  type="button"
+                  class="sbtn"
+                  @click="moveDockToScreen(scr)"
+                >
+                  {{ scr.name }}
+                </button>
+              </div>
               <div class="le-grid4">
                 <label>X<input v-model.number="selDock.x" type="number" /></label>
                 <label>Y<input v-model.number="selDock.y" type="number" /></label>
                 <label>宽<input v-model.number="selDock.w" type="number" :min="MIN_DOCK_W" /></label>
                 <label>高<input v-model.number="selDock.h" type="number" :min="MIN_DOCK_H" /></label>
               </div>
-              <div class="le-dock-accounts">
-                <span class="le-label">容器内账号（点击勾选/切换主位）</span>
-                <div v-for="a in accounts" :key="a.accountKey" class="le-acc-row">
-                  <label>
-                    <input
-                      type="checkbox"
-                      :checked="selDock.accountKeys.includes(a.accountKey)"
-                      @change="toggleDockAccount(a.accountKey)"
-                    />
-                    <span>{{ a.name }}</span>
-                  </label>
+
+              <div class="le-subblock">
+                <span class="le-label">小组件拼合方案（保持主号正常比例）</span>
+                <div class="le-comp-list">
                   <button
-                    v-if="selDock.accountKeys.includes(a.accountKey)"
+                    v-for="comp in selDockRecommendations"
+                    :key="comp.id"
                     type="button"
-                    class="le-star-mini"
-                    :class="{ on: isPrimaryKey(a.accountKey) }"
-                    title="设为主位"
-                    @click="togglePrimary(a.accountKey)"
+                    class="le-comp-btn"
+                    @click="applySelDockComposition(comp)"
                   >
-                    <Star />
+                    <b>{{ comp.label }}</b>
+                    <small>{{ comp.desc }}</small>
                   </button>
                 </div>
+              </div>
+
+              <div v-if="selDockWorkspace" class="le-subblock">
+                <span class="le-label">侧栏与空缺策略（拉伸 / 虚线留位）</span>
+                <div class="le-zone-bar">
+                  <button
+                    v-for="s in (['top', 'right', 'bottom', 'left'] as const)"
+                    :key="s"
+                    type="button"
+                    class="sbtn"
+                    :class="{ on: Boolean(selDockWorkspace.sidebars[s]) }"
+                    @click="toggleSelDockSidebar(s)"
+                  >
+                    {{ s === 'top' ? '顶栏' : s === 'right' ? '右栏' : s === 'bottom' ? '底栏' : '左栏' }}
+                  </button>
+                </div>
+                <div v-for="s in (['top', 'right', 'bottom', 'left'] as const)" :key="`vac-${s}`">
+                  <div v-if="selDockWorkspace.sidebars[s]" class="le-zone-row">
+                    <span>{{ s === 'top' ? '顶栏' : s === 'right' ? '右栏' : s === 'bottom' ? '底栏' : '左栏' }}</span>
+                    <div class="le-pills">
+                      <button
+                        type="button"
+                        :class="{ on: (selDockWorkspace.sidebars[s]?.vacancyMode || 'stretch') === 'stretch' }"
+                        @click="setSelDockVacancy(s, 'stretch')"
+                      >
+                        拉伸填满
+                      </button>
+                      <button
+                        type="button"
+                        :class="{ on: selDockWorkspace.sidebars[s]?.vacancyMode === 'placeholder' }"
+                        @click="setSelDockVacancy(s, 'placeholder', Math.max(selDockWorkspace.sidebars[s]?.capacity ?? 0, selDockWorkspace.sidebars[s]?.slots.length ?? 1, 2))"
+                      >
+                        虚线留位
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="le-dock-accounts">
+                <span class="le-label">当前容器已选（{{ selDock.accountKeys.length }}）</span>
+                <div
+                  v-for="a in accounts.filter((x) => selDock!.accountKeys.includes(x.accountKey))"
+                  :key="a.accountKey"
+                  class="le-acc-row"
+                >
+                  <label>
+                    <input type="checkbox" checked @change="toggleDockAccount(a.accountKey)" />
+                    <span>{{ a.name }}</span>
+                  </label>
+                  <div class="le-acc-tools">
+                    <select
+                      class="le-zone-sel"
+                      title="分配到容器内区域"
+                      @change="moveSelDockKeyToZone(a.accountKey, ($event.target as HTMLSelectElement).value as any)"
+                    >
+                      <option value="center">主区</option>
+                      <option v-if="selDockWorkspace?.sidebars.top" value="top">顶栏</option>
+                      <option v-if="selDockWorkspace?.sidebars.right" value="right">右栏</option>
+                      <option v-if="selDockWorkspace?.sidebars.bottom" value="bottom">底栏</option>
+                      <option v-if="selDockWorkspace?.sidebars.left" value="left">左栏</option>
+                    </select>
+                    <button type="button" class="le-ord-btn" title="上移" @click="moveDockAccountOrder(a.accountKey, -1)">↑</button>
+                    <button type="button" class="le-ord-btn" title="下移" @click="moveDockAccountOrder(a.accountKey, 1)">↓</button>
+                    <button
+                      type="button"
+                      class="le-star-mini"
+                      :class="{ on: isPrimaryKey(a.accountKey) }"
+                      title="设为主位"
+                      @click="togglePrimary(a.accountKey)"
+                    >
+                      <Star />
+                    </button>
+                  </div>
+                </div>
+
+                <span class="le-label" style="margin-top: 6px;">未分配账号</span>
+                <div
+                  v-for="a in accounts.filter((x) => !selDock!.accountKeys.includes(x.accountKey) && !ownerDockNameFor(x.accountKey, selDock!.id))"
+                  :key="`free-${a.accountKey}`"
+                  class="le-acc-row"
+                >
+                  <label>
+                    <input type="checkbox" :checked="false" @change="toggleDockAccount(a.accountKey)" />
+                    <span>{{ a.name }}</span>
+                  </label>
+                </div>
+
+                <template v-if="accounts.some((x) => ownerDockNameFor(x.accountKey, selDock!.id))">
+                  <span class="le-label" style="margin-top: 6px;">已被其他容器占用</span>
+                  <div
+                    v-for="a in accounts.filter((x) => ownerDockNameFor(x.accountKey, selDock!.id))"
+                    :key="`occ-${a.accountKey}`"
+                    class="le-acc-row occupied"
+                  >
+                    <label>
+                      <input type="checkbox" :checked="false" @change="toggleDockAccount(a.accountKey)" />
+                      <span>{{ a.name }}</span>
+                    </label>
+                    <small class="le-occ-tag">在 {{ ownerDockNameFor(a.accountKey, selDock!.id) }}</small>
+                  </div>
+                </template>
               </div>
             </section>
 
@@ -1739,6 +2520,381 @@ watch(showCode, () => setTimeout(measureStage, 30));
 .le-pills button.on {
   border-color: #d8b47c;
   background: rgba(216, 180, 124, 0.16);
+  color: #d8b47c;
+}
+.le-seg {
+  display: inline-flex;
+  background: #101012;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-radius: 6px;
+  padding: 2px;
+  gap: 2px;
+}
+.le-seg-btn {
+  height: 22px;
+  padding: 0 9px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: #a5a29c;
+  font-size: 11px;
+  cursor: pointer;
+}
+.le-seg-btn.on {
+  background: #d8b47c;
+  color: #141210;
+  font-weight: 600;
+}
+.le-primary-screen-box {
+  position: absolute;
+  border: 1px dashed rgba(216, 180, 124, 0.35);
+  background: rgba(216, 180, 124, 0.03);
+  pointer-events: none;
+  z-index: 2;
+}
+.le-primary-screen-box > span {
+  position: absolute;
+  left: 6px;
+  top: 4px;
+  font-size: 10px;
+  color: rgba(216, 180, 124, 0.72);
+}
+.le-inside-wrap {
+  position: absolute;
+  inset: 14px;
+  display: flex;
+  flex-direction: column;
+  background: #101012;
+  border: 1px solid rgba(216, 180, 124, 0.35);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.le-inside-head {
+  height: 30px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 10px;
+  background: #161619;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  font-size: 12px;
+  color: #f4f2ef;
+}
+.le-inside-head span {
+  font-size: 11px;
+  color: #a5a29c;
+}
+.le-inside-box {
+  position: relative;
+  flex: 1;
+  margin: 6px;
+}
+.le-inside-slot {
+  position: absolute;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #18181c;
+  border-radius: 4px;
+  padding: 6px 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  cursor: grab;
+  overflow: hidden;
+}
+.le-inside-slot.primary {
+  border-color: rgba(216, 180, 124, 0.7);
+  background: rgba(216, 180, 124, 0.08);
+}
+.le-inside-slot.empty {
+  border: 1px dashed rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+  cursor: default;
+  align-items: center;
+  justify-content: center;
+}
+.le-inside-slot-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: #f4f2ef;
+}
+.le-inside-slot small {
+  font-size: 10px;
+  color: #a5a29c;
+}
+.le-tag-primary {
+  padding: 0 4px;
+  border-radius: 3px;
+  background: #d8b47c;
+  color: #141210;
+  font-size: 10px;
+  font-weight: 600;
+}
+.le-empty-label {
+  color: #77736d;
+  font-size: 11px;
+}
+.le-dock-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+.le-dock-tab {
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #161619;
+  color: #a5a29c;
+  font-size: 11px;
+  cursor: pointer;
+}
+.le-dock-tab.on {
+  border-color: #d8b47c;
+  color: #d8b47c;
+  background: rgba(216, 180, 124, 0.12);
+}
+.le-subblock {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.le-comp-list {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 4px;
+}
+.le-comp-btn {
+  text-align: left;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #161619;
+  color: #f4f2ef;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.le-comp-btn:hover {
+  border-color: #d8b47c;
+}
+.le-comp-btn b {
+  font-size: 11px;
+}
+.le-comp-btn small {
+  font-size: 10px;
+  color: #a5a29c;
+}
+.le-zone-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.sbtn.on {
+  border-color: #d8b47c;
+  color: #d8b47c;
+  background: rgba(216, 180, 124, 0.12);
+}
+.le-zone-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #a5a29c;
+  padding: 2px 0;
+}
+.le-acc-tools {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.le-zone-sel {
+  height: 20px;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: #101012;
+  color: #cfccc6;
+  font-size: 10px;
+}
+.le-ord-btn {
+  width: 18px;
+  height: 18px;
+  border-radius: 3px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #161619;
+  color: #a5a29c;
+  font-size: 10px;
+  cursor: pointer;
+  padding: 0;
+}
+.le-ord-btn:hover {
+  border-color: #d8b47c;
+  color: #f4f2ef;
+}
+.le-ide-tabs {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 14px;
+  background: #101012;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.le-ide-tab-wrap {
+  display: inline-flex;
+  align-items: center;
+}
+.le-ide-tab {
+  height: 26px;
+  padding: 0 10px;
+  border-radius: 5px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: #161619;
+  color: #a5a29c;
+  font-size: 11px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+.le-ide-tab.on {
+  border-color: #d8b47c;
+  background: rgba(216, 180, 124, 0.16);
+  color: #d8b47c;
+  font-weight: 600;
+}
+.le-ide-tab.virtual em {
+  font-style: normal;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.08);
+}
+.le-ide-tab.tree {
+  margin-left: auto;
+}
+.le-ide-tab-del {
+  margin-left: -4px;
+  height: 26px;
+  width: 20px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  border-left: none;
+  border-radius: 0 5px 5px 0;
+  background: #161619;
+  color: #a5a29c;
+  cursor: pointer;
+}
+.le-add-scr-wrap {
+  position: relative;
+}
+.le-add-scr-pop {
+  position: absolute;
+  top: 32px;
+  left: 0;
+  width: 250px;
+  padding: 10px;
+  background: #161619;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 6px;
+  z-index: 200;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  box-shadow: 0 14px 30px rgba(0, 0, 0, 0.65);
+}
+.le-pop-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11px;
+  color: #a5a29c;
+}
+.le-pop-row select {
+  height: 24px;
+  background: #09090a;
+  color: #f4f2ef;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 4px;
+}
+.le-pop-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+.le-pop-presets button {
+  padding: 3px 6px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #101012;
+  color: #cfccc6;
+  font-size: 10px;
+  cursor: pointer;
+}
+.le-pop-presets button:hover {
+  border-color: #d8b47c;
+  color: #d8b47c;
+}
+.le-pop-custom {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+.le-pop-custom input {
+  width: 64px;
+  height: 24px;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: #09090a;
+  color: #f4f2ef;
+  font-size: 11px;
+}
+.le-tree-body {
+  padding: 12px;
+  flex: 1;
+  min-height: 0;
+}
+.le-screen-box {
+  position: absolute;
+  border: 1px dashed rgba(216, 180, 124, 0.4);
+  background: rgba(216, 180, 124, 0.03);
+  z-index: 2;
+}
+.le-screen-box.virtual {
+  border-color: rgba(255, 255, 255, 0.22);
+  background: rgba(255, 255, 255, 0.02);
+}
+.le-screen-badge {
+  position: absolute;
+  left: 6px;
+  top: 4px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(16, 16, 18, 0.85);
+  color: #d8b47c;
+  font-size: 10px;
+  padding: 1px 6px;
+  border-radius: 3px;
+  cursor: pointer;
+}
+.le-scr-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+}
+.le-acc-row.occupied {
+  opacity: 0.68;
+}
+.le-occ-tag {
+  font-size: 10px;
   color: #d8b47c;
 }
 </style>

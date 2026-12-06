@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -25,9 +26,12 @@ type WebDockSlot struct {
 
 // WebDockPeer 容器摘要，供“合并回已有容器”下拉菜单展示。
 type WebDockPeer struct {
-	ID    string `json:"id"`
-	Name  string `json:"name"`
-	Count int    `json:"count"`
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Count      int    `json:"count"`
+	IsOrigin   bool   `json:"isOrigin"`
+	OriginName string `json:"originName,omitempty"`
+	CreatedSeq int64  `json:"createdSeq"`
 }
 
 // WebDockSlotRect 容器页上报的单个槽位矩形（CSS 像素，相对页面左上角）。
@@ -65,8 +69,13 @@ type WebDockRecord struct {
 	Viewport  WebDockViewport `json:"-"`
 	MergeHint string          `json:"mergeHint,omitempty"` // 刚合入的目标区域提示：center/left/right/top/bottom
 	Version   int64           `json:"version"`
-	// GroupID 是哪套启动组拉起的；手工脱离出来的容器为空。
+	// GroupID 是哪套启动组拉起的；手工脱离出来的分窗也继承源容器 GroupID 以便整组保存。
 	GroupID string `json:"groupId,omitempty"`
+	// IsOrigin 标记是否为启动组原始容器（false 表示从其他容器脱离出的分窗）。
+	IsOrigin     bool   `json:"isOrigin"`
+	OriginDockID string `json:"originDockId,omitempty"`
+	OriginName   string `json:"originName,omitempty"`
+	CreatedSeq   int64  `json:"createdSeq"`
 	// Preset 容器预设：auto/top/right/dual/grid/custom；空 = auto。
 	Preset string `json:"preset,omitempty"`
 	// CmdSeq 已下发给容器页的命令序号；Cmd 是最近一条命令的 JSON
@@ -94,6 +103,7 @@ var (
 	webDockStopAllFn     = win.StopAllWebDockProcesses
 	webDockMainWinFn     = win.MainWindowOfPID
 	webDockWindowAliveFn = win.WindowUsableForDock
+	webDockWindowRectFn  = win.WebDockWindowRect
 	webDockAliveFn       = func(pid uint32) bool { return arrangeAliveFn(pid) }
 	webDockStopPIDFn     = func(pid uint32) { stopClientByPID(pid) }
 )
@@ -144,6 +154,8 @@ func SetWebDocks(docks []win.SolvedDock, cellsByKey map[string]win.ClientCell, a
 			Slots:      slots,
 			Version:    dockSeq.Add(1),
 			GroupID:    groupID,
+			IsOrigin:   true,
+			CreatedSeq: dockSeq.Add(1),
 			Preset:     normalizePresetID(sd.Dock.Preset, sd.Dock.TemplateID),
 		}
 		// 记住的排列原样带给容器页，首帧就能恢复上次的侧边栏 / 槽位分配
@@ -305,11 +317,24 @@ func buildWebDockPeersLocked(dockID string) []WebDockPeer {
 			continue
 		}
 		peers = append(peers, WebDockPeer{
-			ID:    other.ID,
-			Name:  other.Name,
-			Count: len(other.Slots),
+			ID:         other.ID,
+			Name:       other.Name,
+			Count:      len(other.Slots),
+			IsOrigin:   other.IsOrigin,
+			OriginName: other.OriginName,
+			CreatedSeq: other.CreatedSeq,
 		})
 	}
+	// 稳定排序：原始容器优先，其后按创建顺序、ID 排序，避免 Go map 遍历导致合并菜单上下跳动。
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].IsOrigin != peers[j].IsOrigin {
+			return peers[i].IsOrigin
+		}
+		if peers[i].CreatedSeq != peers[j].CreatedSeq {
+			return peers[i].CreatedSeq < peers[j].CreatedSeq
+		}
+		return peers[i].ID < peers[j].ID
+	})
 	return peers
 }
 
@@ -342,6 +367,197 @@ func SaveWebDockLayout(dockID, layoutJSON string, persist bool) error {
 		writeBackDockLayout(groupID, dockID, layoutJSON, "custom")
 	}
 	return nil
+}
+
+// RenameWebDock 重命名运行中的容器；若其它分窗源自该容器，同步刷新其 OriginName。
+func RenameWebDock(dockID, name string) error {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return fmt.Errorf("容器名称不能为空")
+	}
+	dockHubMu.Lock()
+	defer dockHubMu.Unlock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		return fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	rec.Name = name
+	rec.Version = dockSeq.Add(1)
+	for _, other := range dockRecords {
+		if other.OriginDockID == dockID {
+			other.OriginName = name
+			other.Version = dockSeq.Add(1)
+		}
+	}
+	return nil
+}
+
+func dockRecordToConfig(rec WebDockRecord, layoutJSON string, existing *win.DockContainerConfig) win.DockContainerConfig {
+	rect := rec.OuterRect
+	if measured, ok := webDockWindowRectFn(rec.ID); ok && measured.W >= 320 && measured.H >= 240 {
+		rect = measured
+	}
+	keys := make([]string, 0, len(rec.Slots))
+	pKeys := make([]string, 0, 2)
+	for _, sl := range rec.Slots {
+		if sl.AccountKey == "" {
+			continue
+		}
+		keys = append(keys, sl.AccountKey)
+		if sl.IsPrimary {
+			pKeys = append(pKeys, sl.AccountKey)
+		}
+	}
+	cfg := win.DockContainerConfig{
+		ID:            rec.ID,
+		Name:          rec.Name,
+		Monitor:       "custom",
+		X:             rect.X,
+		Y:             rect.Y,
+		W:             rect.W,
+		H:             rect.H,
+		TemplateID:    rec.TemplateID,
+		AutoSwapFocus: rec.AutoSwap,
+		Preset:        "custom",
+		LayoutJSON:    layoutJSON,
+		PrimaryKeys:   pKeys,
+		AccountKeys:   keys,
+	}
+	if existing != nil {
+		cfg.ComposeDSL = existing.ComposeDSL
+		cfg.PrimaryAspect = existing.PrimaryAspect
+		cfg.AuxAspect = existing.AuxAspect
+	}
+	return cfg
+}
+
+// SaveWebDockScope 按指定范围保存容器布局、名称、窗口归属及外框位置回启动组：
+// scope="single" 仅保存当前容器（分窗则追加到启动组并从同组其它容器摘除重复账号）；
+// scope="group"  保存同启动组内全部在线容器及其窗口。
+func SaveWebDockScope(dockID, layoutJSON, scope string) (int, error) {
+	if len(layoutJSON) > dockLayoutJSONLimit {
+		return 0, fmt.Errorf("容器布局 JSON 超过上限")
+	}
+	if scope != "group" {
+		scope = "single"
+	}
+
+	dockHubMu.Lock()
+	rec, ok := dockRecords[dockID]
+	if !ok {
+		dockHubMu.Unlock()
+		return 0, fmt.Errorf("容器 %s 不存在", dockID)
+	}
+	if layoutJSON != "" {
+		rec.LiveJSON = layoutJSON
+		rec.LayoutJSON = layoutJSON
+	} else if rec.LiveJSON != "" {
+		rec.LayoutJSON = rec.LiveJSON
+	}
+	rec.Preset = "custom"
+	groupID := rec.GroupID
+
+	var targets []WebDockRecord
+	if scope == "group" && groupID != "" {
+		for _, r := range dockRecords {
+			if r.GroupID != groupID || len(r.Slots) == 0 {
+				continue
+			}
+			if r.ID != dockID && r.LiveJSON != "" {
+				r.LayoutJSON = r.LiveJSON
+			}
+			r.Preset = "custom"
+			targets = append(targets, cloneWebDockRecord(r))
+		}
+		sort.Slice(targets, func(i, j int) bool {
+			if targets[i].IsOrigin != targets[j].IsOrigin {
+				return targets[i].IsOrigin
+			}
+			if targets[i].CreatedSeq != targets[j].CreatedSeq {
+				return targets[i].CreatedSeq < targets[j].CreatedSeq
+			}
+			return targets[i].ID < targets[j].ID
+		})
+	} else {
+		targets = []WebDockRecord{cloneWebDockRecord(rec)}
+	}
+	dockHubMu.Unlock()
+
+	if groupID == "" {
+		return len(targets), nil
+	}
+
+	groupsMu.Lock()
+	defer groupsMu.Unlock()
+	list, err := loadGroups()
+	if err != nil {
+		return 0, err
+	}
+	updated := false
+	for gi := range list {
+		if list[gi].ID != groupID {
+			continue
+		}
+		byID := make(map[string]win.DockContainerConfig, len(list[gi].Docks))
+		for _, d := range list[gi].Docks {
+			byID[d.ID] = d
+		}
+		if scope == "group" {
+			nextDocks := make([]win.DockContainerConfig, 0, len(targets))
+			for _, t := range targets {
+				ex, has := byID[t.ID]
+				var exPtr *win.DockContainerConfig
+				if has {
+					exPtr = &ex
+				}
+				nextDocks = append(nextDocks, dockRecordToConfig(t, t.LayoutJSON, exPtr))
+			}
+			list[gi].Docks = nextDocks
+		} else {
+			t := targets[0]
+			ex, has := byID[t.ID]
+			var exPtr *win.DockContainerConfig
+			if has {
+				exPtr = &ex
+			}
+			cfg := dockRecordToConfig(t, t.LayoutJSON, exPtr)
+			moved := make(map[string]bool, len(cfg.AccountKeys))
+			for _, k := range cfg.AccountKeys {
+				moved[k] = true
+			}
+			replaced := false
+			nextDocks := make([]win.DockContainerConfig, 0, len(list[gi].Docks)+1)
+			for _, d := range list[gi].Docks {
+				if d.ID == cfg.ID {
+					nextDocks = append(nextDocks, cfg)
+					replaced = true
+					continue
+				}
+				kept := make([]string, 0, len(d.AccountKeys))
+				for _, k := range d.AccountKeys {
+					if !moved[k] {
+						kept = append(kept, k)
+					}
+				}
+				d.AccountKeys = kept
+				if len(d.AccountKeys) > 0 {
+					nextDocks = append(nextDocks, d)
+				}
+			}
+			if !replaced {
+				nextDocks = append(nextDocks, cfg)
+			}
+			list[gi].Docks = nextDocks
+		}
+		updated = true
+		break
+	}
+	if updated {
+		if err := saveGroups(list); err != nil {
+			return 0, err
+		}
+	}
+	return len(targets), nil
 }
 
 // SaveWebDockSlots 记下容器页最近一次同步的槽位矩形（只存内存，不落盘）：--ctl docks
@@ -749,14 +965,25 @@ func DetachWebDock(sourceDockID string, pids []uint32, title string, rect win.Ta
 	if rect.H <= 0 {
 		rect.H = 600
 	}
+	originID := src.OriginDockID
+	originName := src.OriginName
+	if src.IsOrigin || originID == "" {
+		originID = src.ID
+		originName = src.Name
+	}
 	newRec := &WebDockRecord{
-		ID:         newID,
-		Name:       title,
-		TemplateID: "grid",
-		AutoSwap:   src.AutoSwap,
-		OuterRect:  rect,
-		Slots:      moved,
-		Version:    dockSeq.Add(1),
+		ID:           newID,
+		Name:         title,
+		TemplateID:   "grid",
+		AutoSwap:     src.AutoSwap,
+		OuterRect:    rect,
+		Slots:        moved,
+		Version:      dockSeq.Add(1),
+		GroupID:      src.GroupID,
+		IsOrigin:     false,
+		OriginDockID: originID,
+		OriginName:   originName,
+		CreatedSeq:   dockSeq.Add(1),
 	}
 	dockRecords[newID] = newRec
 	cp := cloneWebDockRecord(newRec)

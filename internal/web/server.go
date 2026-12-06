@@ -94,6 +94,8 @@ type Hooks struct {
 
 	// Groups 全部启动组（含槽位的账号显示名与"账号是否还在"）。
 	Groups func() []map[string]any
+	// Monitors 当前已连接显示器工作区列表（主屏在前）。
+	Monitors func() []win.ComposeRect
 	// SaveGroup 新建/更新一套启动组，返回 id。
 	SaveGroup func(p GroupPayload) (string, error)
 	// DeleteGroup 删除一套启动组（不存在也算成功）。
@@ -170,6 +172,8 @@ type Hooks struct {
 	// WebView2 单页容器控制面回调
 	DockState          func(dockID string) (any, bool)
 	DockSaveLayout     func(dockID, layoutJSON string, persist bool) error
+	DockSaveScope      func(dockID, layoutJSON, scope string) (int, error)
+	DockRename         func(dockID, name string) error
 	DockSetPreset      func(dockID, preset string) error
 	DockSetAutoSwap    func(dockID string, on bool) error
 	DockSaveSlots      func(dockID, viewportJSON string) error
@@ -326,6 +330,7 @@ func (s *Server) Handler() http.Handler {
 			"accounts":      safeAccounts(s.hooks.Accounts),
 			"tags":          safeTags(s.hooks.Tags),
 			"groups":        safeGroups(s.hooks.Groups),
+			"monitors":      safeMonitors(s.hooks.Monitors),
 			"settings":      safeSettings(s.hooks.Settings),
 			"scan":          safeScan(s.hooks.ScanNow),
 			"channelScan":   safeMap(s.hooks.ChannelScanInfo),
@@ -1375,6 +1380,56 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, map[string]any{"ok": true})
 	})
 
+	mux.HandleFunc("/api/dock/save", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID     string `json:"dockId"`
+			LayoutJSON string `json:"layoutJson"`
+			Scope      string `json:"scope"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockSaveScope == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		savedCount, err := s.hooks.DockSaveScope(body.DockID, body.LayoutJSON, body.Scope)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "savedCount": savedCount})
+	})
+
+	mux.HandleFunc("/api/dock/rename", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		var body struct {
+			DockID string `json:"dockId"`
+			Name   string `json:"name"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "参数无效"})
+			return
+		}
+		if s.hooks.DockRename == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "未实现"})
+			return
+		}
+		if err := s.hooks.DockRename(body.DockID, body.Name); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
 	// 改容器预设：容器页轮询到 preset 变了会按预设自己重排；
 	// 记住的排列被清掉，属于启动组的容器同步写回。
 	mux.HandleFunc("/api/dock/preset", func(w http.ResponseWriter, r *http.Request) {
@@ -1752,6 +1807,13 @@ func safeTags(f func() []map[string]any) []map[string]any {
 func safeGroups(f func() []map[string]any) []map[string]any {
 	if f == nil {
 		return []map[string]any{}
+	}
+	return f()
+}
+
+func safeMonitors(f func() []win.ComposeRect) []win.ComposeRect {
+	if f == nil {
+		return []win.ComposeRect{}
 	}
 	return f()
 }

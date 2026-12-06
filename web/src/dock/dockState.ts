@@ -3,6 +3,7 @@
  *
  * 使用可擦除 TypeScript 语法，支持 Node v24 原生直接导入进行单元测试。
  */
+import type { RuleNode } from './ruleTree.ts';
 
 export type DockSide = 'left' | 'right' | 'top' | 'bottom';
 export type DockZoneId = 'center' | DockSide;
@@ -23,6 +24,15 @@ export type DockSlotItem = {
  */
 export type DockWeightMode = 'even' | 'manual';
 
+/** 出现空缺时的处理策略：stretch = 拉伸填满；placeholder = 虚线留位 */
+export type DockVacancyMode = 'stretch' | 'placeholder';
+
+/** 积木组件类型 */
+export type DockBlockKind = 'hero-1' | 'hero-2' | 'strip-row' | 'strip-col' | 'grid-compact';
+
+/** 比例策略：normal = 保持正常游戏比例 [1.45, 2.05]；compact = 紧凑；free = 自适应拉伸 */
+export type DockAspectPolicy = 'normal' | 'compact' | 'free';
+
 export type DockSidebarPane = {
   side: DockSide;
   title: string;
@@ -32,6 +42,10 @@ export type DockSidebarPane = {
   weights: number[];
   /** 缺省（旧排列里没记）按现有权重推断：全相等 = even */
   weightMode?: DockWeightMode;
+  blockKind?: DockBlockKind;
+  vacancyMode?: DockVacancyMode;
+  capacity?: number;
+  aspectPolicy?: DockAspectPolicy;
 };
 
 export type DockWorkspaceState = {
@@ -42,6 +56,12 @@ export type DockWorkspaceState = {
   centerWeights: number[];
   centerCols: number;
   sidebars: Partial<Record<DockSide, DockSidebarPane>>;
+  centerBlockKind?: DockBlockKind;
+  centerVacancyMode?: DockVacancyMode;
+  centerCapacity?: number;
+  centerAspectPolicy?: DockAspectPolicy;
+  /** 可选声明式规则树（存在时作为 LaunchGroups / LayoutEditor / DockContainerApp 统一渲染来源） */
+  ruleTree?: RuleNode;
 };
 
 export const DEFAULT_SIDEBAR_SIZE: Record<DockSide, number> = {
@@ -663,4 +683,152 @@ export function reconcileRemoteSlots(
     centerCols: computeCenterCols(mergedCenter.slots.length),
     sidebars: nextSidebars,
   };
+}
+
+/** 设置指定区域（center 或四向侧边栏）的空缺策略（拉伸填满 / 虚线留位）与留位格数 */
+export function setZoneVacancyMode(
+  state: DockWorkspaceState,
+  zone: DockZoneId,
+  mode: DockVacancyMode,
+  capacity?: number,
+): DockWorkspaceState {
+  if (zone === 'center') {
+    const cap =
+      mode === 'placeholder'
+        ? Math.max(1, capacity ?? state.centerCapacity ?? Math.max(1, state.centerSlots.length))
+        : undefined;
+    return {
+      ...state,
+      centerVacancyMode: mode,
+      centerCapacity: cap,
+    };
+  }
+  const pane = state.sidebars[zone];
+  if (!pane) return state;
+  const nextSidebars = cloneSidebars(state.sidebars);
+  const cap =
+    mode === 'placeholder'
+      ? Math.max(1, capacity ?? pane.capacity ?? Math.max(1, pane.slots.length))
+      : undefined;
+  nextSidebars[zone] = {
+    ...pane,
+    vacancyMode: mode,
+    capacity: cap,
+  };
+  return { ...state, sidebars: nextSidebars };
+}
+
+/** 设置指定区域的积木块类型与比例策略 */
+export function setZoneBlockKind(
+  state: DockWorkspaceState,
+  zone: DockZoneId,
+  kind: DockBlockKind,
+  aspectPolicy?: DockAspectPolicy,
+): DockWorkspaceState {
+  if (zone === 'center') {
+    return {
+      ...state,
+      centerBlockKind: kind,
+      ...(aspectPolicy ? { centerAspectPolicy: aspectPolicy } : {}),
+    };
+  }
+  const pane = state.sidebars[zone];
+  if (!pane) return state;
+  const nextSidebars = cloneSidebars(state.sidebars);
+  nextSidebars[zone] = {
+    ...pane,
+    blockKind: kind,
+    ...(aspectPolicy ? { aspectPolicy } : {}),
+  };
+  return { ...state, sidebars: nextSidebars };
+}
+
+/** 原地互换工作区内任意两个 pid 的槽位（跨区或同区，不强制修改主位标记） */
+export function swapSlotsInWorkspace(
+  state: DockWorkspaceState,
+  pidA: number,
+  pidB: number,
+): DockWorkspaceState {
+  if (!pidA || !pidB || pidA === pidB) return state;
+  type Loc = { zone: DockZoneId; idx: number; item: DockSlotItem };
+  const findLoc = (pid: number): Loc | null => {
+    const ci = state.centerSlots.findIndex((s) => s.pid === pid);
+    if (ci >= 0) return { zone: 'center', idx: ci, item: state.centerSlots[ci] };
+    for (const side of ALL_SIDES) {
+      const pane = state.sidebars[side];
+      if (!pane) continue;
+      const si = pane.slots.findIndex((s) => s.pid === pid);
+      if (si >= 0) return { zone: side, idx: si, item: pane.slots[si] };
+    }
+    return null;
+  };
+  const a = findLoc(pidA);
+  const b = findLoc(pidB);
+  if (!a || !b) return state;
+
+  const nextCenter = [...state.centerSlots];
+  const nextSidebars = cloneSidebars(state.sidebars);
+  const write = (loc: Loc, item: DockSlotItem) => {
+    if (loc.zone === 'center') {
+      nextCenter[loc.idx] = item;
+    } else {
+      nextSidebars[loc.zone]!.slots[loc.idx] = item;
+    }
+  };
+  write(a, { ...b.item, isPrimary: a.item.isPrimary });
+  write(b, { ...a.item, isPrimary: b.item.isPrimary });
+  return { ...state, centerSlots: nextCenter, sidebars: nextSidebars };
+}
+
+/** 在同一个区域内调整槽位排列顺序 */
+export function reorderZoneSlot(
+  state: DockWorkspaceState,
+  zone: DockZoneId,
+  fromIdx: number,
+  toIdx: number,
+): DockWorkspaceState {
+  const moveArr = <T,>(arr: T[]): T[] => {
+    const next = [...arr];
+    const [picked] = next.splice(fromIdx, 1);
+    next.splice(toIdx, 0, picked);
+    return next;
+  };
+  if (zone === 'center') {
+    if (
+      fromIdx < 0 ||
+      toIdx < 0 ||
+      fromIdx >= state.centerSlots.length ||
+      toIdx >= state.centerSlots.length ||
+      fromIdx === toIdx
+    ) {
+      return state;
+    }
+    return {
+      ...state,
+      centerSlots: moveArr(state.centerSlots),
+      centerWeights:
+        state.centerWeights.length === state.centerSlots.length
+          ? moveArr(state.centerWeights)
+          : state.centerWeights,
+    };
+  }
+  const pane = state.sidebars[zone];
+  if (
+    !pane ||
+    fromIdx < 0 ||
+    toIdx < 0 ||
+    fromIdx >= pane.slots.length ||
+    toIdx >= pane.slots.length ||
+    fromIdx === toIdx
+  ) {
+    return state;
+  }
+  const nextSidebars = cloneSidebars(state.sidebars);
+  nextSidebars[zone] = {
+    ...pane,
+    slots: moveArr(pane.slots),
+    weights:
+      pane.weights.length === pane.slots.length ? moveArr(pane.weights) : pane.weights,
+  };
+  return { ...state, sidebars: nextSidebars };
 }
