@@ -8,7 +8,7 @@
  * 注意：这里的数据仅用于看布局，不参与任何真实逻辑。
  */
 import type { AccountView, AppState, GroupView } from "./types";
-import { mockLayoutPlan } from "../demo/layoutPlan";
+import { mockLayoutPlan } from "./mockLayoutPlan";
 
 /** 假状态：两个账号、一个处于选中、设置填满 */
 /**
@@ -53,6 +53,10 @@ function fakeState(): AppState {
     ],
     // 两套有代表性的启动组：一套 6 开走 Compose 模板（左主右辅），
     // 一套双屏多容器（主屏 2 号、副屏 4 号）——预览才看得出新布局能力。
+    monitors: [
+      { x: 0, y: 0, w: 2560, h: 1400 },
+      { x: 2560, y: 0, w: 1920, h: 1040 },
+    ],
     groups: [
       {
         id: "g1",
@@ -164,10 +168,10 @@ function fakeState(): AppState {
             id: "dock-side",
             name: "副屏 · 紧凑平铺",
             monitor: "secondary",
-            x: 1920,
+            x: 2560,
             y: 0,
             w: 1920,
-            h: 1080,
+            h: 1040,
             preset: "auto",
             templateId: "compact-grid",
             accountKeys: ["mock3", "mock4", "mock5", "mock6"],

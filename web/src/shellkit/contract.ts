@@ -1,11 +1,9 @@
 /**
  * 功能契约层：界面只看这一页。
  *
- * 目标是「功能与 UI 解耦」：四种界面壳（shells/）不直接碰 HTTP、不直接碰
- * 后端状态，只消费这个接口。两套实现：
- *   - demo/store.ts       内存 mock（设计演示页 demo.html 用）
- *   - realStore.ts        真实后端绑定（正式界面用）
- * 壳本身对用哪套实现毫无感知。
+ * 目标是「功能与 UI 解耦」：界面壳（shells/）不直接碰 HTTP、不直接碰
+ * 后端状态，只消费这个接口（通过 realStore.ts + /?mock=1 离线 mock 驱动）。
+ * 壳本身对数据来源毫无感知。
  */
 import type { DockContainerConfig as ComposeDockContainerConfig } from "../layout/composeLayout";
 import type { PresetId } from "../dock/presetLayout";
@@ -418,6 +416,8 @@ export interface CapturedRect {
 
   /** 全部启动组（后端是唯一真相来源） */
   readonly groups: LaunchGroup[];
+  /** 当前已连接显示器工作区列表（主屏在前） */
+  readonly monitors?: { x: number; y: number; w: number; h: number }[];
   /** 新建/更新一套启动组（带 id = 更新） */
   saveGroup(g: LaunchGroup): Promise<LaunchGroup>;
   /** 删除一套启动组 */

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 共享弹层 + 吐司：添加账号 / 多开（含窗口排列方案）/ 改名。
- * 四种界面壳共用这一层；强调色跟随当前壳（--demo-acc，由 DesignDemo 注入）。
+ * 界面浮层共用这一层；强调色跟随当前主题（--demo-acc）。
  */
 import { computed, ref, watch } from "vue";
 import {
@@ -1047,7 +1047,7 @@ function confirmRename() {
   background: rgba(0, 0, 0, 0.55);
 }
 .modal {
-  /* 跟随当前壳的主题色（DesignDemo 注入），缺省用烛金 */
+  /* 跟随当前主题的强调色，缺省用烛金 */
   --acc: var(--demo-acc, #e3c28a);
   --on: var(--demo-on, #1a1408);
   width: 420px;
