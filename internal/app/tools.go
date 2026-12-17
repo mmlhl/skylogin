@@ -343,56 +343,229 @@ type cleanupOptions struct {
 	Logs     bool `json:"logs"`
 }
 
+const pendingWebViewCleanupFile = ".cleanup_webview_on_exit"
+
+var (
+	explorerStartFn = func(cmd *exec.Cmd) error { return cmd.Start() }
+	cleanupSkyExeFn = resolveSkyPath
+	cleanupLiveFn   = liveClients
+)
+
+// isDirEmpty 判断目录是否为空（不含任何子项）。
+func isDirEmpty(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && len(entries) == 0
+}
+
+// removeDirBestEffort 尽力删除目录中的所有未锁定文件与空子目录。
+// Windows 上主窗口 WebView2 运行期间部分缓存文件会被独占锁住；逐个清理并在遇锁时继续，
+// 避免单个文件 Access Denied 导致整个清理中断。
+func removeDirBestEffort(dir string) (removedAny bool, remainingLocked bool) {
+	if _, err := os.Stat(dir); err != nil {
+		return false, false
+	}
+	if err := os.RemoveAll(dir); err == nil {
+		return true, false
+	}
+	var dirs []string
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			remainingLocked = true
+			return nil
+		}
+		if d.IsDir() {
+			dirs = append(dirs, p)
+			return nil
+		}
+		if err := os.Remove(p); err == nil {
+			removedAny = true
+		} else {
+			remainingLocked = true
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Remove(dirs[i]); err == nil {
+			removedAny = true
+		} else if _, stErr := os.Stat(dirs[i]); stErr == nil {
+			remainingLocked = true
+		}
+	}
+	return removedAny, remainingLocked
+}
+
+func markPendingWebViewCleanup() {
+	_ = os.WriteFile(filepath.Join(dataDir(), pendingWebViewCleanupFile), []byte("1"), 0o600)
+}
+
+// flushPendingWebViewCleanup 在主窗口 WebView2 尚未打开或刚刚退出后，补清上次遗留的锁定缓存目录。
+func flushPendingWebViewCleanup() {
+	dir := dataDir()
+	marker := filepath.Join(dir, pendingWebViewCleanupFile)
+	if _, err := os.Stat(marker); err != nil {
+		return
+	}
+	stillLocked := false
+	for _, name := range []string{"webview", "webview-dock"} {
+		p := filepath.Join(dir, name)
+		if _, err := os.Stat(p); err == nil {
+			if err := os.RemoveAll(p); err != nil {
+				stillLocked = true
+			}
+		}
+	}
+	if !stillLocked {
+		_ = os.Remove(marker)
+	}
+}
+
 // cleanupData 按勾选删除本地数据，返回删掉的条目说明。
 func cleanupData(o cleanupOptions) ([]string, error) {
 	if !o.Accounts && !o.Cache && !o.Logs {
 		return nil, errors.New("没有选择要清理的内容")
 	}
+	dir := dataDir()
 	var done []string
+
 	if o.Accounts {
-		for _, f := range []string{"accounts.json", "current.txt", "last_scan.json", "sdk_device.json", "huawei_device.json"} {
-			if err := os.Remove(filepath.Join(dataDir(), f)); err == nil {
+		for _, f := range []string{
+			"accounts.json",
+			"groups.json",
+			"current.txt",
+			"last_scan.json",
+			"sdk_device.json",
+			"huawei_device.json",
+			"android.json",
+			"phone_devices.json",
+			"s4399_device.json",
+			"hostslots.json",
+			"channel_login_slots.json",
+			"netease_slots.json",
+		} {
+			if err := os.Remove(filepath.Join(dir, f)); err == nil {
 				done = append(done, f)
 			}
 		}
-		_ = os.Remove(configPath()) // 里面的 device_id 也一并清掉
-		done = append(done, "config.json")
-	}
-	if o.Cache {
-		dir := filepath.Join(dataDir(), "webview")
-		if _, err := os.Stat(dir); err == nil {
-			if err := os.RemoveAll(dir); err != nil {
-				return done, fmt.Errorf("清理缓存失败: %w", err)
+		if err := os.Remove(configPath()); err == nil {
+			done = append(done, "config.json")
+		}
+		profilesDir := filepath.Join(dir, "profiles")
+		if _, err := os.Stat(profilesDir); err == nil {
+			if err := os.RemoveAll(profilesDir); err == nil {
+				done = append(done, "账号独立游戏设置")
 			}
-			done = append(done, "webview 缓存")
 		}
 	}
+
+	if o.Cache {
+		for _, item := range []struct {
+			name  string
+			label string
+		}{
+			{name: "weblogin", label: "网页登录缓存"},
+			{name: "webview-dock", label: "容器缓存"},
+			{name: "qr", label: "二维码缓存"},
+		} {
+			p := filepath.Join(dir, item.name)
+			if _, err := os.Stat(p); err != nil {
+				continue
+			}
+			removed, locked := removeDirBestEffort(p)
+			if locked {
+				markPendingWebViewCleanup()
+				done = append(done, item.label+"（剩余占用文件将在退出时自动清除）")
+			} else if removed {
+				done = append(done, item.label)
+			}
+		}
+
+		webviewDir := filepath.Join(dir, "webview")
+		if _, err := os.Stat(webviewDir); err == nil {
+			removed, locked := removeDirBestEffort(webviewDir)
+			if locked {
+				markPendingWebViewCleanup()
+				done = append(done, "webview 缓存（剩余占用文件将在退出时自动清除）")
+			} else if removed {
+				done = append(done, "webview 缓存")
+			}
+		}
+
+		if cleanupLiveFn() == 0 {
+			if sky := cleanupSkyExeFn(); sky != "" {
+				root := fever.MirrorRoot(sky, loadConfig().MirrorDir)
+				if _, err := os.Stat(root); err == nil {
+					restoreAllShims(sky, root)
+					fever.RemoveMirrors(sky, root)
+					if _, err := os.Stat(root); os.IsNotExist(err) || isDirEmpty(root) {
+						done = append(done, "多开临时镜像")
+					}
+				}
+			}
+		}
+	}
+
 	if o.Logs {
-		if err := os.Remove(filepath.Join(dataDir(), "log.txt")); err == nil {
-			done = append(done, "log.txt")
+		logMu.Lock()
+		var removedLogs []string
+		for _, f := range []string{"log.txt", "log.old.txt", "log.sanitized"} {
+			if err := os.Remove(filepath.Join(dir, f)); err == nil {
+				removedLogs = append(removedLogs, f)
+			}
+		}
+		if entries, err := os.ReadDir(dir); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					continue
+				}
+				name := e.Name()
+				if strings.EqualFold(filepath.Ext(name), ".log") {
+					if err := os.Remove(filepath.Join(dir, name)); err == nil {
+						removedLogs = append(removedLogs, name)
+					}
+				}
+			}
+		}
+		logMu.Unlock()
+		if len(removedLogs) > 0 {
+			done = append(done, fmt.Sprintf("日志文件（%d 个）", len(removedLogs)))
 		}
 	}
+
 	return done, nil
+}
+
+// buildExplorerCommand 构造资源管理器命令。
+// 绝不能设 HideWindow: true（会把 explorer.exe 的启动窗口隐藏），
+// 选文件时用 CmdLine 原样拼 `/select,"<path>"` 避免 Go 转义把引号加到 /select, 前面。
+func buildExplorerCommand(target string, selectFile bool) *exec.Cmd {
+	clean := filepath.Clean(target)
+	if selectFile {
+		cmd := exec.Command("explorer.exe")
+		cmd.SysProcAttr = &syscall.SysProcAttr{
+			CmdLine: fmt.Sprintf(`explorer.exe /select,"%s"`, clean),
+		}
+		return cmd
+	}
+	return exec.Command("explorer.exe", clean)
+}
+
+func openPathInExplorer(target string, selectFile bool) error {
+	_ = os.MkdirAll(dataDir(), 0o755)
+	return explorerStartFn(buildExplorerCommand(target, selectFile))
 }
 
 // openLogFile 在资源管理器里定位日志文件；没有日志就打开数据目录。
 func openLogFile() error {
 	logPath := filepath.Join(dataDir(), "log.txt")
-	cmd := exec.Command("explorer.exe")
 	if _, err := os.Stat(logPath); err == nil {
-		cmd = exec.Command("explorer.exe", "/select,"+logPath)
-	} else {
-		cmd = exec.Command("explorer.exe", dataDir())
+		return openPathInExplorer(logPath, true)
 	}
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
+	return openPathInExplorer(dataDir(), false)
 }
 
 // revealInExplorer 在资源管理器里选中一个文件。
 func revealInExplorer(path string) error {
-	cmd := exec.Command("explorer.exe", "/select,"+path)
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	return cmd.Start()
+	return openPathInExplorer(path, true)
 }
 
 // fileExists 判断路径是不是一个存在的文件。

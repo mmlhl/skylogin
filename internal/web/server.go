@@ -1,6 +1,7 @@
 package web
 
 import (
+	"bytes"
 	"embed"
 	"encoding/base64"
 	"encoding/json"
@@ -1227,7 +1228,16 @@ func (s *Server) Handler() http.Handler {
 			Cache    bool `json:"cache"`
 			Logs     bool `json:"logs"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<16))
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "读取请求失败"})
+			return
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			// 兼容无请求体的旧调用：默认只清缓存与日志，不删账号
+			body.Cache = true
+			body.Logs = true
+		} else if err := json.Unmarshal(raw, &body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
 			return
 		}

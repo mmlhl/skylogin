@@ -349,3 +349,40 @@ func TestDataImportRoute(t *testing.T) {
 		t.Fatalf("GET 请求应被拒绝: %v", getOut)
 	}
 }
+
+func TestCleanupEndpointAcceptsEmptyAndJSONBody(t *testing.T) {
+	var got struct {
+		accounts bool
+		cache    bool
+		logs     bool
+	}
+	srv := New(Hooks{
+		Cleanup: func(accounts, cache, logs bool) ([]string, error) {
+			got.accounts, got.cache, got.logs = accounts, cache, logs
+			return []string{"网页登录缓存"}, nil
+		},
+	})
+
+	// 1. 空请求体应兼容，默认只清缓存与日志，不删账号
+	recEmpty := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recEmpty, httptest.NewRequest(http.MethodPost, "/api/cleanup", nil))
+	var emptyOut map[string]any
+	if err := json.Unmarshal(recEmpty.Body.Bytes(), &emptyOut); err != nil {
+		t.Fatalf("解析空 body 响应失败: %v", err)
+	}
+	if emptyOut["ok"] != true || got.accounts || !got.cache || !got.logs {
+		t.Fatalf("空 body 清理行为不符: out=%v got=%+v", emptyOut, got)
+	}
+
+	// 2. 显式传 JSON 请求体应准确透传参数
+	recJSON := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/cleanup", strings.NewReader(`{"accounts":true,"cache":true,"logs":false}`))
+	srv.Handler().ServeHTTP(recJSON, req)
+	var jsonOut map[string]any
+	if err := json.Unmarshal(recJSON.Body.Bytes(), &jsonOut); err != nil {
+		t.Fatalf("解析 JSON 响应失败: %v", err)
+	}
+	if jsonOut["ok"] != true || !got.accounts || !got.cache || got.logs {
+		t.Fatalf("JSON 清理参数透传不符: out=%v got=%+v", jsonOut, got)
+	}
+}

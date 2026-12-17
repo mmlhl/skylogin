@@ -422,6 +422,9 @@ func RunUI(title string) error {
 		OnQuit: func() { cleanupOnExit(); os.Exit(0) },
 	})
 
+	// 先清掉上次退出或设置里延迟清理的 WebView2 缓存目录（此时主窗口尚未打开，无文件锁）
+	flushPendingWebViewCleanup()
+
 	// 主窗口几何记忆：记录在 config 里（物理像素），屏幕换过就不恢复、
 	// 按默认算法重新开，判断在 win 层做（它才知道当前主屏多大）
 	if err := win.OpenWebView(url, title, filepath.Join(dataDir(), "webview"), 1400, 900, win.WebViewHooks{
@@ -618,4 +621,5 @@ func cleanupOnExit() {
 	root := fever.MirrorRoot(sky, loadConfig().MirrorDir)
 	restoreAllShims(sky, root)
 	fever.RemoveMirrors(sky, root)
+	flushPendingWebViewCleanup()
 }

@@ -274,19 +274,66 @@ async function changeMode(v: string) {
 function confirmCleanup() {
   dialog.warning({
     title: "清理工具数据",
-    content: "会删除账号、设备标识和设置，无法撤销。",
+    content: "会删除账号、启动组、设备标识、缓存与设置，无法撤销。",
     positiveText: "清理",
     negativeText: "取消",
     onPositiveClick: async () => {
-      const r = await api.cleanup();
-      if (r.ok === false) message.error(r.message || "清理失败");
+      const r = await api.cleanup({ accounts: true, cache: true, logs: true });
+      if (r.ok === false) {
+        message.error(r.message || "清理失败");
+        return;
+      }
+      await refresh();
+      message.success(
+        Array.isArray(r.done) && r.done.length > 0
+          ? "已清理：" + r.done.join("、")
+          : "已清理全部工具数据",
+      );
     },
   });
 }
 
+const clearingCache = ref(false);
+function confirmClearCache() {
+  if (clearingCache.value) return;
+  dialog.warning({
+    title: "清除缓存",
+    content: "将清理网页登录缓存、容器缓存、日志文件及空闲多开镜像，不会删除已保存的账号、启动组与基本配置。确认继续？",
+    positiveText: "清除缓存",
+    negativeText: "取消",
+    onPositiveClick: async () => {
+      if (clearingCache.value) return;
+      clearingCache.value = true;
+      try {
+        const r = await api.cleanup({ accounts: false, cache: true, logs: true });
+        if (r.ok === false) {
+          message.error(r.message || "清除缓存失败");
+          return;
+        }
+        await refresh();
+        if (Array.isArray(r.done) && r.done.length > 0) {
+          message.success("已清除：" + r.done.join("、"));
+        } else {
+          message.success("当前没有需要清理的残留缓存");
+        }
+      } finally {
+        clearingCache.value = false;
+      }
+    },
+  });
+}
+
+const openingLogs = ref(false);
 async function openLogs() {
-  const r = await api.openLogs();
-  if (r.ok === false) message.error(r.message || "打开失败");
+  if (openingLogs.value) return;
+  openingLogs.value = true;
+  try {
+    const r = await api.openLogs();
+    if (r.ok === false) message.error(r.message || "打开日志失败");
+    else message.success("已打开日志目录");
+  } finally {
+    openingLogs.value = false;
+  }
 }
 
 const exporting = ref(false);
@@ -482,7 +529,7 @@ async function doImport() {
         <div class="row">
           <span class="key">数据目录</span>
           <span class="val mono ellipsis dim" :title="s.dataDir">{{ s.dataDir }}</span>
-          <button class="act" @click="openLogs">打开日志</button>
+          <button class="act" :disabled="openingLogs" @click="openLogs">打开日志</button>
         </div>
         <div class="row">
           <span class="key">导出备份</span>
@@ -495,8 +542,13 @@ async function doImport() {
           <button class="act" :disabled="importing" @click="doImport">导入</button>
         </div>
         <div class="row">
-          <span class="key">清理数据</span>
-          <span class="val dim">删除账号、设备标识与设置，无法撤销</span>
+          <span class="key">清除缓存</span>
+          <span class="val dim">清理网页与容器缓存、日志文件与临时镜像（保留账号与配置）</span>
+          <button class="act" :disabled="clearingCache" @click="confirmClearCache">清除缓存</button>
+        </div>
+        <div class="row">
+          <span class="key">清理全部数据</span>
+          <span class="val dim">删除账号、启动组、设备标识、缓存与设置，无法撤销</span>
           <button class="act" @click="confirmCleanup">清理</button>
         </div>
       </div>

@@ -493,8 +493,16 @@ export const api = {
   setCustomDevice: (id: string) =>
     request(`/api/device/custom${qs({ id })}`, { method: "POST" }),
 
-  /** 清理工具产生的数据 */
-  cleanup: () => request("/api/cleanup", { method: "POST" }),
+  /** 清理工具产生的数据或缓存 */
+  cleanup: (opts: { accounts?: boolean; cache?: boolean; logs?: boolean } = { cache: true, logs: true }) =>
+    request<ApiResult<{ done?: string[] }>>("/api/cleanup", {
+      method: "POST",
+      body: JSON.stringify({
+        accounts: !!opts.accounts,
+        cache: !!opts.cache,
+        logs: !!opts.logs,
+      }),
+    }),
 
   /** 导出账号、启动组与配置为跨设备 .zip 备份（会弹系统保存框） */
   exportData: (): Promise<ApiResult<{ path?: string; cancelled?: boolean }>> =>
