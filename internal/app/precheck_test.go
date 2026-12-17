@@ -8,11 +8,157 @@ package app
 
 import (
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	"skylogin/internal/device"
 )
+
+func TestPrecheckCache20sTTLAndSingleUse(t *testing.T) {
+	acc := Account{Channel: "netease", PlayerID: "9001", UserID: "9001", MpayToken: "tok", Region: "android"}
+	base := time.Now()
+	storeFreshPrecheck(acc, precheckOutcome{acc: acc, ticket: "TK-20S", channel: "netease", keep: true, credState: "ok"}, base)
+
+	// 20 秒内可复用一次，取出后立即失效
+	if got, ok := takeFreshPrecheck(acc, base.Add(15*time.Second)); !ok || got.ticket != "TK-20S" {
+		t.Fatalf("15s 内应命中缓存票据，实际 ok=%v ticket=%q", ok, got.ticket)
+	}
+	if _, ok := takeFreshPrecheck(acc, base.Add(16*time.Second)); ok {
+		t.Fatal("一次性票据取出后不应再被第二次命中")
+	}
+
+	// 超过 20 秒自动过期
+	storeFreshPrecheck(acc, precheckOutcome{acc: acc, ticket: "TK-EXP", channel: "netease", keep: true, credState: "ok"}, base)
+	if _, ok := takeFreshPrecheck(acc, base.Add(21*time.Second)); ok {
+		t.Fatal("超过 20 秒的预检缓存应过期")
+	}
+}
+
+func TestShouldSkipCredCheck10MinCooldown(t *testing.T) {
+	now := time.Now()
+	okRecent := Account{Channel: "netease", PlayerID: "1", UserID: "1", CredState: "ok", LastCheck: now.Add(-5 * time.Minute).Unix()}
+	if !shouldSkipCredCheck(okRecent, now) {
+		t.Fatal("10 分钟内已确认 ok 的账号应跳过重复检查")
+	}
+	okStale := Account{Channel: "netease", PlayerID: "1", UserID: "1", CredState: "ok", LastCheck: now.Add(-11 * time.Minute).Unix()}
+	if shouldSkipCredCheck(okStale, now) {
+		t.Fatal("超过 10 分钟应重新检查")
+	}
+	expiredRecent := Account{Channel: "netease", PlayerID: "2", UserID: "2", CredState: "expired", LastCheck: now.Add(-2 * time.Minute).Unix()}
+	if shouldSkipCredCheck(expiredRecent, now) {
+		t.Fatal("非 ok 状态（expired）即使在 10 分钟内也不应跳过")
+	}
+}
+
+func TestRememberedTicketSkipsUnboundAccount(t *testing.T) {
+	dir := t.TempDir()
+	oldDir := dataDirFn
+	dataDirFn = func() string { return dir }
+	defer func() { dataDirFn = oldDir }()
+
+	// 未登记 hostslots.json 的普通网易号应直接跳过宿主扫描
+	acc := Account{Channel: "netease", PlayerID: "7001", UserID: "7001"}
+	if _, err := rememberedTicket(acc); err == nil || !strings.Contains(err.Error(), "未登记") {
+		t.Fatalf("未登记寄宿槽应立即返回，实际 err=%v", err)
+	}
+}
+
+func TestGroupPartialPrecheckStores20sCacheAndReusesOnSkipFailed(t *testing.T) {
+	dir := t.TempDir()
+	oldDir := dataDirFn
+	dataDirFn = func() string { return dir }
+	defer func() { dataDirFn = oldDir }()
+
+	a1 := Account{Channel: "netease", PlayerID: "101", UserID: "101", Name: "正常号", MpayToken: "tok-101"}
+	a2 := Account{Channel: "netease", PlayerID: "102", UserID: "102", Name: "过期号", MpayToken: "tok-102"}
+	byKey := map[string]Account{"101": a1, "102": a2}
+	g := LaunchGroup{ID: "g1", Name: "测试组", Slots: []GroupSlot{{AccountKey: "101"}, {AccountKey: "102"}}}
+	plan := planGroupLaunch(g, byKey, 1920, 1080)
+
+	mintCalls := 0
+	oldMint := mintOnceFn
+	defer func() { mintOnceFn = oldMint }()
+	mintOnceFn = func(a Account, dev *device.ClientProfile) (string, string, error) {
+		mintCalls++
+		if a.UserID == "101" {
+			return "FRESH-101", "netease", nil
+		}
+		return "", "", fmt.Errorf("%w", errCredExpired)
+	}
+
+	// 1. 首次启动（skipFailed=false）：不停止旧客户端，返回 PartialPrecheckError，且缓存好正常号票据
+	beforeCalled := false
+	_, err := executeGroupBatchWithSkip(plan, groupBatchOps{
+		precheck: func(a []Account) ([]Account, []string, []string, int) { return precheckGroupAccounts(a, byKey, nil) },
+		before:   func() error { beforeCalled = true; return nil },
+		prepare:  func(a Account) (string, error) { return "mirror", nil },
+		start:    func(Account, string, string, string, int64) error { return nil },
+	}, false)
+	pe, ok := err.(*PartialPrecheckError)
+	if !ok || beforeCalled || pe.ValidCount != 1 || pe.TotalCount != 2 || len(pe.Failed) != 1 || pe.Failed[0] != "过期号" {
+		t.Fatalf("部分失效未返回预期确认错误: err=%v beforeCalled=%v", err, beforeCalled)
+	}
+	if mintCalls != 2 {
+		t.Fatalf("首次预检应签票 2 次，实际 %d", mintCalls)
+	}
+
+	// 2. 用户确认跳过继续（skipFailed=true）：应直接复用 20 秒内已签发的 FRESH-101，不再重复调 mintOnceFn
+	var gotTicket string
+	started, err := executeGroupBatchWithSkip(plan, groupBatchOps{
+		precheck: func(a []Account) ([]Account, []string, []string, int) { return precheckGroupAccounts(a, byKey, nil) },
+		before:   func() error { beforeCalled = true; return nil },
+		prepare:  func(a Account) (string, error) { return "mirror", nil },
+		start: func(_ Account, _ string, tk, _ string, _ int64) error {
+			gotTicket = tk
+			return nil
+		},
+	}, true)
+	if err != nil || !beforeCalled || len(started) != 1 || gotTicket != "FRESH-101" {
+		t.Fatalf("确认跳过后应启动成功并复用缓存票据: started=%d tk=%q err=%v", len(started), gotTicket, err)
+	}
+	if mintCalls != 3 {
+		// 只有失败的 102 重试了一次，101 必须复用缓存
+		t.Fatalf("101 应复用 20 秒缓存，总签票次数应为 3，实际 %d", mintCalls)
+	}
+}
+
+func TestTryActivateRunningInstanceSendsFocus(t *testing.T) {
+	dir := t.TempDir()
+	oldDir := dataDirFn
+	dataDirFn = func() string { return dir }
+	defer func() { dataDirFn = oldDir }()
+
+	focused := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/ctl/ping":
+			fmt.Fprintf(w, `{"ok":true,"pid":%d}`, os.Getpid())
+		case "/api/window":
+			focused = true
+			w.Write([]byte(`{"ok":true,"zoomed":false}`))
+		default:
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+
+	ctlContent := fmt.Sprintf(`{"url":%q,"pid":%d}`, srv.URL, os.Getpid())
+	if err := os.WriteFile(filepath.Join(dir, ctlFileName), []byte(ctlContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if !TryActivateRunningInstance("", "") {
+		t.Fatal("检测到存活实例时 TryActivateRunningInstance 应返回 true")
+	}
+	if !focused {
+		t.Fatal("双击桌面图标唤醒已有实例时应调用 /api/window focus")
+	}
+}
 
 // TestPrecheckKeepsHostedAccount 预检必须按"能不能出票"判断，而不是"自己 token 活不活"。
 func TestPrecheckKeepsHostedAccount(t *testing.T) {

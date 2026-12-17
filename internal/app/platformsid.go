@@ -35,6 +35,10 @@ var (
 // 槽是按 sid（平台用户）分的，所以要把所有能换 sid 的账号都试一遍——
 // 命中的那个槽里可能正好是这个号。全失败就当没发生过（调用方退回提示重扫）。
 func rememberedTicket(acc Account) (string, error) {
+	b, hasBinding := slotBindingOf(acc.UserID)
+	if !hasBinding || b.HostUserID == "" {
+		return "", fmt.Errorf("未登记寄宿槽")
+	}
 	list, err := loadAccounts()
 	if err != nil {
 		return "", err
@@ -42,16 +46,26 @@ func rememberedTicket(acc Account) (string, error) {
 	// 先补一次：账本里记着"这个号住在谁的槽里"，如果那个宿主缺平台凭证
 	// （或凭证被顶号了），而它存过密码，就顺手补一份——否则这个槽等于废了，
 	// 被寄宿的号只能提示用户重扫。
-	if b, ok := slotBindingOf(acc.UserID); ok {
-		if host, hok := findAccountByUserID(b.HostUserID); hok && ensureHostCred(host) {
-			if l2, e2 := loadAccounts(); e2 == nil {
-				list = l2
-			}
+	if host, hok := findAccountByUserID(b.HostUserID); hok && ensureHostCred(host) {
+		if l2, e2 := loadAccounts(); e2 == nil {
+			list = l2
+		}
+	}
+	// 优先尝试登记的宿主，失败再试其余有 A50Token 的宿主。
+	ordered := make([]Account, 0, len(list))
+	for i := range list {
+		if list[i].UserID == b.HostUserID {
+			ordered = append(ordered, list[i])
+		}
+	}
+	for i := range list {
+		if list[i].UserID != b.HostUserID {
+			ordered = append(ordered, list[i])
 		}
 	}
 	var lastErr error
-	for i := range list {
-		src := list[i]
+	for i := range ordered {
+		src := ordered[i]
 		// 只有平台身份凭证换得到加载湾会话；没有它的账号当不了宿主
 		if src.A50Token == "" || src.UserID == "" {
 			continue

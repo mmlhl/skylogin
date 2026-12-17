@@ -18,6 +18,13 @@ import type {
   MultiLaunchFreeOptions,
 } from "../shellkit/contract";
 
+export type LaunchResult = ApiResult<{
+  needConfirm?: boolean;
+  failed?: string[];
+  validCount?: number;
+  totalCount?: number;
+}>;
+
 /** 通用请求：自动带 JSON 头、自动解析、失败抛错 */
 async function request<T = ApiResult>(
   path: string,
@@ -128,8 +135,9 @@ export const api = {
     qualityMode?: string,
     qualityFps?: number,
     free?: MultiLaunchFreeOptions,
-  ) =>
-    request("/api/launch-multi", {
+    skipFailed?: boolean,
+  ): Promise<LaunchResult> =>
+    request<LaunchResult>("/api/launch-multi", {
       method: "POST",
       body: JSON.stringify({
         ids,
@@ -150,6 +158,7 @@ export const api = {
         auxAspect: free?.auxAspect,
         autoSwapFocus: free?.autoSwapFocus,
         primaryKeys: free?.primaryKeys,
+        skipFailed: Boolean(skipFailed),
       }),
     }),
 
@@ -315,10 +324,10 @@ export const api = {
     }),
 
   /** 按一套启动组拉起客户端（后端会先停掉正在跑的，再按位置摆） */
-  launchGroup: (id: string) =>
-    request<ApiResult & { message?: string }>("/api/groups/launch", {
+  launchGroup: (id: string, skipFailed = false): Promise<LaunchResult> =>
+    request<LaunchResult>("/api/groups/launch", {
       method: "POST",
-      body: JSON.stringify({ id }),
+      body: JSON.stringify({ id, skipFailed: Boolean(skipFailed) }),
     }),
 
   /**

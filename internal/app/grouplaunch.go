@@ -248,11 +248,29 @@ func precheckGroupAccounts(picked []Account, originals map[string]Account, dev *
 }
 
 func executeGroupBatch(plan groupLaunchPlan, ops groupBatchOps) ([]Account, error) {
+	return executeGroupBatchWithSkip(plan, ops, false)
+}
+
+func executeGroupBatchWithSkip(plan groupLaunchPlan, ops groupBatchOps, skipFailed bool) ([]Account, error) {
 	picked, tickets, channels, unverified := ops.precheck(plan.picked)
-	if len(picked) != len(plan.picked) {
+	if len(picked) == 0 {
+		var failed []string
+		for _, a := range plan.picked {
+			failed = append(failed, displayName(a))
+		}
+		reason := "凭证校验未通过，请先检查这些账号"
+		if unverified > 0 {
+			reason = "网络或 DNS 异常，暂时无法确认凭证"
+		}
+		return nil, fmt.Errorf("%s：%s；尚未停止现有客户端", reason, strings.Join(failed, "、"))
+	}
+	if len(picked) != len(plan.picked) && !skipFailed {
 		kept := make(map[string]bool, len(picked))
-		for _, a := range picked {
+		for i, a := range picked {
 			kept[accountKey(a)] = true
+			if i < len(tickets) && i < len(channels) && tickets[i] != "" {
+				storeFreshPrecheck(a, precheckOutcome{acc: a, ticket: tickets[i], channel: channels[i], keep: true, credState: "ok"}, time.Now())
+			}
 		}
 		var failed []string
 		for _, a := range plan.picked {
@@ -264,7 +282,13 @@ func executeGroupBatch(plan groupLaunchPlan, ops groupBatchOps) ([]Account, erro
 		if unverified > 0 {
 			reason = "网络或 DNS 异常，暂时无法确认凭证"
 		}
-		return nil, fmt.Errorf("%s：%s；尚未停止现有客户端", reason, strings.Join(failed, "、"))
+		return nil, &PartialPrecheckError{
+			Failed:     failed,
+			ValidCount: len(picked),
+			TotalCount: len(plan.picked),
+			Unverified: unverified,
+			Message:    fmt.Sprintf("%s：%s；尚未停止现有客户端", reason, strings.Join(failed, "、")),
+		}
 	}
 	if len(tickets) != len(picked) || len(channels) != len(picked) {
 		return nil, fmt.Errorf("启动组预检结果不完整；尚未停止现有客户端")
@@ -734,6 +758,10 @@ func validateGroupPlan(g LaunchGroup, p groupLaunchPlan) error {
 }
 
 func launchGroup(id string) (string, error) {
+	return launchGroupWithOptions(id, false)
+}
+
+func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	list, err := loadGroups()
 	if err != nil {
 		return "", fmt.Errorf("读启动组失败: %w", err)
@@ -791,7 +819,7 @@ func launchGroup(id string) (string, error) {
 	// 启动组也是多开：自动进入要等各自窗口就位后立即开始，并尊重组的开墙开关；
 	// 容器模式需等 WebView2 容器首帧槽位同步完成后再放行自动进入，避免抢焦点/挪位置导致漏点。
 	armAutoEnterBatchEx(len(plan.picked), groupAutoWallEnabled(g), groupDockEnabled(g))
-	started, launchErr := executeGroupBatch(plan, groupBatchOps{
+	started, launchErr := executeGroupBatchWithSkip(plan, groupBatchOps{
 		precheck: func(a []Account) ([]Account, []string, []string, int) {
 			return precheckGroupAccounts(a, byKey, dev)
 		},
@@ -840,7 +868,7 @@ func launchGroup(id string) (string, error) {
 			}
 			return err
 		},
-	})
+	}, skipFailed)
 	if len(started) == 0 {
 		// 一个都没起来：没有"窗口稳定"可言，直接放行等待方
 		releaseAutoEnterBatch()

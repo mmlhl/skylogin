@@ -8,6 +8,7 @@ const draftSessions = new WeakMap<
 
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import { useDialog } from "naive-ui";
 import {
   Play,
   Plus,
@@ -103,6 +104,7 @@ import PresetPicker from "./PresetPicker.vue";
 const props = defineProps<{ store: LauncherStore; embedded?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const store = props.store;
+const dialog = useDialog();
 const session = draftSessions.get(store) ?? { selected: "", drafts: new Map() };
 draftSessions.set(store, session);
 const clone = <T,>(v: T): T => JSON.parse(JSON.stringify(v));
@@ -756,7 +758,34 @@ async function launch() {
   try {
     const saved = await saveDraft();
     note.value = "正在检查账号并启动，请稍候…";
-    const result = await store.launchGroup(saved.id);
+    let result = await store.launchGroup(saved.id, false);
+    if (!result.ok && result.needConfirm) {
+      const failedList = result.failed?.length ? result.failed.join("、") : "未知账号";
+      const confirmed = await new Promise<boolean>((resolve) => {
+        let settled = false;
+        const finish = (v: boolean) => {
+          if (settled) return;
+          settled = true;
+          resolve(v);
+        };
+        dialog.warning({
+          title: "部分账号凭证异常",
+          content: `${result.message ? `${result.message}\n` : ""}异常账号：${failedList}\n是否跳过异常账号，继续启动其余 ${result.validCount ?? 0} 个账号？`,
+          positiveText: "继续启动",
+          negativeText: "取消",
+          onPositiveClick: () => finish(true),
+          onNegativeClick: () => finish(false),
+          onClose: () => finish(false),
+          onMaskClick: () => finish(false),
+        });
+      });
+      if (!confirmed) {
+        note.value = "";
+        return;
+      }
+      note.value = "正在使用已签票据启动其余账号…";
+      result = await store.launchGroup(saved.id, true);
+    }
     if (!result.ok) throw new Error(result.message || "启动失败");
     note.value = result.message || "启动请求已完成";
   } catch (e) {

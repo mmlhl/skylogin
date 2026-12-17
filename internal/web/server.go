@@ -69,6 +69,8 @@ type Hooks struct {
 	WindowResize func(edge string)
 	// WindowZoomed 返回主窗口当前是否处于最大化状态。
 	WindowZoomed func() bool
+	// WindowFocus 将主窗口恢复显示并置前。
+	WindowFocus func() bool
 	// WindowSuspend 挂起/恢复主界面 WebView（窗口不可见时省内存）。
 	WindowSuspend func(on bool)
 	StopAccount   func(id string) error
@@ -112,6 +114,8 @@ type Hooks struct {
 	DeleteGroup func(id string) error
 	// LaunchGroup 按一套启动组拉起客户端：先停旧的 → 再拉新的 → 按记录的位置摆。
 	LaunchGroup func(id string) (string, error)
+	// LaunchGroupEx 支持 skipFailed（部分账号失效时由用户确认后跳过继续）。
+	LaunchGroupEx func(id string, skipFailed bool) (string, error)
 	// ClientRects 读当前运行中客户端的窗口矩形，给「记住当前各窗口位置」用。
 	ClientRects func() []map[string]any
 	// LayoutPlan 与实际排列共享物理尺寸规划，预览不触碰运行窗口。
@@ -287,7 +291,29 @@ type MultiLaunchOptions struct {
 	// PrimaryKeys 为空时由后端把第一个账号当主位
 	PrimaryKeys []string
 	// Preset 容器预设（JSON 字段 preset）：本批只透传，多开求解下一批再接。
-	Preset string
+	Preset     string
+	SkipFailed bool
+}
+
+type partialLaunchError interface {
+	error
+	PartialLaunchInfo() ([]string, int, int)
+}
+
+func writeLaunchError(w http.ResponseWriter, err error) {
+	if pe, ok := err.(partialLaunchError); ok {
+		failed, valid, total := pe.PartialLaunchInfo()
+		writeJSON(w, map[string]any{
+			"ok":          false,
+			"needConfirm": true,
+			"failed":      failed,
+			"validCount":  valid,
+			"totalCount":  total,
+			"message":     err.Error(),
+		})
+		return
+	}
+	writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 }
 
 // Server 是对外的本地 Web 服务。
@@ -437,7 +463,8 @@ func (s *Server) Handler() http.Handler {
 			AutoSwapFocus bool     `json:"autoSwapFocus"`
 			PrimaryKeys   []string `json:"primaryKeys"`
 			// Preset 容器预设：本批只透传，多开求解下一批再接
-			Preset string `json:"preset"`
+			Preset     string `json:"preset"`
+			SkipFailed bool   `json:"skipFailed"`
 		}
 		// 布局 DSL 可能比请求体里其它字段大得多，上限放宽到 256 KB
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<18)).Decode(&body)
@@ -459,23 +486,26 @@ func (s *Server) Handler() http.Handler {
 			AutoSwapFocus: body.AutoSwapFocus,
 			PrimaryKeys:   body.PrimaryKeys,
 			Preset:        body.Preset,
+			SkipFailed:    body.SkipFailed,
 		}
 		var msg string
 		var err error
 		// 只有"真的要排列"的请求才走排列路径；纯启动保持旧行为（不排窗口）。
 		arrange := opts.Display != "" || (opts.Cols >= 1 && opts.Rows >= 1) ||
-			opts.WindowMode != "" || opts.TemplateID != "" || opts.ComposeDSL != ""
+			opts.WindowMode != "" || opts.TemplateID != "" || opts.ComposeDSL != "" || opts.SkipFailed
 		if arrange {
 			if s.hooks.StartManyLayout != nil {
 				msg, err = s.hooks.StartManyLayout(opts)
-			} else {
+			} else if s.hooks.StartMany != nil {
 				msg, err = s.hooks.StartMany(opts.IDs)
 			}
-		} else {
+		} else if s.hooks.StartMany != nil {
 			msg, err = s.hooks.StartMany(opts.IDs)
+		} else if s.hooks.StartManyLayout != nil {
+			msg, err = s.hooks.StartManyLayout(opts)
 		}
 		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			writeLaunchError(w, err)
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "message": msg})
@@ -539,6 +569,12 @@ func (s *Server) Handler() http.Handler {
 		_ = json.NewDecoder(r.Body).Decode(&body)
 		switch body.Action {
 		case "state":
+			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
+			return
+		case "focus":
+			if s.hooks.WindowFocus != nil {
+				s.hooks.WindowFocus()
+			}
 			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
 			return
 		case "drag":
@@ -885,17 +921,26 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
 			return
 		}
-		if s.hooks.LaunchGroup == nil {
+		if s.hooks.LaunchGroup == nil && s.hooks.LaunchGroupEx == nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "当前版本不支持按组启动"})
 			return
 		}
 		var body struct {
-			ID string `json:"id"`
+			ID         string `json:"id"`
+			SkipFailed bool   `json:"skipFailed"`
 		}
 		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body)
-		msg, err := s.hooks.LaunchGroup(body.ID)
+		var (
+			msg string
+			err error
+		)
+		if s.hooks.LaunchGroupEx != nil {
+			msg, err = s.hooks.LaunchGroupEx(body.ID, body.SkipFailed)
+		} else {
+			msg, err = s.hooks.LaunchGroup(body.ID)
+		}
 		if err != nil {
-			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			writeLaunchError(w, err)
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "message": msg})

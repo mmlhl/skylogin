@@ -194,6 +194,11 @@ func main() {
 		return
 	}
 
+	// 已有登录器在运行时，先以普通权限直接唤醒已有窗口或转发快捷启动，避免重复弹出 UAC。
+	if app.TryActivateRunningInstance(*launchAccountFlag, *launchGroupFlag) {
+		return
+	}
+
 	// 光遇本体要求管理员权限（sky.exe 的清单是 requireAdministrator），
 	// 而且 Windows 的 UIPI 会阻止低权限进程向高权限窗口发消息，
 	// 所以界面进程启动时就提权，保证后面能启动游戏并送达票据。

@@ -232,6 +232,8 @@ func markAccountLaunched(key, gameID string) {
 	if key == "" {
 		return
 	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
 	list, err := loadAccounts()
 	if err != nil {
 		return
@@ -702,6 +704,34 @@ func setAccountCredState(userID, state, reason string) {
 		// 凭证恢复了就把这个号的横幅撤掉，否则用户会一直看到过期的提示。
 		for _, k := range hitKeys {
 			clearAuthHintFor(k)
+		}
+	}
+}
+
+// markAccountChecked 记录一次凭证体检结果（含华为等非 managedChannel 账号），更新 LastCheck 供 10 分钟冷却使用。
+func markAccountChecked(key, state, reason string) {
+	if key == "" {
+		return
+	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+	list, err := loadAccounts()
+	if err != nil {
+		return
+	}
+	changed := false
+	for i := range list {
+		if accountKey(list[i]) != key && list[i].UserID != key && list[i].PlayerID != key {
+			continue
+		}
+		list[i].CredState = state
+		list[i].LastError = reason
+		list[i].LastCheck = time.Now().Unix()
+		changed = true
+	}
+	if changed {
+		if err := saveList(list); err != nil {
+			logf("保存账号体检状态失败: %v", err)
 		}
 	}
 }

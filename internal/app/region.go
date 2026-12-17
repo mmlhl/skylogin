@@ -39,6 +39,8 @@ func setAccountRegion(id, region string) error {
 	if err != nil {
 		return err
 	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
 	list, err := loadAccounts()
 	if err != nil {
 		return errors.New("还没有账号")

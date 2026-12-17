@@ -6,11 +6,12 @@ import (
 )
 
 var (
-	procCreateMutexW  = kernel32dll.NewProc("CreateMutexW")
-	procFindWindowW   = user32dll.NewProc("FindWindowW")
-	procSetForeground = user32dll.NewProc("SetForegroundWindow")
-	procShowWindow    = user32dll.NewProc("ShowWindow")
-	procIsIconic      = user32dll.NewProc("IsIconic")
+	procCreateMutexW           = kernel32dll.NewProc("CreateMutexW")
+	procFindWindowW            = user32dll.NewProc("FindWindowW")
+	procSetForeground          = user32dll.NewProc("SetForegroundWindow")
+	procShowWindow             = user32dll.NewProc("ShowWindow")
+	procIsIconic               = user32dll.NewProc("IsIconic")
+	procAllowSetForegroundWin  = user32dll.NewProc("AllowSetForegroundWindow")
 )
 
 const (
@@ -52,4 +53,13 @@ func FocusWindowByTitle(title string) bool {
 	}
 	procSetForeground.Call(h)
 	return true
+}
+
+// AllowSetForegroundWindow 显式允许指定 pid 的运行中实例把自己的窗口带到前台。
+// 普通权限的新进程唤醒已有管理员实例时必须先调用它，否则 Windows 前台锁会拦住 SetForegroundWindow。
+func AllowSetForegroundWindow(pid uint32) {
+	if pid == 0 {
+		return
+	}
+	_, _, _ = procAllowSetForegroundWin.Call(uintptr(pid))
 }

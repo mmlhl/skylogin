@@ -435,4 +435,82 @@ func TestWindowEndpointStateResizeAndZoomed(t *testing.T) {
 	if err := json.Unmarshal(recResize.Body.Bytes(), &resizeOut); err != nil || resizeOut["ok"] != true || resizedEdge != "se" {
 		t.Fatalf("POST /api/window resize 不符: out=%v edge=%q err=%v", resizeOut, resizedEdge, err)
 	}
+
+	// 5. POST /api/window focus 唤醒主窗口
+	focused := false
+	srvFocus := New(Hooks{
+		WindowFocus:  func() bool { focused = true; return true },
+		WindowZoomed: func() bool { return false },
+	})
+	recFocus := httptest.NewRecorder()
+	srvFocus.Handler().ServeHTTP(recFocus, httptest.NewRequest(http.MethodPost, "/api/window", strings.NewReader(`{"action":"focus"}`)))
+	var focusOut map[string]any
+	if err := json.Unmarshal(recFocus.Body.Bytes(), &focusOut); err != nil || focusOut["ok"] != true || !focused {
+		t.Fatalf("POST /api/window focus 不符: out=%v focused=%v err=%v", focusOut, focused, err)
+	}
+}
+
+type mockPartialErr struct {
+	failed       []string
+	valid, total int
+	msg          string
+}
+
+func (e mockPartialErr) Error() string                       { return e.msg }
+func (e mockPartialErr) PartialLaunchInfo() ([]string, int, int) { return e.failed, e.valid, e.total }
+
+func TestLaunchPartialConfirmAndSkipFailed(t *testing.T) {
+	var gotGroupSkip, gotMultiSkip bool
+	srv := New(Hooks{
+		LaunchGroupEx: func(id string, skipFailed bool) (string, error) {
+			gotGroupSkip = skipFailed
+			if !skipFailed {
+				return "", mockPartialErr{failed: []string{"小号A"}, valid: 2, total: 3, msg: "部分账号过期"}
+			}
+			return "已启动 2 个", nil
+		},
+		StartManyLayout: func(o MultiLaunchOptions) (string, error) {
+			gotMultiSkip = o.SkipFailed
+			if !o.SkipFailed {
+				return "", mockPartialErr{failed: []string{"小号B"}, valid: 1, total: 2, msg: "部分账号过期"}
+			}
+			return "已启动 1 个", nil
+		},
+	})
+
+	// 1. 启动组首次返回 needConfirm
+	recG1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recG1, httptest.NewRequest(http.MethodPost, "/api/groups/launch", strings.NewReader(`{"id":"g1"}`)))
+	var outG1 map[string]any
+	_ = json.Unmarshal(recG1.Body.Bytes(), &outG1)
+	if outG1["ok"] != false || outG1["needConfirm"] != true || gotGroupSkip {
+		t.Fatalf("启动组部分失效返回不符: %v", outG1)
+	}
+
+	// 2. 启动组带 skipFailed=true 成功
+	recG2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recG2, httptest.NewRequest(http.MethodPost, "/api/groups/launch", strings.NewReader(`{"id":"g1","skipFailed":true}`)))
+	var outG2 map[string]any
+	_ = json.Unmarshal(recG2.Body.Bytes(), &outG2)
+	if outG2["ok"] != true || !gotGroupSkip {
+		t.Fatalf("启动组确认跳过应成功: %v", outG2)
+	}
+
+	// 3. 多开首次返回 needConfirm
+	recM1 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recM1, httptest.NewRequest(http.MethodPost, "/api/launch-multi", strings.NewReader(`{"ids":["1","2"],"display":"tile"}`)))
+	var outM1 map[string]any
+	_ = json.Unmarshal(recM1.Body.Bytes(), &outM1)
+	if outM1["ok"] != false || outM1["needConfirm"] != true || gotMultiSkip {
+		t.Fatalf("多开部分失效返回不符: %v", outM1)
+	}
+
+	// 4. 多开带 skipFailed=true 成功
+	recM2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recM2, httptest.NewRequest(http.MethodPost, "/api/launch-multi", strings.NewReader(`{"ids":["1","2"],"skipFailed":true}`)))
+	var outM2 map[string]any
+	_ = json.Unmarshal(recM2.Body.Bytes(), &outM2)
+	if outM2["ok"] != true || !gotMultiSkip {
+		t.Fatalf("多开确认跳过应成功: %v", outM2)
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"skylogin/internal/device"
 	"skylogin/internal/web"
 	"skylogin/internal/win"
 )
@@ -537,8 +538,14 @@ func TestStopGroupClientsTimeoutDoesNotProceed(t *testing.T) {
 func TestGroupPrecheckRefreshCannotPersistGroupOverrides(t *testing.T) {
 	original := Account{PlayerID: "a", Channel: "huawei", QualityMode: "Default", QualityFps: 30, DisplayMode: "windowed"}
 	setupStore(t, []Account{original})
-	oldRefresh := refreshFn
-	defer func() { refreshFn = oldRefresh }()
+	oldRefresh, oldMintOther := refreshFn, precheckMintOtherFn
+	defer func() {
+		refreshFn = oldRefresh
+		precheckMintOtherFn = oldMintOther
+	}()
+	precheckMintOtherFn = func(a Account, dev *device.ClientProfile) (string, string, error) {
+		return "MOCK-HW-TICKET", "huawei", nil
+	}
 	called := false
 	refreshFn = func(a Account) (Account, error) {
 		called = true

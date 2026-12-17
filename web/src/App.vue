@@ -170,6 +170,30 @@ async function onPick(entry: { action: string; kind: string; method: string }) {
   }
 }
 
+/* ---------------- 部分失效确认弹窗（App.vue 为 n-dialog-provider 父级，不能用 useDialog） ---------------- */
+const partialConfirm = ref<{
+  message: string;
+  failed: string[];
+  validCount: number;
+  totalCount: number;
+  resolve: (ok: boolean) => void;
+} | null>(null);
+function askPartialLaunch(info: {
+  message: string;
+  failed: string[];
+  validCount: number;
+  totalCount: number;
+}): Promise<boolean> {
+  return new Promise((resolve) => {
+    partialConfirm.value = { ...info, resolve };
+  });
+}
+function resolvePartialLaunch(ok: boolean) {
+  const cur = partialConfirm.value;
+  partialConfirm.value = null;
+  cur?.resolve(ok);
+}
+
 /* ---------------- 壳的功能钩子 ---------------- */
 const realStore = createRealStore({
   // 添加账号：B站/华为/网易都收进同一个选择弹窗（和设计稿一致）
@@ -182,6 +206,7 @@ const realStore = createRealStore({
   onOpenSettings: () => {
     showSettings.value = true;
   },
+  onConfirmPartialLaunch: askPartialLaunch,
 });
 
 /** 壳偏好：存后端配置（WebView2 端口随机，localStorage 记不住） */
@@ -276,6 +301,34 @@ onUnmounted(() => {
             <ScanDialog v-model:show="showScan" />
             <HuaweiDialog v-model:show="showHuawei" />
             <SettingsPanel v-model:show="showSettings" :store="realStore" />
+
+            <div
+              v-if="partialConfirm"
+              class="partial-mask"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="partial-confirm-title"
+              @click.self="resolvePartialLaunch(false)"
+            >
+              <div class="partial-modal">
+                <div class="partial-head">
+                  <h2 id="partial-confirm-title">部分账号凭证异常</h2>
+                </div>
+                <div class="partial-body">
+                  <p v-if="partialConfirm.message" class="partial-msg">{{ partialConfirm.message }}</p>
+                  <ul v-if="partialConfirm.failed.length" class="partial-list">
+                    <li v-for="(item, idx) in partialConfirm.failed" :key="idx">{{ item }}</li>
+                  </ul>
+                  <p class="partial-ask">
+                    是否跳过异常账号，继续启动其余 {{ partialConfirm.validCount }} 个账号？
+                  </p>
+                </div>
+                <div class="partial-foot">
+                  <button type="button" class="partial-btn ghost" @click="resolvePartialLaunch(false)">取消</button>
+                  <button type="button" class="partial-btn primary" @click="resolvePartialLaunch(true)">继续启动</button>
+                </div>
+              </div>
+            </div>
           </div>
           <template v-if="!state.windowZoomed">
             <div
@@ -319,6 +372,93 @@ onUnmounted(() => {
 .win-resize-edge.edge-ne { top: 0; right: 0; }
 .win-resize-edge.edge-sw { bottom: 0; left: 0; }
 .win-resize-edge.edge-se { bottom: 0; right: 0; }
+
+.partial-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 8500;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: rgba(8, 9, 12, 0.78);
+  backdrop-filter: blur(8px);
+}
+.partial-modal {
+  width: min(440px, 100%);
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  background: #17171b;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.55);
+  color: #f4f2ef;
+}
+.partial-head {
+  padding: 18px 22px 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+.partial-head h2 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+}
+.partial-body {
+  padding: 14px 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #d6d3cd;
+}
+.partial-msg,
+.partial-ask {
+  margin: 0;
+}
+.partial-ask {
+  color: #f4f2ef;
+}
+.partial-list {
+  margin: 0;
+  padding: 8px 12px 8px 24px;
+  max-height: 160px;
+  overflow-y: auto;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  color: #f3c687;
+}
+.partial-foot {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 22px 18px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+.partial-btn {
+  padding: 8px 16px;
+  border-radius: 10px;
+  font-size: 13px;
+  font-weight: 600;
+  font-family: inherit;
+  cursor: pointer;
+  border: 1px solid transparent;
+}
+.partial-btn.ghost {
+  background: rgba(255, 255, 255, 0.06);
+  border-color: rgba(255, 255, 255, 0.12);
+  color: #c9c6c0;
+}
+.partial-btn.ghost:hover {
+  background: rgba(255, 255, 255, 0.1);
+}
+.partial-btn.primary {
+  background: #d8b47c;
+  color: #161619;
+}
+.partial-btn.primary:hover {
+  background: #e6c88f;
+}
 </style>
 
 

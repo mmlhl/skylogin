@@ -43,8 +43,8 @@ func TestCreateAccountAndGroupShortcutsPassAdminAndArgs(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("应创建 2 个快捷方式，实际 %d", len(got))
 	}
-	if !got[0].RunAsAdmin || !got[1].RunAsAdmin {
-		t.Fatal("桌面快捷方式必须强制勾选管理员权限 (RunAsAdmin=true)")
+	if got[0].RunAsAdmin || got[1].RunAsAdmin {
+		t.Fatal("桌面快捷方式不应硬写 RunAsAdmin=true（冷启动由程序自提权，热启动免 UAC 唤醒）")
 	}
 	if got[0].Arguments != `--launch-account "1001"` {
 		t.Fatalf("账号快捷方式参数不符: %q", got[0].Arguments)

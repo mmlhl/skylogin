@@ -339,6 +339,22 @@ func MainWindowIsZoomed() bool {
 	return z != 0
 }
 
+// FocusMainWindow 将主窗口恢复显示并置前（供已运行实例免提权唤醒调用）。
+func FocusMainWindow() bool {
+	h := atomic.LoadUintptr(&mainWindowHwnd)
+	if h == 0 {
+		return false
+	}
+	const swShow = 5
+	if iconic, _, _ := procIsIconic.Call(h); iconic != 0 {
+		procShowWindow.Call(h, swRestore)
+	} else {
+		procShowWindow.Call(h, swShow)
+	}
+	procSetForeground.Call(h)
+	return true
+}
+
 const (
 	mainWinMinW int32 = 720
 	mainWinMinH int32 = 500

@@ -432,7 +432,17 @@ export interface CapturedRect {
    * 按一套启动组拉起客户端（后端先停旧的再拉新的，然后按记录的位置摆）。
    * 返回的 message 可以直接 toast。
    */
-  launchGroup(id: string): Promise<{ ok: boolean; message?: string }>;
+  launchGroup(
+    id: string,
+    skipFailed?: boolean,
+  ): Promise<{
+    ok: boolean;
+    message?: string;
+    needConfirm?: boolean;
+    failed?: string[];
+    validCount?: number;
+    totalCount?: number;
+  }>;
   /**
    * 读当前运行中窗口的坐标（按启动顺序）。
    * 给「记住当前各窗口位置」用；没有客户端在跑时返回空数组。

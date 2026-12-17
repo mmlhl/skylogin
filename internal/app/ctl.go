@@ -49,6 +49,10 @@ func removeCtlFile() {
 // 2 秒超时；连不上、或返回的 pid 与文件里不一致 → 报「登录器没在运行」。
 // （文件是上次运行留下的、端口已被别的进程占用，都算这个错。）
 func readCtlEndpoint() (string, int, error) {
+	return readCtlEndpointWithTimeout(2 * time.Second)
+}
+
+func readCtlEndpointWithTimeout(timeout time.Duration) (string, int, error) {
 	b, err := os.ReadFile(ctlFilePath())
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -60,16 +64,19 @@ func readCtlEndpoint() (string, int, error) {
 	if err := json.Unmarshal(b, &ep); err != nil || ep.URL == "" {
 		return "", 0, fmt.Errorf("%s 内容无效，登录器没在运行", ctlFileName)
 	}
-	pid, err := probeCtlPing(ep.URL, ep.PID)
+	pid, err := probeCtlPing(ep.URL, ep.PID, timeout)
 	if err != nil {
 		return "", 0, err
 	}
 	return ep.URL, pid, nil
 }
 
-// probeCtlPing 探一次 /api/ctl/ping：2 秒超时，校验 ok 与 pid 一致。
-func probeCtlPing(url string, wantPID int) (int, error) {
-	client := &http.Client{Timeout: 2 * time.Second}
+// probeCtlPing 探一次 /api/ctl/ping：校验 ok 与 pid 一致。
+func probeCtlPing(url string, wantPID int, timeout time.Duration) (int, error) {
+	if timeout <= 0 {
+		timeout = 2 * time.Second
+	}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Get(ctlURL(url, "/api/ctl/ping"))
 	if err != nil {
 		return 0, fmt.Errorf("登录器没在运行（连不上 %s）", url)

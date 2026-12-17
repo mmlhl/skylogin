@@ -23,38 +23,99 @@ package app
 //	  2. 攒出一份"什么时候失效"的记录，回答"到底能活多久"
 
 import (
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"time"
 
 	"skylogin/internal/channel"
 	"skylogin/internal/device"
+	"skylogin/internal/mpay"
 )
 
 const (
-	// credCheckInterval 两次查看之间的间隔。
-	//
-	// 取 4 小时：一天 6 次，对服务端几乎没有压力；又能比较早地发现失效。
+	// credCheckInterval 两次后台全量体检之间的间隔（4 小时）。
 	credCheckInterval = 4 * time.Hour
-	// credCheckFirstDelay 程序启动后先等一会儿再跑第一轮，
-	// 别和界面初始化、账号续期这些抢着发请求。
-	credCheckFirstDelay = 90 * time.Second
-	// credCheckGap 单个账号之间的间隔，避免一口气打出去。
-	credCheckGap = 3 * time.Second
+	// credCheckFirstDelay 程序启动后先等 3 秒再温和起步，避免抢占首屏加载。
+	credCheckFirstDelay = 3 * time.Second
+	// credCheckCooldown 持久化冷却期（10 分钟）：近期确认有效的账号，短时间重开启动器不再重复联网。
+	credCheckCooldown = 10 * time.Minute
+	// credCheckGap 单个账号之间的慢速间隔，避免高频集中打接口。
+	credCheckGap = 2 * time.Second
 )
 
-// startCredCheck 在后台起一个定时查看的循环（静默，不弹任何东西）。
+// startCredCheck 在后台有序执行「旧会话续期 → 慢速轻量体检」（静默，不弹窗）。
 func startCredCheck() {
 	go func() {
 		time.Sleep(credCheckFirstDelay)
 		for {
+			rollStaleTokens()
 			checkAllCredentials()
 			time.Sleep(credCheckInterval)
 		}
 	}()
 }
 
-// checkAllCredentials 把所有网易账号看一遍。
+// shouldSkipCredCheck 判断某个账号本轮是否可以跳过后台体检：
+// 正在运行、或 10 分钟内刚确认有效的账号直接跳过（临近过期的微信除外）。
+func shouldSkipCredCheck(a Account, now time.Time) bool {
+	if accountRunning(accountKey(a)) {
+		return true
+	}
+	if a.CredState != "ok" || a.LastCheck <= 0 {
+		return false
+	}
+	if now.Sub(time.Unix(a.LastCheck, 0)) >= credCheckCooldown {
+		return false
+	}
+	if a.Channel == channel.KeyMyapp && a.MyappCred != "" {
+		var mc struct {
+			LoginType string `json:"loginType"`
+			ATKExpire int64  `json:"atkExpire"`
+		}
+		if json.Unmarshal([]byte(a.MyappCred), &mc) == nil && mc.LoginType == "wx" && mc.ATKExpire > 0 {
+			if mc.ATKExpire-now.Unix() < int64((30 * time.Minute).Seconds()) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+// checkNetEaseCredential 对网易账号做轻量级凭证验活，不再为体检白跑 6 步 channelMint 签废票。
+func checkNetEaseCredential(a Account) error {
+	var verr error
+	if a.MpayToken != "" {
+		verr = validateNetEaseToken(a)
+		if verr == nil {
+			return nil
+		}
+		if credUnverified(verr) {
+			return verr
+		}
+	}
+	// MpayToken 失效或缺失时：寄宿号尝试用宿主记住槽续期，平台号尝试验证 A50Token
+	if _, ok := slotBindingOf(a.UserID); ok && healHostedCred(a) {
+		return nil
+	}
+	if a.A50Token != "" && platformCodeOf(a.Region) == "" {
+		a50Dev := a.A50DeviceID
+		if a50Dev == "" {
+			a50Dev = a.DeviceID
+		}
+		if _, err := mpay.New().GetUserInfo(a.A50Token, a.UserID, a50Dev, a50Long, a50Short); err == nil {
+			return nil
+		} else if credUnverified(credErrFrom(err)) {
+			return credErrFrom(err)
+		}
+	}
+	if verr != nil {
+		return verr
+	}
+	return errCredExpired
+}
+
+// checkAllCredentials 在后台慢速、轻量地检查账号凭证是否过期。
 func checkAllCredentials() {
 	list, err := loadAccounts()
 	if err != nil || len(list) == 0 {
@@ -66,9 +127,13 @@ func checkAllCredentials() {
 		return
 	}
 
-	checked, bad, relogin := 0, 0, 0
+	now := time.Now()
+	checked, skipped, bad, relogin := 0, 0, 0, 0
 	for _, a := range list {
-		// 纯协议可保活渠道：后台定期续期/验活，避免长期不开游戏导致凭证悄悄过期
+		if shouldSkipCredCheck(a, now) {
+			skipped++
+			continue
+		}
 		switch a.Channel {
 		case channel.KeyUC:
 			if (a.RefreshToken == "" || a.GameAuthSign == "") && !hasSavedPassword(a) {
@@ -78,6 +143,8 @@ func checkAllCredentials() {
 			if uerr := ensureUCCredential(&a); uerr != nil {
 				bad++
 				logf("凭证查看：%s 九游保活失败（%v）", displayName(a), uerr)
+			} else {
+				markAccountChecked(accountKey(a), "ok", "")
 			}
 			time.Sleep(credCheckGap)
 			continue
@@ -89,26 +156,42 @@ func checkAllCredentials() {
 			if cerr := ensureChannelCredential(&a); cerr != nil {
 				bad++
 				logf("凭证查看：%s %s保活失败（%v）", displayName(a), channel.LabelOf(a.Channel), cerr)
+			} else {
+				markAccountChecked(accountKey(a), "ok", "")
+			}
+			time.Sleep(credCheckGap)
+			continue
+		case channel.KeyVivo:
+			continue
+		}
+		if a.Channel != "netease" {
+			// 华为账号轻刷新：无凭证时跳过
+			if a.ServiceToken == "" && a.RefreshToken == "" {
+				continue
+			}
+			checked++
+			if _, rerr := refreshFn(a); rerr != nil {
+				if !channel.IsNetwork(rerr) && a.Source == "channelscan" {
+					bad++
+					markAccountChecked(accountKey(a), "expired", rerr.Error())
+					logf("凭证查看：%s 华为凭证失效（%v）", displayName(a), rerr)
+				}
+			} else {
+				markAccountChecked(accountKey(a), "ok", "")
 			}
 			time.Sleep(credCheckGap)
 			continue
 		}
-		// 其余渠道服账号走各自启动保活；这里继续检查网易账号
-		if a.Channel != "netease" || a.MpayToken == "" {
+		if a.MpayToken == "" && a.A50Token == "" {
 			continue
 		}
 		checked++
-		if _, _, terr := mintTicket(a, dev); terr != nil {
-			// 没问到服务端（DNS / 超时 / 非 JSON）：凭证好坏未知。
-			// 这里必须原地返回，不能标 expired、不能重登——否则一次断网
-			// 就会把全部账号刷成"不可用"，还会引发连环重登（见 relogin.go）。
+		if terr := checkNetEaseCredential(a); terr != nil {
 			if credUnverified(terr) {
 				logf("凭证查看：%s 暂时无法确认（%v），保持原状态", displayName(a), terr)
 				time.Sleep(credCheckGap)
 				continue
 			}
-			// 凭证坏了，先试着自己救：有保存的账号密码就无头重登一次。
-			// 一轮最多救 maxReloginPerRound 个，避免密码本身错了还反复打接口。
 			if relogin < maxReloginPerRound && hasSavedPassword(a) {
 				relogin++
 				if fresh, rerr := autoReloginAndVerify(a, dev); rerr == nil {
@@ -129,8 +212,8 @@ func checkAllCredentials() {
 		}
 		time.Sleep(credCheckGap)
 	}
-	if checked > 0 {
-		logf("凭证查看完成：%d 个网易账号，%d 个不可用（本轮自动重登 %d 次）", checked, bad, relogin)
+	if checked > 0 || skipped > 0 {
+		logf("凭证查看完成：本次检查 %d 个（10 分钟冷却跳过 %d 个），%d 个不可用（自动重登 %d 次）", checked, skipped, bad, relogin)
 	}
 }
 

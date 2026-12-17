@@ -39,6 +39,8 @@ var (
 	// mintOnceFn 是"单轮签票"的入口，多开预检用它判断能不能出票。
 	// 单独抽成变量是为了让测试能在不联网的情况下验证"被寄宿的号不该被踢掉"。
 	mintOnceFn = mintTicketOnce
+	// precheckMintOtherFn 为渠道服与华为账号在多开/组预检阶段真签一张票，测试可注入替身。
+	precheckMintOtherFn = mintNonNetEaseTicket
 )
 
 // ticketSource 抽象"取一次性票据"，便于测试注入。
@@ -164,12 +166,15 @@ func launchAccount(acc Account) (string, error) {
 			exe, filepath.Join(dataDir(), "config.json"))
 	}
 
-	// 先看有没有"手机扫码"留下的票（一次性，用完即弃）
+	// 先看有没有"手机扫码"留下的票或 20 秒内已签发的缓存票据（一次性，用完即弃）
 	var ticket, channel string
 	var ticketErr error
 	if code, ch, ok := takePending(); ok {
 		ticket, channel = code, ch
 		logf("使用手机扫码的票据（channel=%s），本次启动不再向华为取票", ch)
+	} else if cached, ok := takeFreshPrecheck(acc, time.Now()); ok && cached.ticket != "" {
+		ticket, channel = cached.ticket, cached.channel
+		logf("单开：复用 20 秒内已签发的新鲜票据（%s）", displayName(acc))
 	} else if canUseNetEase(acc) {
 		// 网易账号：用存下来的 token 现签一张票，不用再登录。
 		// 统一走 mintTicket：里面带重试（2 次）、按 token 的应用选上下文、
@@ -186,6 +191,10 @@ func launchAccount(acc Account) (string, error) {
 		}
 		ticket, channel = t, ch
 		logf("已拿到票据（channel=%s，网易账号 %s）", ch, acc.Username)
+		// mintTicket 内部可能触发了 autoRelogin 写回新 token/deviceID：重读最新行再记时间，避免旧副本覆盖新凭证。
+		if latest, lok := findAccountByUserID(acc.UserID); lok && accountKey(latest) == accountKey(acc) {
+			acc = latest
+		}
 		refreshNetEaseTicketTime(acc)
 		// 拿票成功说明凭证有效，把之前可能的 expired 标记清掉
 		setAccountCredState(acc.UserID, "ok", "")
@@ -325,7 +334,27 @@ type multiSlot struct {
 // launchMany 同时启动多个客户端，每个账号一个。
 //
 // ids 为空时默认取前两个可用账号。返回给界面的文案说明实际起了几个。
+// PartialPrecheckError 表示多开/启动组全量签票时有部分账号失败，需要前端确认是否跳过并继续启动其余账号。
+type PartialPrecheckError struct {
+	Failed     []string
+	ValidCount int
+	TotalCount int
+	Unverified int
+	Message    string
+}
+
+func (e *PartialPrecheckError) Error() string { return e.Message }
+
+// PartialLaunchInfo 供 web 层识别并向前端返回 needConfirm。
+func (e *PartialPrecheckError) PartialLaunchInfo() ([]string, int, int) {
+	return e.Failed, e.ValidCount, e.TotalCount
+}
+
 func launchMany(ids []string, ovMode string, ovFps int) (string, error) {
+	return launchManyWithSkip(ids, ovMode, ovFps, false)
+}
+
+func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool) (string, error) {
 	hostMu.Lock()
 	defer hostMu.Unlock()
 
@@ -386,16 +415,36 @@ func launchMany(ids []string, ovMode string, ovFps int) (string, error) {
 	if derr != nil {
 		return "", derr
 	}
-	// 逐个验证 / 刷新凭证：判据是"现在真能出一张票"，顺手把票留作预签票
-	picked, tickets, channels, unverified := precheckLaunchable(picked, dev)
-	if len(picked) < 1 {
-		// 分清是"凭证真的坏了"还是"网络连不上"：两种情况的处理完全不同，
-		// 让用户去刷新凭证解决不了 DNS 问题。
+	totalPicked := len(picked)
+	// 逐个全量签票（20 秒内有已签票据直接复用）：任何账号异常且未确认跳过时，不拉起任何游戏进程。
+	alive, tickets, channels, unverified := precheckLaunchable(picked, dev)
+	if len(alive) < 1 {
 		if unverified > 0 {
 			return "", fmt.Errorf("有 %d 个账号这次没能验证凭证（网络或 DNS 异常），暂时无法多开，请检查网络后重试", unverified)
 		}
 		return "", fmt.Errorf("没有凭证有效的账号，无法多开（失效的请先刷新凭证）")
 	}
+	if len(alive) < totalPicked && !skipFailed {
+		kept := make(map[string]bool, len(alive))
+		for i, a := range alive {
+			kept[accountKey(a)] = true
+			storeFreshPrecheck(a, precheckOutcome{acc: a, ticket: tickets[i], channel: channels[i], keep: true, credState: "ok"}, time.Now())
+		}
+		var failed []string
+		for _, a := range picked {
+			if !kept[accountKey(a)] {
+				failed = append(failed, displayName(a))
+			}
+		}
+		return "", &PartialPrecheckError{
+			Failed:     failed,
+			ValidCount: len(alive),
+			TotalCount: totalPicked,
+			Unverified: unverified,
+			Message:    fmt.Sprintf("以下账号凭证已过期或签票失败：%s。是否跳过它们，继续启动其余 %d 个账号？", strings.Join(failed, "、"), len(alive)),
+		}
+	}
+	picked = alive
 
 	if err := ensureHostLocked(); err != nil {
 		return "", err
@@ -509,6 +558,7 @@ type multiLaunchPlan struct {
 	autoSwapFocus            bool
 	primaryKeys              []string
 	preset                   string // 容器预设：auto/top/right/dual/grid 走预设引擎；custom / 空=旧 Compose 求解
+	skipFailed               bool
 }
 
 // launchManyLayout 多开（旧签名入口，行为与历史版本一致）。
@@ -538,6 +588,7 @@ func launchManyOptions(o web.MultiLaunchOptions) (string, error) {
 		autoSwapFocus: o.AutoSwapFocus,
 		primaryKeys:   o.PrimaryKeys,
 		preset:        o.Preset,
+		skipFailed:    o.SkipFailed,
 	}
 	if free {
 		// 自由小窗没有"排列方式"可言：显示的矩形由模板决定，
@@ -582,7 +633,7 @@ func launchManyPlan(p multiLaunchPlan) (string, error) {
 	} else {
 		armAutoEnterBatch(len(p.ids))
 	}
-	msg, err := launchMany(p.ids, p.ovMode, p.ovFps)
+	msg, err := launchManyWithSkip(p.ids, p.ovMode, p.ovFps, p.skipFailed)
 	if err != nil {
 		// 没启动起来就没有"窗口稳定"可言，直接放行，别让等待方干等
 		releaseAutoEnterBatch()
@@ -823,17 +874,12 @@ func arrangeManyFreeWhenReady(p multiLaunchPlan, generation uint64) string {
 // 而且多开时几个客户端同时要票，预签票能把 op13→op14 的等待压到 0。
 // 返回值 tickets/channels 与 alive 一一对应；渠道账号为空（启动后由 preMint 现签）。
 const (
-	// precheckWorkers 多开预检最大并发工人数：将十几个账号的串行等待压缩到约 1/3，
-	// 同时限制并发度避免瞬间打满网易接口。
-	precheckWorkers = 3
+	// precheckWorkers 多开预检最大并发工人数：全量签票并发提速同时控制同 IP 瞬时并发。
+	precheckWorkers = 6
 	// precheckWorkerStagger 工人起步错峰，避免多个工人同一毫秒齐发请求。
 	precheckWorkerStagger = 100 * time.Millisecond
-	// precheckCacheTTL 启动后台预检与多开预检之间复用已验证结果的有效期。
-	precheckCacheTTL = 2 * time.Minute
-	// startupPrecheckDelay 启动后先等界面与协议初始化完成，再开始后台预热。
-	startupPrecheckDelay = 2 * time.Second
-	// startupPrecheckGap 后台预热每个账号之间的间隔，避免瞬时打满 CPU 或网易接口。
-	startupPrecheckGap = 600 * time.Millisecond
+	// precheckCacheTTL 近期已签发新鲜票据的复用有效期（20 秒内跳过重复签票）。
+	precheckCacheTTL = 20 * time.Second
 )
 
 type precheckOutcome struct {
@@ -931,59 +977,63 @@ func storeFreshPrecheck(acc Account, out precheckOutcome, now time.Time) {
 	}
 }
 
-// startBackgroundPrecheck 在界面就绪后于后台温和地预热账号凭证：
-// 成功结果写入近期预检缓存，确认失效的立刻落盘并记日志提醒。
-func startBackgroundPrecheck() {
-	time.Sleep(startupPrecheckDelay)
-	accounts, err := loadAccounts()
-	if err != nil || len(accounts) == 0 {
-		return
+// mintNonNetEaseTicket 在预检阶段为渠道服与华为账号提前签好一次性票据，确保全部成功后再拉起游戏。
+func mintNonNetEaseTicket(acc Account, dev *device.ClientProfile) (string, string, error) {
+	if dev == nil {
+		return "", "", fmt.Errorf("缺少设备标识")
 	}
-	dev, derr := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
-	if derr != nil {
-		logf("后台预热预检：设备标识不可用，跳过（%v）", derr)
-		return
+	p, _, perr := buildPayloadFn(acc, dev)
+	if perr != nil && acc.Channel == channel.KeyVivo && !channel.IsNetwork(perr) {
+		if rerr := refreshVivoCredential(&acc); rerr != nil {
+			return "", "", rerr
+		}
+		p, _, perr = buildPayloadFn(acc, dev)
 	}
-	for i, a := range accounts {
-		if accountRunning(accountKey(a)) {
-			continue
-		}
-		out := precheckOne(a, dev)
-		if out.keep {
-			if !accountRunning(accountKey(a)) {
-				storeFreshPrecheck(a, out, time.Now())
-			}
-			if out.credState != "" {
-				setAccountCredState(a.UserID, out.credState, out.credReason)
-			}
-		} else if out.credState == "expired" {
-			setAccountCredState(a.UserID, "expired", out.credReason)
-			if out.logMsg != "" {
-				logf("%s", out.logMsg)
-			}
-		}
-		if i < len(accounts)-1 {
-			time.Sleep(startupPrecheckGap)
-		}
+	if perr != nil {
+		return "", "", perr
 	}
+	t, _, terr := newTicketSource().Login(p.Body)
+	if terr != nil {
+		return "", "", terr
+	}
+	return t, opChannel(acc), nil
 }
 
 func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
 	switch {
 	case a.Channel == channel.KeyBili || a.Channel == channel.KeyM4399 ||
 		a.Channel == channel.KeyVivo || a.Channel == channel.KeyUC || a.Channel == channel.KeyMyapp:
-		// 渠道账号：凭证保活，失败的这个多开就不带
 		if err := ensureChannelCredential(&a); err != nil {
 			return precheckOutcome{
-				logMsg: fmt.Sprintf("多开：%s 的凭证校验未通过，跳过（%v）", displayName(a), err),
+				unverified: channel.IsNetwork(err),
+				credState:  ifElseStr(channel.IsNetwork(err), "", "expired"),
+				credReason: ifElseStr(channel.IsNetwork(err), "", err.Error()),
+				logMsg:     fmt.Sprintf("多开：%s 的凭证校验未通过，跳过（%v）", displayName(a), err),
 			}
 		}
-		return precheckOutcome{acc: a, keep: true}
+		t, ch, terr := precheckMintOtherFn(a, dev)
+		if terr != nil {
+			unv := channel.IsNetwork(terr) || credUnverified(terr)
+			return precheckOutcome{
+				unverified: unv,
+				credState:  ifElseStr(unv, "", "expired"),
+				credReason: ifElseStr(unv, "", terr.Error()),
+				logMsg:     fmt.Sprintf("多开：%s 签票未通过，跳过（%v）", displayName(a), terr),
+			}
+		}
+		return precheckOutcome{acc: a, ticket: t, channel: ch, keep: true, credState: "ok"}
 	case canUseNetEase(a):
 		t, c, terr := mintOnceFn(a, dev)
+		if terr != nil && !credUnverified(terr) && hasSavedPassword(a) && allowRelogin(accountKey(a)) {
+			if _, rerr := autoRelogin(a); rerr == nil {
+				ensureHostCred(a)
+				if fresh, ok := findAccountByUserID(a.UserID); ok {
+					a = fresh
+					t, c, terr = mintOnceFn(a, dev)
+				}
+			}
+		}
 		if terr != nil {
-			// 没问到服务端（DNS / 超时）不等于凭证失效：不写状态、不弹横幅。
-			// 旧代码在这里一律判 expired，用户那边一断网，所有号瞬间全变"已失效"。
 			if credUnverified(terr) {
 				return precheckOutcome{
 					unverified: true,
@@ -996,8 +1046,6 @@ func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
 				logMsg:     fmt.Sprintf("多开：%s 出不了票，跳过（%v）", displayName(a), terr),
 			}
 		}
-		// 出票成功 = 这个号现在能用（靠寄宿槽出的票同样算能用），
-		// 顺手把上次留下的"凭证过期"清掉，界面才不会误导人。
 		return precheckOutcome{
 			acc:       a,
 			ticket:    t,
@@ -1007,13 +1055,38 @@ func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
 		}
 	default:
 		var logMsg string
-		if refreshed, rerr := refreshFn(a); rerr == nil {
-			a = refreshed
-		} else {
-			logMsg = fmt.Sprintf("多开：华为账号 %s 刷新凭证失败，用缓存: %v", a.NickName, rerr)
+		if a.UnisdkData == "" {
+			if refreshed, rerr := refreshFn(a); rerr == nil {
+				a = refreshed
+			} else if !channel.IsNetwork(rerr) && a.Source == "channelscan" {
+				return precheckOutcome{
+					credState:  "expired",
+					credReason: rerr.Error(),
+					logMsg:     fmt.Sprintf("多开：华为账号 %s 渠道凭证已失效，跳过（%v）", displayName(a), rerr),
+				}
+			} else {
+				logMsg = fmt.Sprintf("多开：华为账号 %s 刷新凭证失败，用缓存: %v", a.NickName, rerr)
+			}
 		}
-		return precheckOutcome{acc: a, keep: true, logMsg: logMsg}
+		t, ch, terr := precheckMintOtherFn(a, dev)
+		if terr != nil {
+			unv := channel.IsNetwork(terr) || credUnverified(terr)
+			return precheckOutcome{
+				unverified: unv,
+				credState:  ifElseStr(unv, "", "expired"),
+				credReason: ifElseStr(unv, "", terr.Error()),
+				logMsg:     fmt.Sprintf("多开：华为账号 %s 签票未通过，跳过（%v）", displayName(a), terr),
+			}
+		}
+		return precheckOutcome{acc: a, ticket: t, channel: ch, keep: true, credState: "ok", logMsg: logMsg}
 	}
+}
+
+func ifElseStr(cond bool, a, b string) string {
+	if cond {
+		return a
+	}
+	return b
 }
 
 func precheckLaunchable(picked []Account, dev *device.ClientProfile) (alive []Account, tickets, channels []string, unverified int) {

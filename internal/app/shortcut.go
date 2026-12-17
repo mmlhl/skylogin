@@ -134,7 +134,9 @@ func createAccountDesktopShortcut(accountID string) (string, error) {
 		WorkingDir:  filepath.Dir(exe),
 		Description: fmt.Sprintf("光遇账号登录器 - %s", name),
 		IconPath:    exe,
-		RunAsAdmin:  true,
+		// 不在快捷方式强制 SLDF_RUNAS_USER：冷启动时由程序自身提权；
+		// 登录器已在运行时可直接免 UAC 转发给现有实例，避免重复弹窗。
+		RunAsAdmin: false,
 	})
 	if err != nil {
 		return "", err
@@ -178,12 +180,40 @@ func createGroupDesktopShortcut(groupID string) (string, error) {
 		WorkingDir:  filepath.Dir(exe),
 		Description: fmt.Sprintf("光遇启动组 - %s", found.Name),
 		IconPath:    exe,
-		RunAsAdmin:  true,
+		RunAsAdmin:  false,
 	})
 	if err != nil {
 		return "", err
 	}
 	return linkPath, nil
+}
+
+// TryActivateRunningInstance 在提权之前先探测是否已有管理员实例在运行。
+// 若存活：授权对方置前窗口；有快捷启动目标时直接转发启动，否则唤醒已有主窗口并置前。
+// 返回 true 表示已接管处理，调用方可直接退出，全程不再弹 UAC。
+func TryActivateRunningInstance(accountID, groupID string) bool {
+	baseURL, pid, err := readCtlEndpointWithTimeout(500 * time.Millisecond)
+	if err != nil {
+		return false
+	}
+	if pid > 0 {
+		win.AllowSetForegroundWindow(uint32(pid))
+	}
+	acc := strings.TrimSpace(accountID)
+	grp := strings.TrimSpace(groupID)
+	if acc != "" || grp != "" {
+		if err := DispatchShortcutLaunch(acc, grp); err == nil {
+			return true
+		}
+	}
+	client := &http.Client{Timeout: 2 * time.Second}
+	resp, err := client.Post(ctlURL(baseURL, "/api/window"), "application/json", strings.NewReader(`{"action":"focus"}`))
+	if err != nil {
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<12))
+	_ = resp.Body.Close()
+	return true
 }
 
 // DispatchShortcutLaunch 向运行中的管理员登录器实例转发桌面快捷方式启动请求。

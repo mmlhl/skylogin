@@ -250,10 +250,19 @@ func channelMint(acc Account) (ticket string, ch string, ok bool) {
 		return "", "", false
 	}
 	t, c, err := mintTicketByPlatform(acc, dev)
+	if err != nil && !credExpired(credErrFrom(err)) {
+		logf("%s：渠道签发首次异常（%v），600ms 后自动重试一次", displayName(acc), err)
+		time.Sleep(600 * time.Millisecond)
+		t, c, err = mintTicketByPlatform(acc, dev)
+	}
 	if err != nil {
 		logf("%s：渠道签发失败（%v），回退原有签票", displayName(acc), err)
+		setAuthHint("region_fallback", "免选区签发失败",
+			fmt.Sprintf("「%s」本次按 %s 签发失败（%v），已回退常规登录，进游戏后可能需要手动选区", displayName(acc), regionLabel(acc.Region), err),
+			displayName(acc), acc.UserID)
 		return "", "", false
 	}
+	clearAuthHintFor(acc.UserID)
 	setAccountCredState(acc.UserID, "ok", "")
 	return t, c, true
 }

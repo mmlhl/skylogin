@@ -32,6 +32,13 @@ export interface RealStoreHooks {
   }) => void;
   /** 打开设置面板 */
   onOpenSettings?: () => void;
+  /** 部分账号凭证异常时弹窗确认是否跳过异常账号继续启动 */
+  onConfirmPartialLaunch?: (info: {
+    message: string;
+    failed: string[];
+    validCount: number;
+    totalCount: number;
+  }) => Promise<boolean>;
 }
 
 export function createRealStore(hooks: RealStoreHooks): LauncherStore {
@@ -461,11 +468,18 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       }
     },
 
-    async launchGroup(id) {
-      const r = await api.launchGroup(id);
+    async launchGroup(id, skipFailed = false) {
+      const r = await api.launchGroup(id, skipFailed);
       // 后端的 message 是给用户看的整句（含"按位置摆放"/"位置已失效"这类关键信息），
       // 别在这里改写成通用文案，否则用户不知道窗口为什么会乱。
-      return { ok: r.ok !== false, message: r.message };
+      return {
+        ok: r.ok !== false,
+        message: r.message,
+        needConfirm: r.needConfirm,
+        failed: r.failed,
+        validCount: r.validCount,
+        totalCount: r.totalCount,
+      };
     },
 
     async captureRects() {
@@ -497,9 +511,15 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     },
 
     setAccountRegion(id: string, region: string) {
-      void api.setAccountRegion(id, region).then((r) => {
-        if (r.ok === false) toast(r.message || "切换渠道失败");
-      });
+      const run = async () => {
+        try {
+          const r = await api.setAccountRegion(id, region);
+          if (r.ok === false) toast(r.message || "切换渠道失败");
+        } catch (e) {
+          toast(e instanceof Error ? e.message : "切换渠道失败");
+        }
+      };
+      selectionQueue = selectionQueue.then(run, run);
     },
 
     toggleMask() {
@@ -583,22 +603,17 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
 
       void (async () => {
         try {
+          await selectionQueue;
           const plan = await store.planLayout({
             count: ready.length,
             mode: display || "",
           });
-          const r = await api.launchMulti(
-            ready,
-            undefined,
-            undefined,
-            plan.mode,
-            ovMode,
-            ovFps,
-            // 自由小窗：窗口形态与模板一起透传，后端据此求解矩形并套容器框。
-            // 其它形态（跟随游戏 / 全屏）传 undefined，后端仍走传统网格。
+          // 自由小窗：窗口形态与模板一起透传，后端据此求解矩形并套容器框。
+          // 其它形态（跟随游戏 / 全屏）传 undefined，后端仍走传统网格。
+          const freeOpts =
             free?.windowMode === "free"
               ? {
-                  windowMode: "free",
+                  windowMode: "free" as const,
                   preset: free.preset,
                   templateId: free.templateId,
                   composeDsl: free.composeDsl,
@@ -607,8 +622,29 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
                   autoSwapFocus: free.autoSwapFocus,
                   primaryKeys: free.primaryKeys?.length ? free.primaryKeys : [ready[0]],
                 }
-              : undefined,
-          );
+              : undefined;
+          const doLaunch = (skipFailed: boolean) =>
+            api.launchMulti(
+              ready,
+              undefined,
+              undefined,
+              plan.mode,
+              ovMode,
+              ovFps,
+              freeOpts,
+              skipFailed,
+            );
+          let r = await doLaunch(false);
+          if (r.ok === false && r.needConfirm && hooks.onConfirmPartialLaunch) {
+            const go = await hooks.onConfirmPartialLaunch({
+              message: r.message || "",
+              failed: r.failed ?? [],
+              validCount: r.validCount ?? 0,
+              totalCount: r.totalCount ?? 0,
+            });
+            if (!go) return;
+            r = await doLaunch(true);
+          }
           if (r.ok === false) return toast(r.message || "多开失败");
           toast(
             r.message ||

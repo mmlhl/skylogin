@@ -230,7 +230,6 @@ func RunUI(title string) error {
 	// 协议参数：内置默认 → 本地缓存 → 远程配置（都失败就用内置值）
 	protocol.Init(dataDir(), os.Getenv("SKYLOGIN_PROTOCOL_URL"))
 	logf("协议参数已载入（%s）", protocolSource())
-	go startBackgroundPrecheck()
 
 	srv := web.New(web.Hooks{
 		OnLogin: func(sess *huawei.Client, info *huawei.ScanCode, scan *huawei.ScanReply) (string, string, error) {
@@ -264,6 +263,7 @@ func RunUI(title string) error {
 		WindowDrag:      win.StartWindowDrag,
 		WindowResize:    win.StartWindowResize,
 		WindowZoomed:    win.MainWindowIsZoomed,
+		WindowFocus:     win.FocusMainWindow,
 		WindowSuspend:   win.SuspendMainWebview,
 		StopAccount:     stopAccount,
 		Status:          gameStatus,
@@ -281,6 +281,7 @@ func RunUI(title string) error {
 		SaveGroup:       saveGroupFromPayload,
 		DeleteGroup:     deleteGroup,
 		LaunchGroup:     launchGroup,
+		LaunchGroupEx:   launchGroupWithOptions,
 		ClientRects:     clientRects,
 		LayoutPlan:      win.CurrentLayoutPlan,
 		GameSettings:    saveGameSettings,
@@ -393,9 +394,7 @@ func RunUI(title string) error {
 	// 上次关掉登录器后还在跑的游戏客户端：按窗口标题把路由认回来，
 	// 状态显示 / 监控墙 / 取票应答才能继续工作
 	go recoverRunningClients()
-	// 会话级凭证滚动续期：每次启动把"好久没滚过"的 token 滚一遍，
-	// 扫码号就不用因为过期重新扫码了（见 rolltoken.go）
-	go rollStaleTokens()
+	// 后台统一凭证维护：启动 3 秒后先滚一次旧会话 token，再慢速轻量体检（10 分钟内重复打开跳过）
 	startCredCheck()
 	// 游戏版本校验：启动器打开就比对一次本地包和服务器最新包（不阻塞界面）。
 	// 我们绕过官方平台的启动链路，平台不会替用户打更新，落后只能靠这里提醒。
