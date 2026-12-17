@@ -386,3 +386,53 @@ func TestCleanupEndpointAcceptsEmptyAndJSONBody(t *testing.T) {
 		t.Fatalf("JSON 清理参数透传不符: out=%v got=%+v", jsonOut, got)
 	}
 }
+
+func TestWindowEndpointStateResizeAndZoomed(t *testing.T) {
+	zoomed := true
+	var resizedEdge string
+	srv := New(Hooks{
+		WindowZoomed: func() bool { return zoomed },
+		WindowResize: func(edge string) { resizedEdge = edge },
+		WindowControl: func(action string) error {
+			if action == "max" {
+				zoomed = !zoomed
+			}
+			return nil
+		},
+	})
+
+	// 1. /api/state 应包含 windowZoomed
+	recState := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recState, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	var stOut map[string]any
+	if err := json.Unmarshal(recState.Body.Bytes(), &stOut); err != nil {
+		t.Fatalf("解析 /api/state 失败: %v", err)
+	}
+	if stOut["windowZoomed"] != true {
+		t.Fatalf("windowZoomed = %v，期望 true", stOut["windowZoomed"])
+	}
+
+	// 2. GET /api/window 返回真实 zoomed
+	recGet := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recGet, httptest.NewRequest(http.MethodGet, "/api/window", nil))
+	var getOut map[string]any
+	if err := json.Unmarshal(recGet.Body.Bytes(), &getOut); err != nil || getOut["ok"] != true || getOut["zoomed"] != true {
+		t.Fatalf("GET /api/window 返回不符: %v err=%v", getOut, err)
+	}
+
+	// 3. POST /api/window max 切换并返回更新后的 zoomed
+	recMax := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMax, httptest.NewRequest(http.MethodPost, "/api/window", strings.NewReader(`{"action":"max"}`)))
+	var maxOut map[string]any
+	if err := json.Unmarshal(recMax.Body.Bytes(), &maxOut); err != nil || maxOut["ok"] != true || maxOut["zoomed"] != false {
+		t.Fatalf("POST /api/window max 返回不符: %v err=%v", maxOut, err)
+	}
+
+	// 4. POST /api/window resize 透传 edge
+	recResize := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recResize, httptest.NewRequest(http.MethodPost, "/api/window", strings.NewReader(`{"action":"resize","edge":"se"}`)))
+	var resizeOut map[string]any
+	if err := json.Unmarshal(recResize.Body.Bytes(), &resizeOut); err != nil || resizeOut["ok"] != true || resizedEdge != "se" {
+		t.Fatalf("POST /api/window resize 不符: out=%v edge=%q err=%v", resizeOut, resizedEdge, err)
+	}
+}

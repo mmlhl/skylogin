@@ -222,6 +222,14 @@ async function onDeclineAgreement() {
   }
 }
 
+const RESIZE_EDGES = ["n", "s", "e", "w", "ne", "nw", "se", "sw"] as const;
+
+function startWindowResize(edge: string, e: PointerEvent) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  void api.windowResize(edge);
+}
+
 let stopPolling: (() => void) | undefined;
 onMounted(() => {
   stopPolling = startPolling(1000);
@@ -269,6 +277,14 @@ onUnmounted(() => {
             <HuaweiDialog v-model:show="showHuawei" />
             <SettingsPanel v-model:show="showSettings" :store="realStore" />
           </div>
+          <template v-if="!state.windowZoomed">
+            <div
+              v-for="edge in RESIZE_EDGES"
+              :key="edge"
+              :class="['win-resize-edge', 'edge-' + edge]"
+              @pointerdown="startWindowResize(edge, $event)"
+            />
+          </template>
         </div>
       </n-dialog-provider>
     </n-message-provider>
@@ -289,6 +305,20 @@ onUnmounted(() => {
   min-height: 0;
   position: relative;
 }
+.win-resize-edge { position: fixed; z-index: 900; background: transparent; }
+.win-resize-edge.edge-n, .win-resize-edge.edge-s { left: 8px; right: 8px; height: 5px; cursor: ns-resize; }
+.win-resize-edge.edge-n { top: 0; height: 4px; }
+.win-resize-edge.edge-s { bottom: 0; }
+.win-resize-edge.edge-e, .win-resize-edge.edge-w { top: 8px; bottom: 8px; width: 5px; cursor: ew-resize; }
+.win-resize-edge.edge-e { right: 0; }
+.win-resize-edge.edge-w { left: 0; }
+.win-resize-edge.edge-nw, .win-resize-edge.edge-ne, .win-resize-edge.edge-sw, .win-resize-edge.edge-se { width: 8px; height: 8px; }
+.win-resize-edge.edge-nw, .win-resize-edge.edge-se { cursor: nwse-resize; }
+.win-resize-edge.edge-ne, .win-resize-edge.edge-sw { cursor: nesw-resize; }
+.win-resize-edge.edge-nw { top: 0; left: 0; }
+.win-resize-edge.edge-ne { top: 0; right: 0; }
+.win-resize-edge.edge-sw { bottom: 0; left: 0; }
+.win-resize-edge.edge-se { bottom: 0; right: 0; }
 </style>
 
 

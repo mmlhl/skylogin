@@ -79,14 +79,13 @@ func OpenWebView(url, title, dataPath string, width, height uint, hooks WebViewH
 	atomic.StoreUintptr(&mainWindowHwnd, hwnd)
 	// 库只会按整屏居中，任务栏在下面时会压住底边，统一按工作区摆位
 	setWinRect(hwnd, x, y, w, h)
+	applyDarkFrame(hwnd)
+	// 先去系统标题栏并挂上 WM_GETMINMAXINFO 子类，再按最大化恢复，避免首次最大化盖住任务栏。
+	MakeBorderless(hwnd)
 	if restoreZoomed {
 		// 上次关窗时是最大化：先摆回还原矩形（取消最大化时有正确落点），再最大化
 		procShowWindow.Call(hwnd, swMaximize)
 	}
-	applyDarkFrame(hwnd)
-	// 去系统标题栏：标题栏由前端自绘（拖动/窗口按钮走 /api/window/*），
-	// 这样就不存在"DWM 在拖动时把深色标题栏刷回浅色"的问题。
-	MakeBorderless(hwnd)
 	if exe, err := os.Executable(); err == nil {
 		SetWindowIcon(hwnd, exe)
 	}

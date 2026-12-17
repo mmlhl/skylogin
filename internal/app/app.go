@@ -262,6 +262,8 @@ func RunUI(title string) error {
 		WallToggle:      ToggleWall,
 		WindowControl:   win.ControlMainWindow,
 		WindowDrag:      win.StartWindowDrag,
+		WindowResize:    win.StartWindowResize,
+		WindowZoomed:    win.MainWindowIsZoomed,
 		WindowSuspend:   win.SuspendMainWebview,
 		StopAccount:     stopAccount,
 		Status:          gameStatus,

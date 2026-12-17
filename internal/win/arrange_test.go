@@ -368,3 +368,53 @@ func TestForegroundWindowMatchesSystem(t *testing.T) {
 		t.Fatalf("ForegroundWindow() = %#x，系统 GetForegroundWindow = %#x", gotH, wantH)
 	}
 }
+
+func TestCalcMainResizeRect(t *testing.T) {
+	start := windowRect{left: 100, top: 80, right: 1100, bottom: 780} // 1000x700
+	startPt := point{X: 500, Y: 400}
+
+	// 1. 右下角拉伸与缩小钳制
+	nx, ny, nw, nh, ok := calcMainResizeRect(start, startPt, point{X: 620, Y: 450}, "se", 720, 500)
+	if !ok || nx != 100 || ny != 80 || nw != 1120 || nh != 750 {
+		t.Fatalf("se 拉伸不符: (%d,%d,%d,%d) ok=%v", nx, ny, nw, nh, ok)
+	}
+	nx, ny, nw, nh, ok = calcMainResizeRect(start, startPt, point{X: -100, Y: -100}, "se", 720, 500)
+	if !ok || nx != 100 || ny != 80 || nw != 720 || nh != 500 {
+		t.Fatalf("se 最小尺寸钳制不符: (%d,%d,%d,%d) ok=%v", nx, ny, nw, nh, ok)
+	}
+
+	// 2. 左上角拉伸与触底锚定（右底边不能漂移）
+	nx, ny, nw, nh, ok = calcMainResizeRect(start, startPt, point{X: 450, Y: 360}, "nw", 720, 500)
+	if !ok || nx != 50 || ny != 40 || nw != 1050 || nh != 740 || nx+nw != 1100 || ny+nh != 780 {
+		t.Fatalf("nw 拉伸不符: (%d,%d,%d,%d) ok=%v", nx, ny, nw, nh, ok)
+	}
+	nx, ny, nw, nh, ok = calcMainResizeRect(start, startPt, point{X: 900, Y: 900}, "nw", 720, 500)
+	if !ok || nw != 720 || nh != 500 || nx != 1100-720 || ny != 780-500 {
+		t.Fatalf("nw 缩小时对边锚定不符: (%d,%d,%d,%d) ok=%v", nx, ny, nw, nh, ok)
+	}
+
+	// 3. 单边（n/s/e/w）与对角（ne/sw）验证
+	for _, tc := range []struct {
+		edge       string
+		dx, dy     int32
+		wx, wy     int32
+		ww, wh     int32
+	}{
+		{"n", 30, -20, 100, 60, 1000, 720},
+		{"s", 30, 20, 100, 80, 1000, 720},
+		{"e", 40, 20, 100, 80, 1040, 700},
+		{"w", -40, 20, 60, 80, 1040, 700},
+		{"ne", 20, -20, 100, 60, 1020, 720},
+		{"sw", -20, 20, 80, 80, 1020, 720},
+	} {
+		gx, gy, gw, gh, gok := calcMainResizeRect(start, startPt, point{X: startPt.X + tc.dx, Y: startPt.Y + tc.dy}, tc.edge, 720, 500)
+		if !gok || gx != tc.wx || gy != tc.wy || gw != tc.ww || gh != tc.wh {
+			t.Fatalf("edge=%s 结果 (%d,%d,%d,%d) != 期望 (%d,%d,%d,%d)", tc.edge, gx, gy, gw, gh, tc.wx, tc.wy, tc.ww, tc.wh)
+		}
+	}
+
+	// 4. 非法方向返回 false
+	if _, _, _, _, ok := calcMainResizeRect(start, startPt, startPt, "invalid", 720, 500); ok {
+		t.Fatal("非法 edge 应返回 ok=false")
+	}
+}

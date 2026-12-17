@@ -10,13 +10,52 @@
  * 拖拽不会变成窗口拖动，所以 mousedown 时要让 Go 那边补一次
  * WM_NCLBUTTONDOWN（HTCAPTION），由系统接管拖动循环。
  */
-import { ref } from "vue";
+import { computed, onMounted, onUnmounted } from "vue";
 import { Minus, Square, Copy, X } from "lucide-vue-next";
 import { api } from "../api/client";
+import { state } from "../composables/useAppState";
 
-/** 本地记录最大化状态：只影响图标形状（系统快捷键触发的最大化可能不同步，
- *  下次点按钮时会自己纠正）。 */
-const zoomed = ref(false);
+/** 与后端主窗口同步最大化状态，驱动图标及边缘缩放热区显隐。 */
+const zoomed = computed(() => Boolean(state.windowZoomed));
+
+let resizeTimer: number | undefined;
+let maxFallbackTimer: number | undefined;
+
+async function syncZoomed() {
+  try {
+    const r = await api.windowState();
+    if (typeof r.zoomed === "boolean") {
+      state.windowZoomed = r.zoomed;
+    }
+  } catch {
+    // 忽略瞬时网络/关闭期间错误
+  }
+}
+
+function onWindowResize() {
+  if (resizeTimer !== undefined) window.clearTimeout(resizeTimer);
+  resizeTimer = window.setTimeout(() => {
+    resizeTimer = undefined;
+    void syncZoomed();
+  }, 60);
+}
+
+onMounted(() => {
+  void syncZoomed();
+  window.addEventListener("resize", onWindowResize);
+});
+
+onUnmounted(() => {
+  window.removeEventListener("resize", onWindowResize);
+  if (resizeTimer !== undefined) {
+    window.clearTimeout(resizeTimer);
+    resizeTimer = undefined;
+  }
+  if (maxFallbackTimer !== undefined) {
+    window.clearTimeout(maxFallbackTimer);
+    maxFallbackTimer = undefined;
+  }
+});
 
 function onDragStart(e: MouseEvent) {
   // 只响应左键；点在窗口按钮上时不启动拖动（否则点最小化会先抖一下）
@@ -31,8 +70,15 @@ function onDblClick(e: MouseEvent) {
 }
 
 async function toggleMax() {
-  await api.windowControl("max");
-  zoomed.value = !zoomed.value;
+  const r = await api.windowControl("max");
+  if (typeof r.zoomed === "boolean") {
+    state.windowZoomed = r.zoomed;
+  }
+  if (maxFallbackTimer !== undefined) window.clearTimeout(maxFallbackTimer);
+  maxFallbackTimer = window.setTimeout(() => {
+    maxFallbackTimer = undefined;
+    void syncZoomed();
+  }, 80);
 }
 
 function minimize() {

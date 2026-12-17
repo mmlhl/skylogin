@@ -80,9 +80,22 @@ export const api = {
   /** 主窗口按钮：min / max（最大化与还原切换）/ close。
    *  窗口是无边框的，系统不再画标题栏，这三个动作由前端标题条触发。 */
   windowControl: (action: "min" | "max" | "close") =>
-    request("/api/window", {
+    request<ApiResult<{ zoomed?: boolean }>>("/api/window", {
       method: "POST",
       body: JSON.stringify({ action }),
+    }),
+
+  /** 触发无边框主窗口边缘拖动缩放（edge: n/s/e/w/ne/nw/se/sw）。 */
+  windowResize: (edge: string) =>
+    request<ApiResult<{ zoomed?: boolean }>>("/api/window", {
+      method: "POST",
+      body: JSON.stringify({ action: "resize", edge }),
+    }),
+
+  /** 查询主窗口当前状态（如是否最大化）。 */
+  windowState: () =>
+    request<ApiResult<{ zoomed?: boolean }>>("/api/window", {
+      method: "GET",
     }),
 
   /** 让窗口进入系统拖动循环（标题条 mousedown 时调）。

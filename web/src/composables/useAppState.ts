@@ -64,6 +64,7 @@ function emptyState(): AppState {
     launchAlert: null,
     gameUpdate: { checked: false, update_needed: false, local_version: "", latest_version: "" },
     version: "",
+    windowZoomed: false,
   };
 }
 

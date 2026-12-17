@@ -329,7 +329,7 @@ func ControlMainWindow(action string) error {
 	return nil
 }
 
-// MainWindowIsZoomed 报告主窗口是否最大化（前端按钮图标切换用）。
+	// MainWindowIsZoomed 报告主窗口是否最大化（前端按钮图标切换用）。
 func MainWindowIsZoomed() bool {
 	h := atomic.LoadUintptr(&mainWindowHwnd)
 	if h == 0 {
@@ -337,4 +337,107 @@ func MainWindowIsZoomed() bool {
 	}
 	z, _, _ := procIsZoomed.Call(h)
 	return z != 0
+}
+
+const (
+	mainWinMinW int32 = 720
+	mainWinMinH int32 = 500
+)
+
+// calcMainResizeRect 根据拖动边缘与光标位移计算主窗口新矩形，并对左右/上下对边锚定与最小尺寸钳制。
+func calcMainResizeRect(start windowRect, startPt, curPt point, edge string, minW, minH int32) (x, y, w, h int32, ok bool) {
+	var top, bottom, left, right bool
+	for _, c := range edge {
+		switch c {
+		case 'n':
+			top = true
+		case 's':
+			bottom = true
+		case 'e':
+			right = true
+		case 'w':
+			left = true
+		default:
+			return 0, 0, 0, 0, false
+		}
+	}
+	if !top && !bottom && !left && !right {
+		return 0, 0, 0, 0, false
+	}
+	if minW <= 0 {
+		minW = mainWinMinW
+	}
+	if minH <= 0 {
+		minH = mainWinMinH
+	}
+	startW := start.right - start.left
+	startH := start.bottom - start.top
+	nx, ny, nw, nh := start.left, start.top, startW, startH
+	if right {
+		nw = max(minW, startW+(curPt.X-startPt.X))
+	}
+	if bottom {
+		nh = max(minH, startH+(curPt.Y-startPt.Y))
+	}
+	if left {
+		nw = max(minW, startW-(curPt.X-startPt.X))
+		nx = start.left + (startW - nw)
+	}
+	if top {
+		nh = max(minH, startH-(curPt.Y-startPt.Y))
+		ny = start.top + (startH - nh)
+	}
+	return nx, ny, nw, nh, true
+}
+
+// StartWindowResize 从主窗口边缘/角拖拽改大小（前端边缘热区 pointerdown 时调）。
+// WebView2 子窗口铺满客户区会吃掉系统 WM_NCHITTEST，所以由页面接住边缘并通知宿主按光标实时改矩形。
+func StartWindowResize(edge string) {
+	h := atomic.LoadUintptr(&mainWindowHwnd)
+	if h == 0 || edge == "" {
+		return
+	}
+	if z, _, _ := procIsZoomed.Call(h); z != 0 {
+		return
+	}
+	if !dragBusy.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer dragBusy.Store(false)
+
+		var startPt point
+		if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&startPt))); r == 0 {
+			return
+		}
+		var startRect windowRect
+		if r, _, _ := procGetWindowRect.Call(h, uintptr(unsafe.Pointer(&startRect))); r == 0 {
+			return
+		}
+		if _, _, _, _, ok := calcMainResizeRect(startRect, startPt, startPt, edge, mainWinMinW, mainWinMinH); !ok {
+			return
+		}
+		lastX, lastY := startRect.left, startRect.top
+		lastW, lastH := startRect.right-startRect.left, startRect.bottom-startRect.top
+
+		for {
+			time.Sleep(7 * time.Millisecond)
+			if k, _, _ := procGetAsyncKeyState.Call(vkLButton); k&0x8000 == 0 {
+				return
+			}
+			var curPt point
+			if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&curPt))); r == 0 {
+				return
+			}
+			nx, ny, nw, nh, ok := calcMainResizeRect(startRect, startPt, curPt, edge, mainWinMinW, mainWinMinH)
+			if !ok || (nx == lastX && ny == lastY && nw == lastW && nh == lastH) {
+				continue
+			}
+			procSetWindowPos.Call(h, 0,
+				uintptr(uint32(nx)), uintptr(uint32(ny)),
+				uintptr(uint32(nw)), uintptr(uint32(nh)),
+				swpNoZOrder|swpNoActivate)
+			lastX, lastY, lastW, lastH = nx, ny, nw, nh
+		}
+	}()
 }

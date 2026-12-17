@@ -65,6 +65,10 @@ type Hooks struct {
 	WindowControl func(action string) error
 	// WindowDrag 让主窗口进入系统拖动循环（前端标题栏 mousedown 时调）。
 	WindowDrag func()
+	// WindowResize 从主窗口边缘/角拖拽调整尺寸（前端边缘热区 pointerdown 时调）。
+	WindowResize func(edge string)
+	// WindowZoomed 返回主窗口当前是否处于最大化状态。
+	WindowZoomed func() bool
 	// WindowSuspend 挂起/恢复主界面 WebView（窗口不可见时省内存）。
 	WindowSuspend func(on bool)
 	StopAccount   func(id string) error
@@ -345,8 +349,9 @@ func (s *Server) Handler() http.Handler {
 
 			"authHint":    safeMap(s.hooks.AuthHint),
 			"launchAlert": safeMap(s.hooks.LaunchAlert),
-			"gameUpdate":  safeMap(s.hooks.GameUpdate),
-			"version":     safeStatus(s.hooks.Version),
+			"gameUpdate":   safeMap(s.hooks.GameUpdate),
+			"version":      safeStatus(s.hooks.Version),
+			"windowZoomed": s.hooks.WindowZoomed != nil && s.hooks.WindowZoomed(),
 		})
 	})
 
@@ -516,22 +521,39 @@ func (s *Server) Handler() http.Handler {
 
 	// 主窗口控制：无边框后系统不再画标题栏按钮，前端的自绘标题条走这里
 	mux.HandleFunc("/api/window", func(w http.ResponseWriter, r *http.Request) {
+		zoomedNow := func() bool {
+			return s.hooks.WindowZoomed != nil && s.hooks.WindowZoomed()
+		}
+		if r.Method == http.MethodGet {
+			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
+			return
+		}
 		if r.Method != http.MethodPost {
-			writeJSON(w, map[string]any{"ok": false, "message": "用 POST"})
+			writeJSON(w, map[string]any{"ok": false, "message": "用 GET 或 POST"})
 			return
 		}
 		var body struct {
 			Action string `json:"action"`
+			Edge   string `json:"edge"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		if body.Action == "drag" {
+		switch body.Action {
+		case "state":
+			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
+			return
+		case "drag":
 			if s.hooks.WindowDrag != nil {
 				s.hooks.WindowDrag()
 			}
-			writeJSON(w, map[string]any{"ok": true})
+			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
 			return
-		}
-		if body.Action == "suspend" || body.Action == "resume" {
+		case "resize":
+			if s.hooks.WindowResize != nil {
+				s.hooks.WindowResize(body.Edge)
+			}
+			writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
+			return
+		case "suspend", "resume":
 			if s.hooks.WindowSuspend != nil {
 				s.hooks.WindowSuspend(body.Action == "suspend")
 			}
@@ -546,7 +568,7 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true})
+		writeJSON(w, map[string]any{"ok": true, "zoomed": zoomedNow()})
 	})
 
 	// 界面壳偏好（控制台 / 账号库…）：WebView2 端口随机，localStorage 记不住，存后端

@@ -288,6 +288,8 @@ export interface AppState {
   /** 游戏版本比对（启动器打开时后台查官方接口；落后提示去发烧平台更新） */
   gameUpdate?: GameUpdateView;
   version: string;
+  /** 主窗口当前是否处于最大化状态（由后端窗口状态同步） */
+  windowZoomed?: boolean;
 }
 
 /** `/api/state` 里 gameUpdate 的结构（Go: fever.GameUpdate） */
