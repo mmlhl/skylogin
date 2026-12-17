@@ -1,9 +1,12 @@
 package app
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -202,6 +205,184 @@ func TestCleanupDataAllDeletesAccountsAndProfiles(t *testing.T) {
 	for _, f := range []string{"accounts.json", "groups.json", "config.json", "sdk_device.json", "android.json", "profiles"} {
 		if _, err := os.Stat(filepath.Join(dir, f)); !os.IsNotExist(err) {
 			t.Fatalf("全量清理后 %s 仍存在", f)
+		}
+	}
+}
+
+// SKYLOGIN_DATA_DIR 非空时数据目录应指到指定路径（TrimSpace、Abs、并建目录）。
+func TestDefaultDataDirFollowsSKYLOGINDataDirEnv(t *testing.T) {
+	want := filepath.Join(t.TempDir(), "调试数据", "nested")
+	// 前后带空格也要被 TrimSpace 处理掉
+	t.Setenv("SKYLOGIN_DATA_DIR", "  "+want+"  ")
+	got := defaultDataDir()
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if !filepath.IsAbs(got) {
+		t.Fatalf("数据目录应已 filepath.Abs：%q", got)
+	}
+	fi, err := os.Stat(want)
+	if err != nil || !fi.IsDir() {
+		t.Fatalf("目录应被 MkdirAll 创建：%v", err)
+	}
+}
+
+// 未设置 / 空白值时保持原逻辑：UserConfigDir 下的 SkyLogin。
+func TestDefaultDataDirKeepsDefaultWhenEnvBlank(t *testing.T) {
+	// defaultDataDir 会 MkdirAll：把 APPDATA 指到临时目录，别碰真实的 %APPDATA%\SkyLogin
+	t.Setenv("APPDATA", t.TempDir())
+	for _, v := range []string{"", "   "} {
+		t.Setenv("SKYLOGIN_DATA_DIR", v)
+		got := defaultDataDir()
+		base, err := os.UserConfigDir()
+		if err != nil {
+			base = "."
+		}
+		if want := filepath.Join(base, "SkyLogin"); got != want {
+			t.Fatalf("SKYLOGIN_DATA_DIR=%q: got %q, want %q", v, got, want)
+		}
+		if !strings.HasSuffix(got, "SkyLogin") {
+			t.Fatalf("应保持原逻辑指向 SkyLogin 目录：%q", got)
+		}
+	}
+}
+
+// 解析规则：BOM、注释、空行、引号、坏行跳过、同一键后者覆盖前者。
+func TestParseEnvFile(t *testing.T) {
+	content := "\uFEFF# 调试配置\r\nSKYLOGIN_DATA_DIR=\"E:\\tmp\\测试数据\"  \r\n" +
+		"  SKYLOGIN_HTTP_PORT = 48123 # 行尾注释不处理，原样进值\r\n" +
+		"\nSKYLOGIN_EMPTY=\n'single quoted'\n" +
+		"1BAD=x\nbad-key=x\nnoequals\n\"unbalanced\n" +
+		"SKYLOGIN_HTTP_PORT=50000\n"
+	got := parseEnvFile(content)
+	want := [][2]string{
+		{"SKYLOGIN_DATA_DIR", "E:\\tmp\\测试数据"},
+		{"SKYLOGIN_HTTP_PORT", "48123 # 行尾注释不处理，原样进值"},
+		{"SKYLOGIN_EMPTY", ""},
+		{"SKYLOGIN_HTTP_PORT", "50000"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("解析结果不对：\n得到 %+v\n期望 %+v", got, want)
+	}
+	if parseEnvFile("") != nil {
+		t.Fatalf("空文件应返回 nil，实际 %+v", parseEnvFile(""))
+	}
+}
+
+// 文件不存在是常态（返回 nil）；存在时按顺序写进 setEnv；setEnv 报错原样返回。
+func TestLoadEnvFile(t *testing.T) {
+	dir := t.TempDir()
+	missing := filepath.Join(dir, EnvFileName)
+	if err := loadEnvFile(missing, func(string, string) error { return nil }); err != nil {
+		t.Fatalf("文件不存在应返回 nil，实际 %v", err)
+	}
+
+	path := filepath.Join(dir, "a.env")
+	if err := os.WriteFile(path, []byte("A=1\nB=two\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	var seen [][2]string
+	if err := loadEnvFile(path, func(k, v string) error { seen = append(seen, [2]string{k, v}); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(seen, [][2]string{{"A", "1"}, {"B", "two"}}) {
+		t.Fatalf("应按顺序写入：%+v", seen)
+	}
+
+	boom := errors.New("boom")
+	if err := loadEnvFile(path, func(string, string) error { return boom }); !errors.Is(err, boom) {
+		t.Fatalf("setEnv 的错误应原样返回，实际 %v", err)
+	}
+
+	// 目录而不是文件：读失败要报出来，不能当成“不存在”
+	if err := loadEnvFile(dir, func(string, string) error { return nil }); err == nil {
+		t.Fatal("读到目录应返回错误")
+	}
+}
+
+// 测试二进制旁边没有 skylogin.env：LoadEnvFileNextToExe 应当静默返回 nil。
+func TestLoadEnvFileNextToExeWithoutFile(t *testing.T) {
+	if err := LoadEnvFileNextToExe(); err != nil {
+		t.Fatalf("exe 旁边没有 skylogin.env 时应返回 nil，实际 %v", err)
+	}
+}
+
+// 版本号与构建号的解析规则。
+//
+// 这里出过一次线上问题：CI 注入的构建号被 vcs 信息覆盖成 "dev-xxxx"，
+// 更新检查把它当成开发版（build=0）直接跳过，用户装了新版也收不到提示。
+
+// buildInfoWithVCS 造一份带 vcs 信息的构建描述，模拟"在 git 仓库里构建"。
+func buildInfoWithVCS() *debug.BuildInfo {
+	return &debug.BuildInfo{
+		Main: debug.Module{Version: "(devel)"},
+		Settings: []debug.BuildSetting{
+			{Key: "vcs.revision", Value: "3ae2e51f134db3ad14ee480372c84f3f86973fa3"},
+			{Key: "vcs.time", Value: "2026-11-07T20:33:13Z"},
+		},
+	}
+}
+
+// TestInjectedBuildSurvivesVCS 发布构建的构建号不能被 vcs 覆盖。
+func TestInjectedBuildSurvivesVCS(t *testing.T) {
+	_, build, _ := applyBuildInfo("1.4.0", "21", "", buildInfoWithVCS())
+	if build != "21" {
+		t.Fatalf("注入的构建号被改成了 %q，更新检查会因此失效", build)
+	}
+	// 注入的构建时间同样优先
+	_, _, bt := applyBuildInfo("1.4.0", "21", "2026-11-08T00:00Z", buildInfoWithVCS())
+	if bt != "2026-11-08T00:00Z" {
+		t.Fatalf("注入的构建时间被改成了 %q", bt)
+	}
+}
+
+// TestLocalBuildFallsBackToVCS 本地构建没有注入，才用提交哈希兜底。
+func TestLocalBuildFallsBackToVCS(t *testing.T) {
+	version, build, bt := applyBuildInfo("1.0.0", "0", "", buildInfoWithVCS())
+	if build != "dev-3ae2e51" {
+		t.Fatalf("本地构建的兜底值不对: %q", build)
+	}
+	if bt != "2026-11-07T20:33:13Z" {
+		t.Fatalf("构建时间没取到: %q", bt)
+	}
+	// 没有模块版本时不改版本号
+	if version != "1.0.0" {
+		t.Fatalf("版本号不该变: %q", version)
+	}
+}
+
+// TestBuildNumber 构建号只有纯数字才算有效（更新检查靠它比较）。
+func TestBuildNumber(t *testing.T) {
+	old := Build
+	defer func() { Build = old }()
+
+	Build = "21"
+	if n := buildNumber(); n != 21 {
+		t.Fatalf("buildNumber() = %d，期望 21", n)
+	}
+	Build = "dev-3ae2e51"
+	if n := buildNumber(); n != 0 {
+		t.Fatalf("开发版构建号应为 0，实际 %d", n)
+	}
+}
+
+// TestNormalizeVersion 本地构建的版本号要能给人看。
+//
+// Go 在 tag 之后构建时给的是伪版本 v1.6.2-0.<时间>-<哈希>，
+// 直接显示又长又难读，而且 commit 在 Build 里已经有了。
+func TestNormalizeVersion(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"v1.6.1", "1.6.1"},
+		{"1.6.1", "1.6.1"},
+		{"v1.6.2-0.20261110110731-f342dcfbcae5", "1.6.2+dev"},
+		{"v0.0.0-20261110110731-f342dcfbcae5", "dev"},
+		{"v1.6.2-0.20261110110731-f342dcfbcae5+dirty", "1.6.2+dev.dirty"},
+		{"v0.0.0-20261110110731-f342dcfbcae5+dirty", "dev.dirty"},
+		{"v1.6.1+dirty", "1.6.1+dirty"},
+	}
+	for _, c := range cases {
+		if got := normalizeVersion(c.in); got != c.want {
+			t.Errorf("normalizeVersion(%q) = %q，期望 %q", c.in, got, c.want)
 		}
 	}
 }

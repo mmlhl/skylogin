@@ -183,13 +183,13 @@ func TestCtlFileAndEndpoint(t *testing.T) {
 // maskDisplay：名字里的邮箱只留前两位、手机号遮中间四位，其余原样。
 func TestMaskDisplay(t *testing.T) {
 	cases := map[string]string{
-		"mumu53580@163.com": "mu***@163.com",
-		"ab@x.cn":           "**@x.cn",
-		"19912345678":       "199****5678",
-		"测试容器":              "测试容器",
-		"应用宝 RXTRJ4":        "应用宝 RXTRJ4",
-		"小号 13812345678 备用": "小号 138****5678 备用",
-		"":                  "",
+		"demo53580@example.com": "de***@example.com",
+		"ab@x.cn":               "**@x.cn",
+		"13800138000":           "138****8000",
+		"测试容器":                  "测试容器",
+		"应用宝 RXTRJ4":            "应用宝 RXTRJ4",
+		"小号 13800138000 备用":     "小号 138****8000 备用",
+		"":                      "",
 	}
 	for in, want := range cases {
 		if got := maskDisplay(in); got != want {

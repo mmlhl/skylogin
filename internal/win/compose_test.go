@@ -153,13 +153,13 @@ func TestComposeFillCoverage(t *testing.T) {
 	for _, id := range builtinTemplateOrder {
 		for _, n := range []int{6, 8} {
 			windows, err := SolveComposeLayout(SolveComposeOptions{
-				TemplateID:     id,
-				Accounts:       composeTestAccounts(n),
-				PrimaryKeys:    []string{"acc-0", "acc-1"},
-				WorkArea:       wa,
-				PrimaryAspect:  "16:9",
-				AuxAspect:      "fill",
-				FrameInsets:    &FrameInsets{Left: 4, Top: 28, Right: 4, Bottom: 4},
+				TemplateID:    id,
+				Accounts:      composeTestAccounts(n),
+				PrimaryKeys:   []string{"acc-0", "acc-1"},
+				WorkArea:      wa,
+				PrimaryAspect: "16:9",
+				AuxAspect:     "fill",
+				FrameInsets:   &FrameInsets{Left: 4, Top: 28, Right: 4, Bottom: 4},
 			})
 			if err != nil {
 				t.Fatalf("%s %d开求解失败：%v", id, n, err)

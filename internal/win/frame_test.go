@@ -196,4 +196,3 @@ func TestSetFrameHooksCloseHook(t *testing.T) {
 		t.Fatalf("清空后 OnClose 应为 nil")
 	}
 }
-
