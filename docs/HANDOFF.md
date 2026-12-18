@@ -131,12 +131,15 @@ web UI (Vue, dist 内嵌) ──/api/*──> 登录器 (Go, 管理员运行)
 
 - **凭证不再频繁过期**：短信登录改走 `mobile/finish`（账号级 token，
   s=yd_… 无 lt/od，与发烧平台同款）；mpay.dll 窗口登录改回调 token 优先
-  （旧代码优先用票换会话级 token，等于主动降级）。三条链路详见 `.ai/08`
+  （旧代码优先用票换会话级 token，等于主动降级）。三条链路详见 `.ai/03-登录与凭证全景.md`
+  （无头登录与续期机制见 [无头登录与续期.md](无头登录与续期.md)）
 - **多开画质/帧率**：四档（LowPower/Default/HighQuality/Presentation）+ 120 帧
 - **窗口堆叠方案**：双摞（默认）/两行横向/两列竖向/满扇形，
   多开弹窗可选、监控墙顶栏一键重排（`cascade:<scheme>` 透传）
-- **排列时机两重防闪退**：等全部客户端发票成功（凭证链路通的业务信号）
-  + 3 秒宽限；窗口矩形稳定 2.5 秒才摆。启动期闪退弹窗提示（launchAlert）
+- **排列时机（现已改为渐进排列）**：原 v1.2.0 曾采用"等全部客户端发票成功 + 3 秒宽限、
+  窗口矩形稳定 2.5 秒再摆"，现已改为 `internal/app/arrange.go` 的渐进排列——客户端窗口
+  出一个摆一个，不等待全部签票或自动进入完成，与自动进入并发推进（首个窗口就位即拉起监控墙）。
+  启动期闪退弹窗提示（launchAlert）
 - **弹窗跟随**：摆主窗时同 pid 的 MPAY 登录/选渠道/投影窗一起平移
 - **重启登录器不丢状态**：按窗口标题 "N · 账号名" 恢复 pid→账号路由，
   监控墙自动重开；墙加 WS_EX_APPWINDOW（任务栏/Alt+Tab 可见）
@@ -173,7 +176,8 @@ web UI (Vue, dist 内嵌) ──/api/*──> 登录器 (Go, 管理员运行)
   `internal/app/buildinfo.go`
 - 修改：`internal/mpay/{mpay,ticket}.go`（DNS 兜底、NotJSONError、
   `GetUserInfo` 检查业务码）、`internal/app/{start,credcheck,store,hint,
-  channelplatform,app,relogin}.go`、`internal/launcher/{launcher,session}.go`
+  channelplatform,app,relogin}.go`、`internal/fever/` 与 `internal/game/`
+  （原 `internal/launcher/{launcher,session}.go` 已拆分迁移至此）
 - 测试：`internal/mpay/errkind_test.go`、`internal/app/credstate_test.go`
 
 **未完成 / 待确认**
@@ -252,8 +256,21 @@ vivo 的静默续期（`refreshVivoCredential`）失败仍会标过期。那条�
   - `/api/state` 下发已连接显示器工作区列表 `monitors`；`LayoutEditorModal.vue` 支持总览 / 单屏沉浸编辑 / `+ 预设副屏`，且严格限制容器不可拖出屏幕；实机启动时 `clampDockToConnectedMonitors` 自动将已拔除副屏的容器回落到主屏。
 - **任务栏隐藏与标题同步（`internal/win/taskbar.go` + `taskbar_worker.go` + `dock_webview.go`）**：
   - 独立 STA COM 线程调用 `ITaskbarList::DeleteTab` / `AddTab`（兼容 `HrInit` 返回 `E_NOTIMPL`），游戏吸附进容器后隐藏其任务栏图标，脱离/关闭或宿主退出时恢复；`__dockSetTitle` 同步系统标题栏与任务栏名称。
-- **冻结缩略图 144Hz 实时跟随缩放（`internal/win/dock_snapshot.go` + `dock_webview.go`）**：
-  - 按下容器边缘或分隔条时，`beginLiveResize` 单次并发抓取可见槽位 480px JPEG Data URL（`PrintWindow(PW_RENDERFULLCONTENT)`，全黑回退 `BitBlt`）下发 `__dockSetSnapshots` 并临时停放真窗，松手后 `syncSlots` 贴回目标矩形。
+- **冻结缩略图实时跟随缩放（`internal/win/dock_snapshot.go` + `dock_webview.go`）**：
+  - 按下容器边缘或分隔条时，`beginLiveResize` 仅在起拖时单次并发抓取可见槽位 480px 轻量冻结缩略图（`PrintWindow(PW_RENDERFULLCONTENT)`，全黑回退 `BitBlt`，不做持续高频截屏），下发 `__dockSetSnapshots` 并配合 CSS Cover Mode 占位图实时跟随拉伸，同时临时停放真窗；松手后 `syncSlots` 贴回目标矩形。
 - **容器运行时接口（`internal/app/dock_hub.go` + `DockContainerApp.vue`）**：
   - 默认游玩模式（仅显示账号名 + `✕`）与编辑模式切换；`POST /api/dock/rename` 原地改名、`POST /api/dock/save`（`single` / `group`）多容器保存确认、`isOrigin`/`createdSeq` 稳定排序防合并下拉框跳动。
   - 离线 Mock 调试入口：`http://127.0.0.1:5173/?mock=1`（主界面与启动组/精细编辑）与 `http://127.0.0.1:5173/?mode=dock&mock=1`（容器页）。
+
+## R2 应用内更新、构建溯源校验与运行托管（2026-12 更新）
+
+- **R2 应用内更新与多版本公告聚合**：
+  - 新增 `internal/release/updater.go` 接管应用内下载与安全替换，安装包直链托管于 Cloudflare R2（`dl-skylogin.mmlhl.party`），版本检查/公告/溯源查询接口位于 `cloudflare/skylogin-api/`（`api-skylogin.mmlhl.party`）；
+  - 移除 123 网盘下载渠道；支持 SemVer 语义化版本比对（避免旧版本对比误报）与跨版本多版本更新日志聚合。
+- **GitHub 构建溯源校验（Sigstore Build Provenance）**：
+  - CI（`.github/workflows/build.yml`）通过 `actions/attest-build-provenance@v4` 生成构建证明；
+  - `internal/release/provenance.go` 在离线/在线路径校验 `.sigstore.json` 证明，正版来源开关与仓库白名单集中于 `internal/release/trust.go`（fork 只需改 `TrustedRepo` 或设为空/关闭开关即可）。
+- **固定位置托管 vs 绿色运行与快捷方式修复**：
+  - `internal/app/install.go` 区分首次启动后的固定位置托管（`<DataDir>\bin\skylogin.exe`）与当前位置绿色运行，可在「设置 → 外观与启动」切换；
+  - `internal/win/taskdialog.go` 封装 Win32 `TaskDialogIndirect`，用于旧版/新版冲突提示并支持勾选记住处理策略（`OlderAction` / `NewerAction`）；
+  - 修复 `internal/app/shortcut.go`（`shortcutTargetExe`）在开发版与绿色模式下的快捷方式目标路径指向。
