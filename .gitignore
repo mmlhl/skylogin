@@ -41,6 +41,8 @@
 
 # 抓包、跨设备备份与私钥可能含完整凭证，不能随源码上传
 *.jsonl
+# 例外：Sigstore / GitHub 官方公开根信任证书集（无任何私钥）
+!internal/release/trusted_root.jsonl
 *.har
 *.pcap
 *.pcapng
