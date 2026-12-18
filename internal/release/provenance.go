@@ -10,20 +10,14 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"regexp"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/sigstore/sigstore-go/pkg/bundle"
-	"github.com/sigstore/sigstore-go/pkg/fulcio/certificate"
-	"github.com/sigstore/sigstore-go/pkg/root"
-	"github.com/sigstore/sigstore-go/pkg/verify"
-
 	"skylogin/internal/netdns"
 )
 
-//go:embed trusted_root.json
+//go:embed trusted_root.jsonl
 var embeddedTrustedRoot []byte
 
 // ProvenanceStatus 表示客户端二进制文件的构建溯源校验状态。
@@ -57,15 +51,15 @@ const maxBundleBytes = 2 << 20 // 2 MiB
 
 var (
 	trustedRootOnce sync.Once
-	trustedRootVal  *root.TrustedRoot
+	trustedRootVal  *parsedTrustedRoot
 	trustedRootErr  error
 
 	bundleHTTPClient = netdns.NewClient(15 * time.Second)
 )
 
-func loadTrustedRoot() (*root.TrustedRoot, error) {
+func loadTrustedRoot() (*parsedTrustedRoot, error) {
 	trustedRootOnce.Do(func() {
-		trustedRootVal, trustedRootErr = root.NewTrustedRootFromJSON(embeddedTrustedRoot)
+		trustedRootVal, trustedRootErr = parseTrustedRootJSONL(embeddedTrustedRoot)
 	})
 	return trustedRootVal, trustedRootErr
 }
@@ -86,7 +80,7 @@ func FileSHA256(path string) (sha256Hex string, size int64, err error) {
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
-// VerifyBundleBytes 使用内置 Sigstore Trusted Root 对构建证明 Bundle 与制品 SHA-256 进行离线密码学校验。
+// VerifyBundleBytes 使用内置 Sigstore / GitHub Trusted Root 对构建证明 Bundle 与制品 SHA-256 进行纯标准库离线密码学校验。
 func VerifyBundleBytes(bundleJSON []byte, artifactSHA256Hex string) ProvenanceResult {
 	normSHA := strings.ToLower(strings.TrimSpace(artifactSHA256Hex))
 	if !ProvenanceEnabled() {
@@ -117,80 +111,7 @@ func VerifyBundleBytes(bundleJSON []byte, artifactSHA256Hex string) ProvenanceRe
 		}
 	}
 
-	var b bundle.Bundle
-	if err := b.UnmarshalJSON(bundleJSON); err != nil {
-		return ProvenanceResult{
-			Status:  ProvenanceMismatch,
-			Summary: "未通过官方正版构建校验",
-			Detail:  "解析构建证明文件失败：" + err.Error(),
-			SHA256:  normSHA,
-		}
-	}
-
-	v, err := verify.NewVerifier(
-		tr,
-		verify.WithSignedCertificateTimestamps(1),
-		verify.WithTransparencyLog(1),
-		verify.WithObserverTimestamps(1),
-	)
-	if err != nil {
-		return ProvenanceResult{
-			Status:  ProvenanceMismatch,
-			Summary: "未通过官方正版构建校验",
-			Detail:  "初始化校验器失败：" + err.Error(),
-			SHA256:  normSHA,
-		}
-	}
-
-	repoURL := TrustedRepoURL()
-	issuerMatcher, err := verify.NewIssuerMatcher("https://token.actions.githubusercontent.com", "")
-	if err != nil {
-		return ProvenanceResult{
-			Status:  ProvenanceMismatch,
-			Summary: "未通过官方正版构建校验",
-			Detail:  "构造签发者匹配规则失败：" + err.Error(),
-			SHA256:  normSHA,
-		}
-	}
-
-	wf := strings.TrimPrefix(strings.TrimSpace(TrustedWorkflowPath), "/")
-	var sanPattern string
-	if wf != "" {
-		sanPattern = "^" + regexp.QuoteMeta(repoURL+"/"+wf) + "@.+"
-	} else {
-		sanPattern = "^" + regexp.QuoteMeta(repoURL+"/") + ".+"
-	}
-	sanMatcher, err := verify.NewSANMatcher("", sanPattern)
-	if err != nil {
-		return ProvenanceResult{
-			Status:  ProvenanceMismatch,
-			Summary: "未通过官方正版构建校验",
-			Detail:  "构造工作流身份匹配规则失败：" + err.Error(),
-			SHA256:  normSHA,
-		}
-	}
-
-	certID, err := verify.NewCertificateIdentity(
-		sanMatcher,
-		issuerMatcher,
-		certificate.Extensions{SourceRepositoryURI: repoURL},
-	)
-	if err != nil {
-		return ProvenanceResult{
-			Status:  ProvenanceMismatch,
-			Summary: "未通过官方正版构建校验",
-			Detail:  "构造证书身份策略失败：" + err.Error(),
-			SHA256:  normSHA,
-		}
-	}
-
-	res, err := v.Verify(
-		&b,
-		verify.NewPolicy(
-			verify.WithArtifactDigest("sha256", digestBytes),
-			verify.WithCertificateIdentity(certID),
-		),
-	)
+	att, err := verifySigstoreBundle(tr, bundleJSON, normSHA, TrustedRepoURL(), TrustedWorkflowPath)
 	if err != nil {
 		return ProvenanceResult{
 			Status:  ProvenanceMismatch,
@@ -200,19 +121,16 @@ func VerifyBundleBytes(bundleJSON []byte, artifactSHA256Hex string) ProvenanceRe
 		}
 	}
 
-	out := ProvenanceResult{
+	return ProvenanceResult{
 		Status:     ProvenanceVerified,
 		Summary:    "已通过 GitHub 官方构建正版校验",
 		SHA256:     normSHA,
 		Repo:       strings.Trim(strings.TrimSpace(TrustedRepo), "/"),
+		Workflow:   att.Workflow,
+		CommitSHA:  att.CommitSHA,
+		RunURL:     att.RunURL,
 		VerifiedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	if res != nil && res.VerifiedIdentity != nil {
-		out.CommitSHA = res.VerifiedIdentity.SourceRepositoryDigest
-		out.Workflow = res.VerifiedIdentity.BuildSignerURI
-		out.RunURL = res.VerifiedIdentity.RunInvocationURI
-	}
-	return out
 }
 
 // FetchBundleBytes 从远程地址下载 Sigstore 构建证明 Bundle（最大限制 2 MiB）。
