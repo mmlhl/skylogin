@@ -188,9 +188,12 @@ func settingsView() map[string]any {
 		"railWidth":       c.RailWidth,
 		"appBuild":        Build,
 		"appBuildTime":    BuildTime,
-		"release": map[string]string{
-			"github": release.GitHubURL,
-			"pan":    release.PanURL,
+		"release": map[string]any{
+			"github":            release.GitHubURL,
+			"pan":               release.PanURL,
+			"trustedRepo":       release.TrustedRepo,
+			"provenanceEnabled": release.ProvenanceEnabled(),
+			"managedPath":       managedExePath(),
 		},
 		"maskTitles":       maskEnabled(),
 		"releaseAnnSeen":   c.ReleaseAnnSeen,

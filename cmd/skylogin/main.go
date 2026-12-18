@@ -101,8 +101,15 @@ func main() {
 	dockData := flag.String("dock-data", "", "容器 WebView2 数据根目录")
 	launchAccountFlag := flag.String("launch-account", "", "启动后按配置启动指定账号（桌面快捷方式用）")
 	launchGroupFlag := flag.String("launch-group", "", "启动后按配置启动指定启动组（桌面快捷方式用）")
+	versionJSONFlag := flag.Bool("version-json", false, "输出版本与构建元信息 JSON 后退出")
+	noInstallFlag := flag.Bool("no-install", false, "跳过启动自复制到数据目录")
 	ctl := flag.String("ctl", "", "指令模式：对运行中的登录器发一条指令（ping/groups/launch/docks/dock-rect/preset/slot/side/weights/close/stop）就退出")
 	flag.Parse()
+
+	if *versionJSONFlag {
+		app.PrintVersionJSON()
+		return
+	}
 
 	// 指令模式：只跟运行中的登录器说一句话就退出。必须放在提权之前——
 	// 它不发游戏票据、不碰单实例锁，普通权限就够了。
@@ -194,8 +201,16 @@ func main() {
 		return
 	}
 
-	// 已有登录器在运行时，先以普通权限直接唤醒已有窗口或转发快捷启动，避免重复弹出 UAC。
-	if app.TryActivateRunningInstance(*launchAccountFlag, *launchGroupFlag) {
+	// 快捷方式启动，或未检测到外部不同版本时：若已有登录器在运行，先以普通权限直接唤醒已有窗口或转发快捷启动，避免重复弹出 UAC。
+	isShortcutLaunch := *launchAccountFlag != "" || *launchGroupFlag != ""
+	if isShortcutLaunch || *noInstallFlag || !app.HasDifferentManagedVersion(os.Args[1:]) {
+		if app.TryActivateRunningInstance(*launchAccountFlag, *launchGroupFlag) {
+			return
+		}
+	}
+
+	// 启动自安装/版本冲突检测：将正式版复制到数据目录托管运行，保证桌面快捷方式与应用内自更新稳定。
+	if !*noInstallFlag && app.EnsureManagedInstall(os.Args[1:]) {
 		return
 	}
 

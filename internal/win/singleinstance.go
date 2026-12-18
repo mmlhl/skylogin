@@ -1,8 +1,15 @@
 package win
 
 import (
+	"errors"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
 var (
@@ -20,7 +27,10 @@ const (
 	swMaximize         = 3
 )
 
-var mutexHandle uintptr
+var (
+	mutexMu     sync.Mutex
+	mutexHandle uintptr
+)
 
 // TryAcquireSingleInstance 创建一个命名互斥量。
 // 返回 false 表示已有实例在运行（此时应激活旧窗口并退出）。
@@ -35,10 +45,51 @@ func TryAcquireSingleInstance(name string) bool {
 		return true // 创建失败就不拦，宁可多开也不要打不开
 	}
 	if errno, ok := callErr.(syscall.Errno); ok && errno == errorAlreadyExists {
+		_ = windows.CloseHandle(windows.Handle(h))
 		return false
 	}
+	mutexMu.Lock()
+	if mutexHandle != 0 {
+		_ = windows.CloseHandle(windows.Handle(mutexHandle))
+	}
 	mutexHandle = h
+	mutexMu.Unlock()
 	return true
+}
+
+// ReleaseSingleInstance 线程安全地释放当前进程持有的单实例互斥量，
+// 供自更新重启前主动释放锁，避免新实例误判为已有实例正在运行。
+func ReleaseSingleInstance() {
+	mutexMu.Lock()
+	h := mutexHandle
+	mutexHandle = 0
+	mutexMu.Unlock()
+	if h != 0 {
+		_ = windows.CloseHandle(windows.Handle(h))
+	}
+}
+
+// LaunchDetached 以独立进程组启动指定可执行文件并立即分离进程句柄，
+// 适用于自更新后拉起新版本 GUI 实例。workDir 为空时默认使用 exePath 所在目录。
+func LaunchDetached(exePath string, args []string, workDir string) error {
+	if strings.TrimSpace(exePath) == "" {
+		return errors.New("启动路径不能为空")
+	}
+	if workDir == "" {
+		workDir = filepath.Dir(exePath)
+	}
+	cmd := exec.Command(exePath, args...)
+	cmd.Dir = workDir
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CreationFlags: windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	if cmd.Process != nil {
+		return cmd.Process.Release()
+	}
+	return nil
 }
 
 // FocusWindowByTitle 找到标题匹配的窗口并置前；成功返回 true。

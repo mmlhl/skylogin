@@ -24,11 +24,15 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 env:
-  UPDATE_API: https://api-skylogin.mmlhl.party
+  UPDATE_API: ${{ vars.UPDATE_API || 'https://api-skylogin.mmlhl.party' }}
   # secrets 只能在这里（workflow 级 env）映射进 env 上下文，步骤的 if 才能读到
   APP_KEY: ${{ secrets.APP_KEY }}
+  R2_BUCKET: ${{ vars.R2_BUCKET || 'skylogin-releases' }}
+  R2_PUBLIC_BASE: ${{ vars.R2_PUBLIC_BASE || 'https://dl-skylogin.mmlhl.party' }}
 
 jobs:
   build:
@@ -131,21 +135,131 @@ jobs:
           $size = [math]::Round((Get-Item $out).Length / 1MB, 1)
           Write-Host "构建完成: $out ($size MB)"
 
+      - name: 计算产物元信息与 SHA-256
+        id: meta
+        shell: pwsh
+        run: |
+          $exe = "skylogin-v${{ steps.ver.outputs.version }}.exe"
+          $sha256 = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          $size = (Get-Item $exe).Length
+          $bundle = "$exe.sigstore.json"
+          "sha256=$sha256" >> $env:GITHUB_OUTPUT
+          "size=$size" >> $env:GITHUB_OUTPUT
+          "exe_name=$exe" >> $env:GITHUB_OUTPUT
+          "bundle_name=$bundle" >> $env:GITHUB_OUTPUT
+          Write-Host "产物元信息: $exe / SHA-256=$sha256 / Size=$size"
+
+      - name: 生成 GitHub 官方构建溯源证明 (Sigstore Attestation)
+        if: steps.ver.outputs.release == 'true'
+        id: attest
+        uses: actions/attest-build-provenance@v4
+        with:
+          subject-path: 'skylogin-v${{ steps.ver.outputs.version }}.exe'
+
+      - name: 整理 Sigstore 溯源证明文件
+        if: steps.ver.outputs.release == 'true'
+        id: bundle
+        shell: pwsh
+        run: |
+          $bundlePath = "${{ steps.attest.outputs.bundle-path }}"
+          $target = "${{ steps.meta.outputs.bundle_name }}"
+          if ($bundlePath -and (Test-Path $bundlePath)) {
+            Copy-Item -Path $bundlePath -Destination $target -Force
+            "has_bundle=true" >> $env:GITHUB_OUTPUT
+            Write-Host "已生成溯源证明文件: $target"
+          } else {
+            Write-Host "::warning::未找到 Sigstore 溯源证明文件 (bundle-path='$bundlePath')，将跳过证明文件分发。"
+            "has_bundle=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: 上传产物到 Cloudflare R2
+        if: steps.ver.outputs.release == 'true'
+        id: r2
+        shell: pwsh
+        env:
+          # 仅在本步骤注入 R2 凭证，与 npm ci / go test / 第三方步骤完全隔离
+          R2_ENDPOINT: ${{ secrets.R2_ENDPOINT }}
+          R2_ACCOUNT_ID: ${{ secrets.R2_ACCOUNT_ID }}
+          R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
+          R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
+        run: |
+          $endpoint = if ($env:R2_ENDPOINT) { $env:R2_ENDPOINT.Trim() } else { "" }
+          if ([string]::IsNullOrWhiteSpace($endpoint) -and -not [string]::IsNullOrWhiteSpace($env:R2_ACCOUNT_ID)) {
+            $endpoint = "https://$($env:R2_ACCOUNT_ID.Trim()).r2.cloudflarestorage.com"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:R2_ACCESS_KEY_ID) -or
+              [string]::IsNullOrWhiteSpace($env:R2_SECRET_ACCESS_KEY) -or
+              [string]::IsNullOrWhiteSpace($endpoint)) {
+            Write-Host "::warning::未配置 R2 凭证或 Endpoint，已跳过 Cloudflare R2 上传。"
+            "direct_url=" >> $env:GITHUB_OUTPUT
+            "attestation_url=" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $env:AWS_ACCESS_KEY_ID = $env:R2_ACCESS_KEY_ID
+          $env:AWS_SECRET_ACCESS_KEY = $env:R2_SECRET_ACCESS_KEY
+          $env:AWS_DEFAULT_REGION = "auto"
+          $env:AWS_EC2_METADATA_DISABLED = "true"
+
+          $bucket = $env:R2_BUCKET
+          $publicBase = $env:R2_PUBLIC_BASE.TrimEnd('/')
+          $exe = "${{ steps.meta.outputs.exe_name }}"
+          $bundle = "${{ steps.meta.outputs.bundle_name }}"
+
+          aws s3 cp $exe "s3://$bucket/$exe" `
+            --endpoint-url $endpoint `
+            --content-type "application/vnd.microsoft.portable-executable" `
+            --cache-control "public, max-age=31536000, immutable" `
+            --no-progress
+          if ($LASTEXITCODE -ne 0) {
+            throw "上传 $exe 到 R2 失败 (exit code: $LASTEXITCODE)"
+          }
+          $directUrl = "$publicBase/$exe"
+
+          $attestationUrl = ""
+          if (Test-Path $bundle) {
+            aws s3 cp $bundle "s3://$bucket/$bundle" `
+              --endpoint-url $endpoint `
+              --content-type "application/json" `
+              --cache-control "public, max-age=31536000, immutable" `
+              --no-progress
+            if ($LASTEXITCODE -ne 0) {
+              throw "上传 $bundle 到 R2 失败 (exit code: $LASTEXITCODE)"
+            }
+            $attestationUrl = "$publicBase/$bundle"
+          }
+
+          "direct_url=$directUrl" >> $env:GITHUB_OUTPUT
+          "attestation_url=$attestationUrl" >> $env:GITHUB_OUTPUT
+          Write-Host "R2 上传完成: direct_url=$directUrl / attestation_url=$attestationUrl"
+
       - name: 登记新版本到更新服务
         if: steps.ver.outputs.release == 'true' && env.APP_KEY != ''
         env:
           APP_KEY: ${{ secrets.APP_KEY }}
+          CHANGELOG_NOTES: ${{ steps.notes.outputs.notes }}
         shell: pwsh
         run: |
-          $payload = @{
-            version = "${{ steps.ver.outputs.version }}"
-            build = ${{ github.run_number }}
-            download_url = "https://github.com/mmlhl/skylogin/releases/latest"
-            changelog = "${{ steps.notes.outputs.notes }}"
-            force = $false
+          $ver = '${{ steps.ver.outputs.version }}'
+          $notes = $env:CHANGELOG_NOTES
+          $body = @{
+            version         = $ver
+            build           = [int]'${{ github.run_number }}'
+            download_url    = 'https://github.com/${{ github.repository }}/releases/latest'
+            direct_url      = '${{ steps.r2.outputs.direct_url }}'
+            sha256          = '${{ steps.meta.outputs.sha256 }}'
+            size            = [int64]'${{ steps.meta.outputs.size }}'
+            attestation_url = '${{ steps.r2.outputs.attestation_url }}'
+            commit_sha      = '${{ github.sha }}'
+            run_url         = 'https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}'
+            changelog       = $notes
+            force           = $false
           } | ConvertTo-Json -Compress
+          $apiBase = $env:UPDATE_API.TrimEnd('/')
           try {
-            Invoke-RestMethod -Uri "${{ env.UPDATE_API }}/admin/version" -Method Post -ContentType "application/json; charset=utf-8" -Headers @{ "X-App-Key" = $env:APP_KEY } -Body $payload
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            Invoke-RestMethod -Uri "$apiBase/admin/version" -Method Post -ContentType "application/json; charset=utf-8" -Headers @{ "X-App-Key" = $env:APP_KEY } -Body $bytes
             Write-Host "已登记版本"
           } catch { Write-Warning ("登记失败: " + $_.Exception.Message) }
 
@@ -155,16 +269,23 @@ jobs:
         with:
           tag_name: v${{ steps.ver.outputs.version }}
           name: v${{ steps.ver.outputs.version }}
-          # 只放 exe；源码压缩包 GitHub 会自动附在 Release 上
-          files: skylogin-v${{ steps.ver.outputs.version }}.exe
+          # 附带 exe 与 Sigstore 溯源证明（如有）；源码压缩包 GitHub 会自动附在 Release 上
+          files: |
+            ${{ steps.meta.outputs.exe_name }}
+            ${{ steps.meta.outputs.bundle_name }}
+          fail_on_unmatched_files: false
           draft: false
           prerelease: false
-          # 结构：本次更新置顶，使用说明收在后面
+          # 结构：本次更新置顶，校验与使用说明收在后面
           body: |
             ## 光遇账号登录器 v${{ steps.ver.outputs.version }}
 
             ### 本次更新
             ${{ steps.notes.outputs.full }}
+
+            ### 校验与构建溯源
+            - **SHA-256**：`${{ steps.meta.outputs.sha256 }}`
+            - **构建溯源**：本版本附带 GitHub 官方构建溯源证明（`skylogin-v${{ steps.ver.outputs.version }}.exe.sigstore.json`），可通过 GitHub CLI 验证构建来源：`gh attestation verify skylogin-v${{ steps.ver.outputs.version }}.exe -R ${{ github.repository }}`
 
             ### 使用说明
 

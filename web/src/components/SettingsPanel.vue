@@ -16,15 +16,21 @@
  *   /api/settings { closeLauncher / mirrorDir }
  *   /api/open-logs、/api/cleanup
  */
-import { computed, h, ref, watch } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { X, Check } from "lucide-vue-next";
-import { useDialog, useMessage } from "naive-ui";
-import { api } from "../api/client";
+import { NTag, useDialog, useMessage } from "naive-ui";
+import {
+  api,
+  type ProvenanceInfo,
+  type ProvenanceResult,
+  type ReleaseLatest,
+} from "../api/client";
 import { refresh, state } from "../composables/useAppState";
 import { SHELLS, activeShell } from "../shellkit/appearance";
 import type { LauncherStore } from "../shellkit/contract";
 import PromptDialog from "./PromptDialog.vue";
 import UserAgreementModal from "./UserAgreementModal.vue";
+import UpdateModal from "./UpdateModal.vue";
 
 const props = defineProps<{ show: boolean; store?: LauncherStore }>();
 const emit = defineEmits<{ (e: "update:show", v: boolean): void }>();
@@ -145,6 +151,8 @@ async function togglePinPCores(v: boolean) {
 /* ---- 网盘与关于 ---- */
 const checking = ref(false);
 const checkResult = ref<null | { hasUpdate: boolean; error?: string }>(null);
+const showUpdateModal = ref(false);
+const updateLatest = ref<ReleaseLatest | null>(null);
 
 async function checkUpdate() {
   checking.value = true;
@@ -152,39 +160,14 @@ async function checkUpdate() {
   try {
     const r = await api.releaseCheck();
     if (r.ok === false) {
-      checkResult.value = { hasUpdate: false, error: r.message || "检查失败" };
+      const err = r.message || "检查失败";
+      checkResult.value = { hasUpdate: false, error: err };
+      message.error(err);
       return;
     }
-    const latest = (r as { latest?: { version?: string; changelog?: string; force?: boolean; download_url?: string } }).latest;
-    if (r.hasUpdate && latest) {
-      // 结果用弹窗展示：更新公告 + 两个下载按钮
-      dialog[latest.force ? "error" : "info"]({
-        title: `发现新版本 v${latest.version}${latest.force ? "（必须更新）" : ""}`,
-        content: () =>
-          h("div", [
-            h("p", { style: "margin:6px 0 2px;white-space:pre-wrap" }, latest.changelog || "暂无更新说明"),
-            h("div", { style: "margin-top:10px;display:flex;gap:8px" }, [
-              h(
-                "button",
-                {
-                  onClick: () => openChannel(latest.download_url || state.settings.release.github),
-                  style: "padding:6px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:transparent;color:inherit;cursor:pointer",
-                },
-                "GitHub 下载",
-              ),
-              h(
-                "button",
-                {
-                  onClick: () => openChannel(state.settings.release.pan),
-                  style: "padding:6px 14px;border-radius:8px;border:0;background:#d8b47c;color:#161619;cursor:pointer",
-                },
-                "123 网盘",
-              ),
-            ]),
-          ]),
-        closable: !latest.force,
-        maskClosable: !latest.force,
-      });
+    if (r.hasUpdate && r.latest) {
+      updateLatest.value = r.latest;
+      showUpdateModal.value = true;
     } else {
       message.success("已是最新版本");
     }
@@ -192,6 +175,50 @@ async function checkUpdate() {
     checking.value = false;
   }
 }
+
+const provenanceInfo = ref<ProvenanceInfo | null>(null);
+const refreshingProvenance = ref(false);
+
+const PROVENANCE_BADGES: Record<
+  ProvenanceResult["status"],
+  { type: "success" | "default" | "info" | "warning" | "error"; label: string }
+> = {
+  verified: { type: "success", label: "官方构建已校验" },
+  dev: { type: "default", label: "本地开发构建" },
+  disabled: { type: "info", label: "社区自定义构建" },
+  unverified: { type: "warning", label: "暂未校验" },
+  mismatch: { type: "error", label: "校验未通过（仅提示）" },
+};
+
+const provenanceBadge = computed(() => {
+  const st = provenanceInfo.value?.provenance?.status;
+  if (!st) return null;
+  return PROVENANCE_BADGES[st] ?? { type: "default" as const, label: st };
+});
+
+async function loadProvenance(refreshFlag: boolean) {
+  if (refreshingProvenance.value) return;
+  if (refreshFlag) refreshingProvenance.value = true;
+  try {
+    const r = await api.releaseProvenance(refreshFlag);
+    if (r.ok && r.provenance) {
+      provenanceInfo.value = r;
+      if (refreshFlag) {
+        message.success("已完成构建溯源校验");
+      }
+    } else if (refreshFlag) {
+      message.warning(r.message || "暂无法获取构建溯源信息");
+    }
+  } catch {
+    /* 预览或离线模式下静默忽略 */
+  } finally {
+    refreshingProvenance.value = false;
+  }
+}
+
+onMounted(() => {
+  void loadProvenance(false);
+});
 
 function openChannel(url: string) {
   void api.openExternal(url);
@@ -455,6 +482,47 @@ async function doImport() {
             <button class="btn sm" :disabled="checking" @click="checkUpdate">{{ checking ? "检查中…" : "检查更新" }}</button>
           </span>
         </div>
+        <div class="row prov-row">
+          <span class="key">正版与构建溯源</span>
+          <div class="val prov-val">
+            <template v-if="provenanceInfo?.provenance && provenanceBadge">
+              <div class="prov-top">
+                <n-tag :type="provenanceBadge.type" size="small" :bordered="false">
+                  {{ provenanceBadge.label }}
+                </n-tag>
+                <span class="prov-summary">{{ provenanceInfo.provenance.summary }}</span>
+              </div>
+              <div class="prov-meta">
+                <span v-if="provenanceInfo.provenance.commit_sha" class="mono">
+                  {{ provenanceInfo.provenance.commit_sha.slice(0, 7) }}
+                </span>
+                <button
+                  v-if="provenanceInfo.provenance.run_url"
+                  type="button"
+                  class="prov-link"
+                  @click="openChannel(provenanceInfo.provenance.run_url)"
+                >
+                  查看构建溯源
+                </button>
+                <span class="dim">
+                  {{
+                    provenanceInfo.isManaged
+                      ? "已托管至数据目录（快捷方式升级后无需重建）"
+                      : "当前从外部路径运行"
+                  }}
+                </span>
+              </div>
+            </template>
+            <span v-else class="dim">暂未获取构建溯源信息</span>
+          </div>
+          <button
+            class="act"
+            :disabled="refreshingProvenance"
+            @click="loadProvenance(true)"
+          >
+            {{ refreshingProvenance ? "校验中…" : "重新校验" }}
+          </button>
+        </div>
         <div class="row">
           <span class="key">源码</span>
           <span class="val">
@@ -556,6 +624,13 @@ async function doImport() {
 
       <PromptDialog ref="promptRef" />
       <UserAgreementModal :show="showAgreement" @close="showAgreement = false" />
+      <UpdateModal
+        v-model:show="showUpdateModal"
+        :latest="updateLatest"
+        :pan-url="state.settings.release.pan"
+        :github-url="state.settings.release.github"
+        :show-dismiss="false"
+      />
     </div>
   </div>
 </template>
@@ -864,5 +939,48 @@ async function doImport() {
   font-size: 11.5px;
   line-height: 1.7;
   color: var(--faint);
+}
+.prov-row {
+  align-items: flex-start;
+  padding: 9px 0;
+}
+.prov-row .key {
+  padding-top: 3px;
+}
+.prov-val {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+.prov-top {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.prov-summary {
+  font-size: 12.5px;
+  color: var(--tx);
+}
+.prov-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.5;
+}
+.prov-link {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--acc);
+  font-family: inherit;
+  font-size: 11.5px;
+  text-decoration: underline;
+  cursor: pointer;
+}
+.prov-link:hover {
+  filter: brightness(1.1);
 }
 </style>

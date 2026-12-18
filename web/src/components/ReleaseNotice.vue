@@ -13,25 +13,17 @@
 import { onMounted, ref } from "vue";
 import { useDialog } from "naive-ui";
 import { h } from "vue";
-import { api } from "../api/client";
+import { api, type ReleaseLatest } from "../api/client";
 import { state } from "../composables/useAppState";
+import UpdateModal from "./UpdateModal.vue";
 
 const dialog = useDialog();
 
-interface Latest {
-  version: string;
-  build: number;
-  download_url: string;
-  changelog: string;
-  force: boolean;
-}
+const showUpdateModal = ref(false);
+const pendingLatest = ref<ReleaseLatest | null>(null);
 
 function annSeenValue() {
   return state.settings.releaseAnnSeen;
-}
-
-function openChannel(url: string) {
-  void api.openExternal(url);
 }
 
 function changelogLines(list: string[]) {
@@ -39,46 +31,21 @@ function changelogLines(list: string[]) {
 }
 
 /** 有更新时的弹窗。force = 必须更新：不给「不再提示」、点遮罩不关。 */
-function showUpdate(latest: Latest) {
-  const buttons = [
-    h(
-      "button",
-      {
-        onClick: () => openChannel(latest.download_url || ""),
-        style: "margin-right:8px;padding:6px 14px;border-radius:8px;border:1px solid rgba(255,255,255,.2);background:transparent;color:inherit;cursor:pointer",
-      },
-      "GitHub 下载",
-    ),
-    h(
-      "button",
-      {
-        onClick: () => openChannel("https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX"),
-        style: "padding:6px 14px;border-radius:8px;border:0;background:#d8b47c;color:#161619;cursor:pointer",
-      },
-      "123 网盘",
-    ),
-  ];
-  dialog[latest.force ? "error" : "info"]({
-    title: `发现新版本 v${latest.version}`,
-    content: () =>
-      h("div", [
-        h("p", { style: "margin:6px 0 2px" }, latest.changelog || "暂无更新说明"),
-        h("div", { style: "margin-top:10px" }, buttons),
-      ]),
-    positiveText: latest.force ? "知道了，去更新" : "知道了",
-    // 非强制更新时给「本版本不再提示」：记住已忽略的构建号，之后不再自动弹
-    negativeText: latest.force ? undefined : "本版本不再提示",
-    onNegativeClick: () => {
-      // 存后端：localStorage 按"协议+端口"隔离，端口随机等于每次都清空
-      void api.releaseState(annSeenValue(), latest.build, latest.build);
-    },
-    closable: !latest.force,
-    maskClosable: !latest.force,
-  });
+function showUpdate(latest: ReleaseLatest) {
+  pendingLatest.value = latest;
+  showUpdateModal.value = true;
+}
+
+function onDismissUpdate() {
+  const latest = pendingLatest.value;
+  if (!latest) return;
+  // 存后端：localStorage 按"协议+端口"隔离，端口随机等于每次都清空
+  state.settings.updateDismissed = latest.build;
+  void api.releaseState(annSeenValue(), latest.build, latest.build);
 }
 
 /** 更新完成弹窗：只弹一次（记录已展示的构建号，之后自动不再弹）。 */
-function showUpdatedOnce(latest: Latest) {
+function showUpdatedOnce(latest: ReleaseLatest) {
   dialog.info({
     title: `已更新到 v${latest.version}`,
     content: () =>
@@ -181,7 +148,7 @@ async function autoCheck() {
     if (r.ok === false) return;
     const build = Number((r as { build?: number }).build ?? 0);
     if (build <= 0) return; // 本地开发版不参与
-    const latest = (r as { latest?: Latest }).latest;
+    const latest = r.latest;
     if (!latest) return;
     const dismissed = state.settings.updateDismissed;
     const pending = state.settings.updatePending;
@@ -241,4 +208,13 @@ onMounted(() => {
 });
 </script>
 
-<template></template>
+<template>
+  <UpdateModal
+    v-model:show="showUpdateModal"
+    :latest="pendingLatest"
+    :pan-url="state.settings.release.pan"
+    :github-url="state.settings.release.github"
+    :show-dismiss="true"
+    @dismiss="onDismissUpdate"
+  />
+</template>

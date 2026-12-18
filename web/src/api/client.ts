@@ -25,6 +25,66 @@ export type LaunchResult = ApiResult<{
   totalCount?: number;
 }>;
 
+/** 云端最新发行版元数据（对应 /api/release/check 返回中的 latest） */
+export interface ReleaseLatest {
+  version: string;
+  build: number;
+  download_url: string;
+  direct_url?: string;
+  sha256?: string;
+  size?: number;
+  attestation_url?: string;
+  commit_sha?: string;
+  run_url?: string;
+  changelog: string;
+  force: boolean;
+  published_at: string;
+}
+
+/** Sigstore 官方构建溯源校验结果 */
+export interface ProvenanceResult {
+  status: "verified" | "disabled" | "dev" | "unverified" | "mismatch";
+  summary: string;
+  detail?: string;
+  sha256?: string;
+  repo?: string;
+  workflow?: string;
+  commit_sha?: string;
+  run_url?: string;
+  version?: string;
+  build?: number;
+  verified_at?: string;
+  from_cache?: boolean;
+}
+
+/** 当前运行程序的正版与构建溯源信息（对应 /api/release/provenance） */
+export interface ProvenanceInfo {
+  ok: boolean;
+  message?: string;
+  provenance: ProvenanceResult;
+  provenanceEnabled: boolean;
+  trustedRepo: string;
+  managedPath: string;
+  isManaged: boolean;
+  wasOfficialOrigin: boolean;
+}
+
+/** 应用内更新下载与校验状态（对应 /api/release/download(/status)） */
+export interface ReleaseDownloadState {
+  status: "idle" | "downloading" | "verifying" | "ready" | "applying" | "error" | "cancelled";
+  version?: string;
+  build?: number;
+  downloaded: number;
+  total: number;
+  percent: number;
+  speed_bps: number;
+  sha256?: string;
+  provenance?: ProvenanceResult;
+  requires_confirm: boolean;
+  warning?: string;
+  error?: string;
+}
+
 /** 通用请求：自动带 JSON 头、自动解析、失败抛错 */
 async function request<T = ApiResult>(
   path: string,
@@ -163,7 +223,56 @@ export const api = {
     }),
 
   /** 检查更新（构建号由后端注入，本地开发版为 0） */
-  releaseCheck: () => request("/api/release/check", { method: "POST" }),
+  releaseCheck: () =>
+    request<
+      ApiResult & {
+        build?: number;
+        hasUpdate?: boolean;
+        latest?: ReleaseLatest;
+      }
+    >("/api/release/check", { method: "POST" }),
+
+  /** 查询当前运行程序（及可选刷新）的 Sigstore 构建溯源信息 */
+  releaseProvenance: (refresh = false) =>
+    request<ProvenanceInfo>(
+      `/api/release/provenance?refresh=${refresh ? "1" : "0"}`,
+    ),
+
+  /** 开始应用内下载更新包 */
+  releaseStartDownload: (latest?: Partial<ReleaseLatest>) =>
+    request<{
+      ok: boolean;
+      state: ReleaseDownloadState;
+      error?: string;
+      message?: string;
+    }>("/api/release/download", {
+      method: "POST",
+      body: JSON.stringify(latest || {}),
+    }),
+
+  /** 轮询应用内更新下载与校验进度 */
+  releaseDownloadStatus: () =>
+    request<{
+      ok: boolean;
+      state: ReleaseDownloadState;
+      message?: string;
+    }>("/api/release/download/status"),
+
+  /** 取消正在进行的应用内更新下载 */
+  releaseCancelDownload: () =>
+    request<{ ok: boolean; message?: string }>("/api/release/download/cancel", {
+      method: "POST",
+    }),
+
+  /** 执行替换并重启应用完成更新 */
+  releaseApplyUpdate: (forceUnverified = false) =>
+    request<{ ok: boolean; error?: string; message?: string }>(
+      "/api/release/apply",
+      {
+        method: "POST",
+        body: JSON.stringify({ forceUnverified }),
+      },
+    ),
 
   /** 游戏版本：立刻重新比对一次（提示条上的「重新检查」） */
   gameUpdateCheck: () =>

@@ -14,6 +14,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"skylogin/internal/netdns"
@@ -30,6 +32,14 @@ const (
 	PanURL = "https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX"
 )
 
+var (
+	// apiBase 默认指向 APIBase，测试时可通过包内变量替换。
+	apiBase = APIBase
+
+	// allowDownloadURLFn 允许测试替换安装包直链校验逻辑。
+	allowDownloadURLFn = defaultAllowDownloadURL
+)
+
 // DownloadLinks 关于页 / 更新提示里的下载渠道（顺序即展示顺序）。
 func DownloadLinks() []struct{ Name, URL string } {
 	return []struct{ Name, URL string }{
@@ -38,26 +48,76 @@ func DownloadLinks() []struct{ Name, URL string } {
 	}
 }
 
-// AllowExternal 判断一个 URL 是否允许由登录器打开（下载渠道白名单）。
-func AllowExternal(url string) bool {
+// AllowExternal 判断一个 URL 是否允许由登录器打开（下载渠道与构建溯源白名单）。
+func AllowExternal(rawURL string) bool {
 	for _, allowed := range []string{GitHubURL, "https://github.com/mmlhl/skylogin/releases", PanURL} {
-		if url == allowed || (len(url) > len(allowed) && url[:len(allowed)] == allowed) {
+		if rawURL == allowed || (len(rawURL) > len(allowed) && rawURL[:len(allowed)] == allowed) {
+			return true
+		}
+	}
+	if base := strings.TrimRight(strings.TrimSpace(DownloadBase), "/"); base != "" {
+		if matchURLPrefix(rawURL, base) {
+			return true
+		}
+	}
+	if repoURL := TrustedRepoURL(); repoURL != "" {
+		if matchURLPrefix(rawURL, repoURL+"/actions/runs") {
 			return true
 		}
 	}
 	return false
 }
 
+// AllowDownloadURL 判断一个 URL 是否允许用于应用内安装包下载。
+// 仅允许 HTTPS 协议，且前缀匹配 DownloadBase 或官方仓库的 releases 路径。
+func AllowDownloadURL(rawURL string) bool {
+	return allowDownloadURLFn(rawURL)
+}
+
+func defaultAllowDownloadURL(rawURL string) bool {
+	trimmed := strings.TrimSpace(rawURL)
+	if !strings.HasPrefix(trimmed, "https://") {
+		return false
+	}
+	parsed, err := url.Parse(trimmed)
+	if err != nil || parsed.Scheme != "https" || parsed.Host == "" || parsed.User != nil {
+		return false
+	}
+	if base := strings.TrimRight(strings.TrimSpace(DownloadBase), "/"); base != "" {
+		if baseParsed, err := url.Parse(base); err == nil && strings.EqualFold(parsed.Host, baseParsed.Host) {
+			if matchURLPrefix(trimmed, base) {
+				return true
+			}
+		}
+	}
+	if repoURL := TrustedRepoURL(); repoURL != "" {
+		if strings.EqualFold(parsed.Host, "github.com") && strings.HasPrefix(trimmed, repoURL+"/releases/") {
+			return true
+		}
+	}
+	return false
+}
+
+func matchURLPrefix(rawURL, prefix string) bool {
+	return rawURL == prefix || strings.HasPrefix(rawURL, prefix+"/")
+}
+
 // ── 版本检查 ─────────────────────────────────────────────────────
 
 // Latest 是云端登记的最新版本信息。
 type Latest struct {
-	Version     string `json:"version"`
-	Build       int    `json:"build"`
-	DownloadURL string `json:"download_url"`
-	Changelog   string `json:"changelog"`
-	Force       bool   `json:"force"`
-	PublishedAt string `json:"published_at"`
+	Version        string `json:"version"`
+	Build          int    `json:"build"`
+	DownloadURL    string `json:"download_url"`
+	DirectURL      string `json:"direct_url,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	Size           int64  `json:"size,omitempty"`
+	AttestationURL string `json:"attestation_url,omitempty"`
+	CommitSHA      string `json:"commit_sha,omitempty"`
+	RunURL         string `json:"run_url,omitempty"`
+	Changelog      string `json:"changelog"`
+	Force          bool   `json:"force"`
+	PublishedAt    string `json:"published_at"`
 }
 
 // CheckUpdate 用本地构建号查询云端最新版本。
@@ -67,13 +127,41 @@ func CheckUpdate(build int) (*Latest, bool, error) {
 		HasUpdate bool    `json:"has_update"`
 		Latest    *Latest `json:"latest"`
 	}
-	if err := getJSON(APIBase+"/version/check?build="+fmtInt(build), &res, 0); err != nil {
+	if err := getJSON(apiBase+"/version/check?build="+fmtInt(build), &res, 0); err != nil {
 		return nil, false, err
 	}
 	if res.Latest == nil {
 		return nil, false, nil
 	}
 	return res.Latest, res.HasUpdate, nil
+}
+
+// LookupBySHA256 根据二进制文件的 SHA-256 摘要向云端查询对应的官方发布记录。
+func LookupBySHA256(sha256Hex string) (*Latest, bool, error) {
+	norm := strings.ToLower(strings.TrimSpace(sha256Hex))
+	if norm == "" {
+		return nil, false, errors.New("sha256 不能为空")
+	}
+	return lookupVerify(apiBase + "/version/verify?sha256=" + url.QueryEscape(norm))
+}
+
+// LookupByBuild 根据构建号向云端查询对应的官方发布记录。
+func LookupByBuild(build int) (*Latest, bool, error) {
+	return lookupVerify(apiBase + "/version/verify?build=" + fmtInt(build))
+}
+
+func lookupVerify(endpoint string) (*Latest, bool, error) {
+	var res struct {
+		Found  bool    `json:"found"`
+		Record *Latest `json:"record"`
+	}
+	if err := getJSON(endpoint, &res, 0); err != nil {
+		return nil, false, err
+	}
+	if !res.Found || res.Record == nil {
+		return nil, false, nil
+	}
+	return res.Record, true, nil
 }
 
 // ── 公告 ─────────────────────────────────────────────────────────

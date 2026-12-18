@@ -88,6 +88,16 @@ type Hooks struct {
 	GetBuild func() int
 	// SetReleaseState 记录公告已读序号与被忽略的更新构建号。
 	SetReleaseState func(annSeen, dismissedBuild, pendingBuild int) error
+	// GetProvenance 查询当前可执行文件的官方正版构建溯源状态。
+	GetProvenance func(refresh bool) map[string]any
+	// StartReleaseDownload 启动应用内更新包的后台下载与校验。
+	StartReleaseDownload func(req release.Latest) (release.DownloadState, error)
+	// GetReleaseDownloadStatus 查询应用内更新下载任务的进度与状态。
+	GetReleaseDownloadStatus func() release.DownloadState
+	// CancelReleaseDownload 取消正在进行的应用内更新下载。
+	CancelReleaseDownload func()
+	// ApplyReleaseUpdate 执行已暂存更新包的原子替换并重启应用。
+	ApplyReleaseUpdate func(forceUnverified bool) error
 	// OpenURL 用系统浏览器打开下载渠道链接（白名单在 release 包里）。
 	OpenURL func(url string) error
 	// Duplicate 创建一条账号的副本（同 PlayerID 的第二条本地记录，键 xxx-2）。
@@ -1186,6 +1196,94 @@ func (s *Server) Handler() http.Handler {
 				writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 				return
 			}
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/release/provenance", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.GetProvenance == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "构建溯源校验不可用"})
+			return
+		}
+		q := strings.TrimSpace(r.URL.Query().Get("refresh"))
+		refresh := q == "1" || strings.EqualFold(q, "true")
+		if !refresh && r.Method == http.MethodPost {
+			var body struct {
+				Refresh bool `json:"refresh"`
+			}
+			_ = json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body)
+			refresh = body.Refresh
+		}
+		info := s.hooks.GetProvenance(refresh)
+		out := make(map[string]any, len(info)+1)
+		for k, v := range info {
+			out[k] = v
+		}
+		out["ok"] = true
+		writeJSON(w, out)
+	})
+
+	mux.HandleFunc("/api/release/download", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST 请求"})
+			return
+		}
+		if s.hooks.StartReleaseDownload == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "应用内更新下载不可用"})
+			return
+		}
+		var req release.Latest
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
+			return
+		}
+		st, err := s.hooks.StartReleaseDownload(req)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error(), "state": st})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "state": st})
+	})
+
+	mux.HandleFunc("/api/release/download/status", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.GetReleaseDownloadStatus == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "应用内更新状态查询不可用"})
+			return
+		}
+		st := s.hooks.GetReleaseDownloadStatus()
+		writeJSON(w, map[string]any{"ok": true, "state": st})
+	})
+
+	mux.HandleFunc("/api/release/download/cancel", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST 请求"})
+			return
+		}
+		if s.hooks.CancelReleaseDownload != nil {
+			s.hooks.CancelReleaseDownload()
+		}
+		writeJSON(w, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("/api/release/apply", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST 请求"})
+			return
+		}
+		if s.hooks.ApplyReleaseUpdate == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "应用内更新安装不可用"})
+			return
+		}
+		var body struct {
+			ForceUnverified bool `json:"forceUnverified"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
+			return
+		}
+		if err := s.hooks.ApplyReleaseUpdate(body.ForceUnverified); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
 		}
 		writeJSON(w, map[string]any{"ok": true})
 	})

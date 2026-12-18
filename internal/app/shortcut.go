@@ -17,9 +17,19 @@ import (
 
 var (
 	shortcutDesktopDirFn = win.DesktopDir
-	shortcutExeFn        = os.Executable
+	shortcutExeFn        = shortcutTargetExe
 	shortcutCreateFn     = win.CreateShortcut
 )
+
+// shortcutTargetExe 返回创建桌面快捷方式时使用的可执行文件路径。
+// 若数据目录中已安装托管版本，优先指向托管路径，保证后续更新后快捷方式持续有效。
+func shortcutTargetExe() (string, error) {
+	managed := managedExePath()
+	if st, err := os.Stat(managed); err == nil && !st.IsDir() {
+		return managed, nil
+	}
+	return os.Executable()
+}
 
 var (
 	pendingShortcutMu      sync.Mutex
