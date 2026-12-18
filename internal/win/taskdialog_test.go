@@ -133,6 +133,39 @@ func TestBuildTaskDialogPayload_PackedLayout(t *testing.T) {
 	}
 }
 
+func TestBuildTaskDialogPayload_VerificationCheckbox(t *testing.T) {
+	wantText := "记住我的选择（后续可在「设置 -> 外观与启动」中修改或重置）"
+	payload, err := buildTaskDialogPayload(TaskDialogOptions{
+		Title:               "版本冲突",
+		VerificationText:    wantText,
+		VerificationChecked: true,
+		UseCmdLinks:         true,
+		AllowCancel:         true,
+		Buttons: []TaskDialogButton{
+			{ID: 101, Text: "替换"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildTaskDialogPayload 返回错误: %v", err)
+	}
+	defer runtime.KeepAlive(payload)
+
+	cfg := payload.config[:]
+	wantFlags := uint32(tdfAllowDialogCancellation | tdfUseCommandLinks | tdfVerificationFlagChecked)
+	if got := binary.LittleEndian.Uint32(cfg[20:24]); got != wantFlags {
+		t.Errorf("offset 20 (dwFlags) = 0x%x, want 0x%x", got, wantFlags)
+	}
+
+	strByPtr := ptrStringMap(payload.keepAlive)
+	verifyPtr := uintptr(binary.LittleEndian.Uint64(cfg[92:100]))
+	if verifyPtr == 0 {
+		t.Fatalf("offset 92 (pszVerificationText) 不应为 0")
+	}
+	if got := strByPtr[verifyPtr]; got != wantText {
+		t.Errorf("offset 92 (pszVerificationText) = %q, want %q", got, wantText)
+	}
+}
+
 func TestBuildTaskDialogPayload_EmptyButtonsFallbackOK(t *testing.T) {
 	payload, err := buildTaskDialogPayload(TaskDialogOptions{
 		Title:       "仅提示",

@@ -90,6 +90,8 @@ type Hooks struct {
 	SetReleaseState func(annSeen, dismissedBuild, pendingBuild int) error
 	// GetProvenance 查询当前可执行文件的官方正版构建溯源状态。
 	GetProvenance func(refresh bool) map[string]any
+	// UpdateInstallMode 更新运行模式偏好（托管/绿色）或重置冲突记住动作。
+	UpdateInstallMode func(mode string, resetRemembered bool, migrateNow bool) (map[string]any, error)
 	// StartReleaseDownload 启动应用内更新包的后台下载与校验。
 	StartReleaseDownload func(req release.Latest) (release.DownloadState, error)
 	// GetReleaseDownloadStatus 查询应用内更新下载任务的进度与状态。
@@ -1244,6 +1246,37 @@ func (s *Server) Handler() http.Handler {
 			refresh = body.Refresh
 		}
 		info := s.hooks.GetProvenance(refresh)
+		out := make(map[string]any, len(info)+1)
+		for k, v := range info {
+			out[k] = v
+		}
+		out["ok"] = true
+		writeJSON(w, out)
+	})
+
+	mux.HandleFunc("/api/release/install-mode", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST 请求"})
+			return
+		}
+		if s.hooks.UpdateInstallMode == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "运行模式设置不可用"})
+			return
+		}
+		var body struct {
+			Mode            string `json:"mode"`
+			ResetRemembered bool   `json:"resetRemembered"`
+			MigrateNow      bool   `json:"migrateNow"`
+		}
+		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
+			return
+		}
+		info, err := s.hooks.UpdateInstallMode(body.Mode, body.ResetRemembered, body.MigrateNow)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
 		out := make(map[string]any, len(info)+1)
 		for k, v := range info {
 			out[k] = v

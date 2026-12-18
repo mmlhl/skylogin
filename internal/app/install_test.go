@@ -69,22 +69,59 @@ func TestSameFilePath(t *testing.T) {
 
 func TestShortcutTargetExe(t *testing.T) {
 	setupInstallTempDir(t)
+	oldBuild := Build
+	defer func() { Build = oldBuild }()
 
 	curExe, err := os.Executable()
 	if err != nil {
 		t.Fatalf("os.Executable() 失败: %v", err)
 	}
 
-	// 1. 数据目录尚未安装托管程序时，回退到当前可执行文件。
+	// 准备数据目录中的托管文件。
+	if err := os.MkdirAll(managedBinDir(), 0o755); err != nil {
+		t.Fatalf("创建 bin 目录失败: %v", err)
+	}
+	if err := os.WriteFile(managedExePath(), []byte("managed-exe"), 0o755); err != nil {
+		t.Fatalf("写入托管可执行文件失败: %v", err)
+	}
+
+	// 1. 本地自编译开发版（build=0）：即使 managedExePath() 已存在，也必须指向当前程序自身。
+	Build = "0"
 	got, err := shortcutTargetExe()
 	if err != nil {
 		t.Fatalf("shortcutTargetExe() 失败: %v", err)
 	}
 	if !sameFilePath(got, curExe) {
-		t.Fatalf("未安装托管版本时应返回 os.Executable()=%q，实际 %q", curExe, got)
+		t.Fatalf("build=0 时即使存在托管版本也应返回 curExe=%q，实际 %q", curExe, got)
 	}
 
-	// 2. 若 managedExePath 是目录而非文件，仍应回退到当前可执行文件。
+	// 2. 正式发布版 + 绿色运行模式（InstallModePortable）：即使存在托管文件也必须指向当前程序自身。
+	Build = "42"
+	if err := writeInstallPrefs(InstallPrefs{Mode: InstallModePortable}); err != nil {
+		t.Fatalf("写入 portable 偏好失败: %v", err)
+	}
+	got, err = shortcutTargetExe()
+	if err != nil {
+		t.Fatalf("shortcutTargetExe() 失败: %v", err)
+	}
+	if !sameFilePath(got, curExe) {
+		t.Fatalf("InstallModePortable 下应返回 curExe=%q，实际 %q", curExe, got)
+	}
+
+	// 3. 正式发布版 + 托管运行模式（InstallModeManaged）：存在托管文件时应返回 managedExePath()。
+	if err := writeInstallPrefs(InstallPrefs{Mode: InstallModeManaged}); err != nil {
+		t.Fatalf("写入 managed 偏好失败: %v", err)
+	}
+	got, err = shortcutTargetExe()
+	if err != nil {
+		t.Fatalf("shortcutTargetExe() 失败: %v", err)
+	}
+	if !sameFilePath(got, managedExePath()) {
+		t.Fatalf("InstallModeManaged 下存在托管版本时应返回 %q，实际 %q", managedExePath(), got)
+	}
+
+	// 4. 若 managedExePath 为目录或不存在，应回退到当前可执行文件。
+	_ = os.RemoveAll(managedExePath())
 	if err := os.MkdirAll(managedExePath(), 0o755); err != nil {
 		t.Fatalf("创建同名目录失败: %v", err)
 	}
@@ -95,21 +132,118 @@ func TestShortcutTargetExe(t *testing.T) {
 	if !sameFilePath(got, curExe) {
 		t.Fatalf("managedExePath 为目录时不应选用它，期望 %q，实际 %q", curExe, got)
 	}
-	_ = os.RemoveAll(managedExePath())
+}
 
-	// 3. 当托管程序文件存在时，优先返回 managedExePath()。
+func TestInstallPrefsRoundTrip(t *testing.T) {
+	setupInstallTempDir(t)
+
+	// 文件不存在时返回空结构体默认值。
+	empty := readInstallPrefs()
+	if empty != (InstallPrefs{}) {
+		t.Fatalf("无 prefs 文件时应返回空偏好，实际 %+v", empty)
+	}
+
+	want := InstallPrefs{
+		Mode:        InstallModeManaged,
+		OlderAction: ConflictActionLaunchManaged,
+		NewerAction: ConflictActionAutoReplace,
+	}
+	if err := writeInstallPrefs(want); err != nil {
+		t.Fatalf("writeInstallPrefs 失败: %v", err)
+	}
+	got := readInstallPrefs()
+	if got != want {
+		t.Fatalf("install_prefs.json 往返读写不一致:\ngot:  %+v\nwant: %+v", got, want)
+	}
+}
+
+func TestHasDifferentManagedVersion_PortableMode(t *testing.T) {
+	setupInstallTempDir(t)
+	oldBuild := Build
+	defer func() { Build = oldBuild }()
+	Build = "42"
+
 	if err := os.MkdirAll(managedBinDir(), 0o755); err != nil {
 		t.Fatalf("创建 bin 目录失败: %v", err)
 	}
-	if err := os.WriteFile(managedExePath(), []byte("managed-exe"), 0o755); err != nil {
-		t.Fatalf("写入托管可执行文件失败: %v", err)
+	if err := os.WriteFile(managedExePath(), []byte("different-managed-binary"), 0o755); err != nil {
+		t.Fatalf("写入测试托管 exe 失败: %v", err)
 	}
-	got, err = shortcutTargetExe()
+
+	// 托管模式下：外部测试二进制与假托管二进制哈希不同，应返回 true。
+	if err := writeInstallPrefs(InstallPrefs{Mode: InstallModeManaged}); err != nil {
+		t.Fatalf("写入 managed 偏好失败: %v", err)
+	}
+	if !HasDifferentManagedVersion(nil) {
+		t.Fatal("InstallModeManaged 下外部 exe 与托管文件不同应返回 true")
+	}
+
+	// 绿色模式下：绝不拦截正常激活，必须返回 false。
+	if err := writeInstallPrefs(InstallPrefs{Mode: InstallModePortable}); err != nil {
+		t.Fatalf("写入 portable 偏好失败: %v", err)
+	}
+	if HasDifferentManagedVersion(nil) {
+		t.Fatal("InstallModePortable 下 HasDifferentManagedVersion 必须返回 false")
+	}
+}
+
+func TestUpdateInstallMode(t *testing.T) {
+	setupInstallTempDir(t)
+	// 预设缓存避免测试过程中触发真实网络溯源验证。
+	provMu.Lock()
+	oldCached, oldChecked := cachedProv, cachedProvChecked
+	cachedProv = &release.ProvenanceResult{Status: release.ProvenanceDev, Summary: "测试构建"}
+	cachedProvChecked = true
+	provMu.Unlock()
+	defer func() {
+		provMu.Lock()
+		cachedProv, cachedProvChecked = oldCached, oldChecked
+		provMu.Unlock()
+	}()
+
+	if _, err := UpdateInstallMode("invalid", false, false); err == nil {
+		t.Fatal("传入非法 mode 时应返回错误")
+	}
+
+	if err := writeInstallPrefs(InstallPrefs{
+		Mode:        InstallModeManaged,
+		OlderAction: ConflictActionLaunchManaged,
+		NewerAction: ConflictActionAutoReplace,
+	}); err != nil {
+		t.Fatalf("写入初始偏好失败: %v", err)
+	}
+
+	// 仅重置记住的选择时应保留当前 Mode。
+	info, err := UpdateInstallMode(InstallModeAuto, true, false)
 	if err != nil {
-		t.Fatalf("shortcutTargetExe() 失败: %v", err)
+		t.Fatalf("UpdateInstallMode(resetRemembered) 失败: %v", err)
 	}
-	if !sameFilePath(got, managedExePath()) {
-		t.Fatalf("存在托管版本时应返回 %q，实际 %q", managedExePath(), got)
+	if info["installMode"] != InstallModeManaged {
+		t.Fatalf("resetRemembered 不应改变已有 installMode，got %v", info["installMode"])
+	}
+	if info["olderAction"] != "" || info["newerAction"] != "" {
+		t.Fatalf("resetRemembered 后动作应为空，got older=%v newer=%v", info["olderAction"], info["newerAction"])
+	}
+
+	// 切换到 portable 模式。
+	info, err = UpdateInstallMode(InstallModePortable, false, false)
+	if err != nil {
+		t.Fatalf("切换到 portable 失败: %v", err)
+	}
+	if info["installMode"] != InstallModePortable {
+		t.Fatalf("期望 installMode=portable，got %v", info["installMode"])
+	}
+
+	// 切回 managed 且 migrateNow=true：应把当前 exe 复制到 managedExePath 并写入 install.json。
+	info, err = UpdateInstallMode(InstallModeManaged, false, true)
+	if err != nil {
+		t.Fatalf("migrateNow 切换到 managed 失败: %v", err)
+	}
+	if info["installMode"] != InstallModeManaged {
+		t.Fatalf("期望 installMode=managed，got %v", info["installMode"])
+	}
+	if !fileExists(managedExePath()) || !fileExists(managedMetaPath()) {
+		t.Fatal("migrateNow=true 后应生成托管 exe 与 install.json")
 	}
 }
 

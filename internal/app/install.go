@@ -19,6 +19,26 @@ import (
 	"skylogin/internal/win"
 )
 
+// 运行模式与版本冲突处理偏好常量。
+const (
+	InstallModeAuto     = ""         // 尚未选择（首次外部启动时询问一次）
+	InstallModeManaged  = "managed"  // 托管到数据目录 <DataDir>\bin\skylogin.exe
+	InstallModePortable = "portable" // 纯绿色原地运行
+)
+
+const (
+	ConflictActionAsk           = ""               // 每次询问
+	ConflictActionLaunchManaged = "launch_managed" // 启动旧版时直接拉起数据目录最新版
+	ConflictActionAutoReplace   = "auto_replace"   // 启动更高且通过正版校验的新版时自动替换
+)
+
+// InstallPrefs 记录用户的运行方式偏好与版本冲突记住动作。
+type InstallPrefs struct {
+	Mode        string `json:"mode,omitempty"`
+	OlderAction string `json:"older_action,omitempty"`
+	NewerAction string `json:"newer_action,omitempty"`
+}
+
 // InstallMeta 记录数据目录中托管可执行文件的版本与官方正版构建溯源元数据。
 type InstallMeta struct {
 	Version           string `json:"version"`
@@ -56,6 +76,33 @@ func managedMetaPath() string {
 
 func managedBundlePath() string {
 	return filepath.Join(managedBinDir(), "skylogin.exe.sigstore.json")
+}
+
+func installPrefsPath() string {
+	return filepath.Join(dataDir(), "install_prefs.json")
+}
+
+func readInstallPrefs() InstallPrefs {
+	b, err := os.ReadFile(installPrefsPath())
+	if err != nil {
+		return InstallPrefs{}
+	}
+	var p InstallPrefs
+	if err := json.Unmarshal(b, &p); err != nil {
+		return InstallPrefs{}
+	}
+	return p
+}
+
+func writeInstallPrefs(p InstallPrefs) error {
+	if err := os.MkdirAll(dataDir(), 0o755); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeFileAtomic(installPrefsPath(), b)
 }
 
 // sameFilePath 比较两个文件路径是否指向同一位置（Windows 下忽略大小写并规范化绝对路径）。
@@ -183,11 +230,39 @@ func copyFileAtomic(src, dst string) error {
 	return nil
 }
 
+func moveFileAtomic(src, dst string) error {
+	if err := os.Rename(src, dst); err == nil {
+		return nil
+	}
+	// 跨盘符（例如便携版位于 D:\ 而暂存目录在 C:\）时 os.Rename 会失败，回退为原子复制后删除源文件。
+	if err := copyFileAtomic(src, dst); err != nil {
+		return err
+	}
+	_ = os.Remove(src)
+	return nil
+}
+
 func syncEnvFileIfPresent(srcExe string) {
 	srcEnv := filepath.Join(filepath.Dir(srcExe), EnvFileName)
 	dstEnv := filepath.Join(managedBinDir(), EnvFileName)
 	if fileExists(srcEnv) && !fileExists(dstEnv) {
 		_ = copyFileAtomic(srcEnv, dstEnv)
+	}
+}
+
+func cleanupStaleOldExe(exePath string) {
+	if strings.TrimSpace(exePath) == "" {
+		return
+	}
+	oldPath := exePath + ".old"
+	for attempt := 0; attempt < 5; attempt++ {
+		if !fileExists(oldPath) {
+			return
+		}
+		if err := os.Remove(oldPath); err == nil {
+			return
+		}
+		time.Sleep(300 * time.Millisecond)
 	}
 }
 
@@ -263,6 +338,9 @@ func HasDifferentManagedVersion(rawArgs []string) bool {
 	if buildNumber() <= 0 && os.Getenv("SKYLOGIN_FORCE_INSTALL") != "1" {
 		return false
 	}
+	if readInstallPrefs().Mode == InstallModePortable {
+		return false
+	}
 	curExe, err := os.Executable()
 	if err != nil {
 		return false
@@ -299,13 +377,92 @@ func requestRunningInstanceQuit() {
 	}
 }
 
-// EnsureManagedInstall 确保正式发布版从数据目录中的托管路径运行。
+func copyFirstManagedExe(curExe, curSHA, managed string) error {
+	if err := copyFileAtomic(curExe, managed); err != nil {
+		return err
+	}
+	syncEnvFileIfPresent(curExe)
+	wasOfficial := false
+	if sidecar := curExe + ".sigstore.json"; fileExists(sidecar) {
+		if b, readErr := os.ReadFile(sidecar); readErr == nil && len(b) > 0 {
+			if prov := release.VerifyBundleBytes(b, curSHA); prov.Status == release.ProvenanceVerified {
+				_ = writeFileAtomic(managedBundlePath(), b)
+				wasOfficial = true
+			}
+		}
+	}
+	_ = writeInstallMeta(InstallMeta{
+		Version:           Version,
+		Build:             buildNumber(),
+		BuildTime:         BuildTime,
+		SHA256:            curSHA,
+		TrustedRepo:       release.TrustedRepo,
+		InstalledAt:       time.Now().UTC().Format(time.RFC3339),
+		WasOfficialOrigin: wasOfficial,
+	})
+	return nil
+}
+
+func replaceManagedExe(curExe, curSHA, managed string, incomingProv release.ProvenanceResult, incomingBundle []byte) error {
+	// 若旧托管实例正在托盘运行，先礼貌请求其退出再替换并启动新版本。
+	requestRunningInstanceQuit()
+	oldPath := managed + ".old"
+	_ = os.Remove(oldPath)
+	hadManaged := fileExists(managed)
+	if hadManaged {
+		if err := os.Rename(managed, oldPath); err != nil {
+			return fmt.Errorf("备份数据目录旧版本失败: %w", err)
+		}
+	}
+	if err := copyFileAtomic(curExe, managed); err != nil {
+		if hadManaged {
+			_ = os.Rename(oldPath, managed)
+		}
+		return fmt.Errorf("替换数据目录版本失败: %w", err)
+	}
+	if incomingProv.Status == release.ProvenanceVerified && len(incomingBundle) > 0 {
+		_ = writeFileAtomic(managedBundlePath(), incomingBundle)
+	} else {
+		_ = os.Remove(managedBundlePath())
+	}
+	_ = writeInstallMeta(InstallMeta{
+		Version:           Version,
+		Build:             buildNumber(),
+		BuildTime:         BuildTime,
+		SHA256:            curSHA,
+		TrustedRepo:       release.TrustedRepo,
+		ProvenanceStatus:  string(incomingProv.Status),
+		ProvenanceSummary: incomingProv.Summary,
+		CommitSHA:         incomingProv.CommitSHA,
+		RunURL:            incomingProv.RunURL,
+		InstalledAt:       time.Now().UTC().Format(time.RFC3339),
+		WasOfficialOrigin: incomingProv.Status == release.ProvenanceVerified,
+	})
+	syncEnvFileIfPresent(curExe)
+	return nil
+}
+
+func launchManagedOrFocus(managed string, rawArgs []string, allowWakeRunning bool) bool {
+	if allowWakeRunning && TryActivateRunningInstance("", "") {
+		return true
+	}
+	if err := win.LaunchDetached(managed, rawArgs, managedBinDir()); err != nil {
+		logf("拉起数据目录托管版本失败: %v", err)
+		return false
+	}
+	return true
+}
+
+// EnsureManagedInstall 确保正式发布版按用户偏好的模式运行（托管到数据目录或纯绿色原地运行）。
 // 返回 true 表示调用方（main）应立即退出（已拉起托管版本或用户取消启动）；返回 false 表示继续当前进程启动。
 func EnsureManagedInstall(rawArgs []string) bool {
 	if os.Getenv("SKYLOGIN_NO_INSTALL") == "1" || hasNoInstallArg(rawArgs) {
 		return false
 	}
 	if buildNumber() <= 0 && os.Getenv("SKYLOGIN_FORCE_INSTALL") != "1" {
+		if curExe, exeErr := os.Executable(); exeErr == nil && fileExists(curExe+".old") {
+			go cleanupStaleOldExe(curExe)
+		}
 		return false
 	}
 
@@ -321,55 +478,72 @@ func EnsureManagedInstall(rawArgs []string) bool {
 		return false
 	}
 
+	prefs := readInstallPrefs()
+	if prefs.Mode == InstallModePortable {
+		go cleanupStaleOldExe(curExe)
+		return false
+	}
+
 	curSHA, _, err := release.FileSHA256(curExe)
 	if err != nil {
 		return false
 	}
 
-	// 情况 1：数据目录尚无托管可执行文件，首次安装并拉起。
+	// 情况 1：数据目录尚无托管可执行文件。
 	if !fileExists(managed) {
-		if err := copyFileAtomic(curExe, managed); err != nil {
+		if prefs.Mode == InstallModeAuto {
+			btnID, _, dlgErr := win.ShowTaskDialogWithCheck(win.TaskDialogOptions{
+				Title:       "光遇账号登录器 - 选择运行方式",
+				MainIcon:    win.TaskIconInformation,
+				Instruction: "首次启动：请选择程序运行方式",
+				Content:     "• 托管到数据目录（推荐）：复制到数据目录运行，桌面快捷方式与应用内更新路径永不失效。\n• 保持当前位置绿色运行：不复制到数据目录，直接从当前位置启动；应用内更新时原地替换当前文件。\n\n此选择将被记住，后续可随时在「设置 -> 外观与启动」中修改。",
+				Footer:      "数据目录路径：" + managed,
+				DefaultID:   201,
+				UseCmdLinks: true,
+				AllowCancel: true,
+				Buttons: []win.TaskDialogButton{
+					{ID: 201, Text: "托管到数据目录并启动（推荐）\n复制程序到数据目录运行，升级后快捷方式无需重新创建"},
+					{ID: 202, Text: "保持当前位置绿色运行\n不复制到数据目录，直接从当前路径启动"},
+				},
+			})
+			if dlgErr != nil {
+				logf("显示首次运行方式选择对话框失败: %v", dlgErr)
+				return false
+			}
+			switch btnID {
+			case 201:
+				prefs.Mode = InstallModeManaged
+				_ = writeInstallPrefs(prefs)
+				if err := copyFirstManagedExe(curExe, curSHA, managed); err != nil {
+					logf("首次复制到数据目录失败: %v", err)
+					return false
+				}
+				return launchManagedOrFocus(managed, rawArgs, false)
+			case 202:
+				prefs.Mode = InstallModePortable
+				_ = writeInstallPrefs(prefs)
+				return false
+			default:
+				return true
+			}
+		}
+
+		// prefs.Mode == InstallModeManaged：静默安装到数据目录并启动。
+		if err := copyFirstManagedExe(curExe, curSHA, managed); err != nil {
 			logf("首次复制到数据目录失败: %v", err)
 			return false
 		}
-		syncEnvFileIfPresent(curExe)
-		wasOfficial := false
-		if sidecar := curExe + ".sigstore.json"; fileExists(sidecar) {
-			if b, readErr := os.ReadFile(sidecar); readErr == nil && len(b) > 0 {
-				if prov := release.VerifyBundleBytes(b, curSHA); prov.Status == release.ProvenanceVerified {
-					_ = writeFileAtomic(managedBundlePath(), b)
-					wasOfficial = true
-				}
-			}
-		}
-		_ = writeInstallMeta(InstallMeta{
-			Version:           Version,
-			Build:             buildNumber(),
-			BuildTime:         BuildTime,
-			SHA256:            curSHA,
-			TrustedRepo:       release.TrustedRepo,
-			InstalledAt:       time.Now().UTC().Format(time.RFC3339),
-			WasOfficialOrigin: wasOfficial,
-		})
-		if err := win.LaunchDetached(managed, rawArgs, managedBinDir()); err != nil {
-			logf("拉起数据目录托管版本失败: %v", err)
-			return false
-		}
-		return true
+		return launchManagedOrFocus(managed, rawArgs, false)
 	}
 
 	managedSHA, _, err := release.FileSHA256(managed)
-	// 情况 2：内容完全一致，直接切换到数据目录中的托管副本运行。
+	// 情况 2：内容完全一致，唤醒已运行实例或拉起数据目录中的托管副本。
 	if err == nil && strings.EqualFold(managedSHA, curSHA) {
 		syncEnvFileIfPresent(curExe)
-		if err := win.LaunchDetached(managed, rawArgs, managedBinDir()); err != nil {
-			logf("拉起数据目录托管版本失败: %v", err)
-			return false
-		}
-		return true
+		return launchManagedOrFocus(managed, rawArgs, true)
 	}
 
-	// 情况 3：版本/构建号/哈希不同，弹窗由用户决定替换、保留或临时运行。
+	// 情况 3：版本/构建号/哈希不同，先检查已记住的冲突处理策略，再按需弹窗询问。
 	meta, metaErr := readInstallMeta()
 	instVer := ""
 	instBuild := 0
@@ -381,7 +555,8 @@ func EnsureManagedInstall(rawArgs []string) bool {
 		instVer, instBuild, _ = probeExeVersion(managed)
 	}
 
-	installedProv, incomingProv, incomingBundle := verifyPairQuick(managed, instBuild, curExe, curSHA, buildNumber())
+	curBuild := buildNumber()
+	installedProv, incomingProv, incomingBundle := verifyPairQuick(managed, instBuild, curExe, curSHA, curBuild)
 	installedIsOfficial := (metaMatchesManaged && meta.WasOfficialOrigin) || installedProv.Status == release.ProvenanceVerified
 
 	installedStatusText := installedProv.Summary
@@ -398,6 +573,20 @@ func EnsureManagedInstall(rawArgs []string) bool {
 	}
 
 	warnUnverified := installedIsOfficial && release.ProvenanceEnabled() && incomingProv.Status != release.ProvenanceVerified
+	isOlder := instBuild > 0 && curBuild > 0 && curBuild < instBuild
+	isNewer := instBuild > 0 && curBuild > instBuild
+
+	// 已记住的快捷处理分支
+	if isOlder && prefs.OlderAction == ConflictActionLaunchManaged {
+		return launchManagedOrFocus(managed, rawArgs, true)
+	}
+	if isNewer && prefs.NewerAction == ConflictActionAutoReplace && !warnUnverified {
+		if err := replaceManagedExe(curExe, curSHA, managed, incomingProv, incomingBundle); err != nil {
+			logf("自动替换数据目录版本失败: %v", err)
+			return false
+		}
+		return launchManagedOrFocus(managed, rawArgs, false)
+	}
 
 	curVerText := formatVersionLabel(Version)
 	instVerText := "未知"
@@ -411,7 +600,7 @@ func EnsureManagedInstall(rawArgs []string) bool {
 
 	content := fmt.Sprintf(
 		"当前启动文件：%s（构建 %d）｜%s\n数据目录版本：%s（构建 %s）｜%s",
-		curVerText, buildNumber(), incomingProv.Summary,
+		curVerText, curBuild, incomingProv.Summary,
 		instVerText, instBuildText, installedStatusText,
 	)
 	if warnUnverified {
@@ -423,23 +612,24 @@ func EnsureManagedInstall(rawArgs []string) bool {
 		mainIcon = win.TaskIconWarning
 	}
 	defaultID := int32(102)
-	if buildNumber() > instBuild && !warnUnverified {
+	if curBuild > instBuild && !warnUnverified {
 		defaultID = 101
 	}
 
-	btnID, dlgErr := win.ShowTaskDialog(win.TaskDialogOptions{
-		Title:       "光遇账号登录器 - 检测到不同版本",
-		MainIcon:    mainIcon,
-		Instruction: "当前启动的版本与数据目录中已安装的版本不一致",
-		Content:     content,
-		Footer:      "数据目录路径：" + managed,
-		UseCmdLinks: true,
-		AllowCancel: true,
-		DefaultID:   defaultID,
+	btnID, checked, dlgErr := win.ShowTaskDialogWithCheck(win.TaskDialogOptions{
+		Title:            "光遇账号登录器 - 检测到不同版本",
+		MainIcon:         mainIcon,
+		Instruction:      "当前启动的版本与数据目录中已安装的版本不一致",
+		Content:          content,
+		Footer:           "数据目录路径：" + managed,
+		VerificationText: "记住我的选择（后续可在「设置 -> 外观与启动」中修改或重置）",
+		UseCmdLinks:      true,
+		AllowCancel:      true,
+		DefaultID:        defaultID,
 		Buttons: []win.TaskDialogButton{
 			{ID: 101, Text: "替换数据目录中的版本并启动\n将当前程序复制到数据目录，已有桌面快捷方式将自动指向新版本"},
 			{ID: 102, Text: "保留数据目录现有版本并启动\n不覆盖现有程序，直接启动数据目录中的版本"},
-			{ID: 103, Text: "仅本次从此位置临时运行\n不替换数据目录文件（仅用于临时测试）"},
+			{ID: 103, Text: "从当前位置绿色运行（不替换）\n不改动数据目录文件；勾选下方「记住」将切换为纯绿色原地运行模式"},
 		},
 	})
 	if dlgErr != nil {
@@ -449,56 +639,36 @@ func EnsureManagedInstall(rawArgs []string) bool {
 
 	switch btnID {
 	case 101:
-		// 若旧托管实例正在托盘运行，先礼貌请求其退出再替换并启动新版本。
-		requestRunningInstanceQuit()
-		oldPath := managed + ".old"
-		_ = os.Remove(oldPath)
-		if err := os.Rename(managed, oldPath); err != nil {
-			logf("备份数据目录旧版本失败: %v", err)
+		if checked {
+			prefs.Mode = InstallModeManaged
+			if isNewer && !warnUnverified {
+				prefs.NewerAction = ConflictActionAutoReplace
+			}
+			_ = writeInstallPrefs(prefs)
+		}
+		if err := replaceManagedExe(curExe, curSHA, managed, incomingProv, incomingBundle); err != nil {
+			logf("%v", err)
 			return false
 		}
-		if err := copyFileAtomic(curExe, managed); err != nil {
-			_ = os.Rename(oldPath, managed)
-			logf("替换数据目录版本失败: %v", err)
-			return false
-		}
-		if incomingProv.Status == release.ProvenanceVerified && len(incomingBundle) > 0 {
-			_ = writeFileAtomic(managedBundlePath(), incomingBundle)
-		} else {
-			_ = os.Remove(managedBundlePath())
-		}
-		_ = writeInstallMeta(InstallMeta{
-			Version:           Version,
-			Build:             buildNumber(),
-			BuildTime:         BuildTime,
-			SHA256:            curSHA,
-			TrustedRepo:       release.TrustedRepo,
-			ProvenanceStatus:  string(incomingProv.Status),
-			ProvenanceSummary: incomingProv.Summary,
-			CommitSHA:         incomingProv.CommitSHA,
-			RunURL:            incomingProv.RunURL,
-			InstalledAt:       time.Now().UTC().Format(time.RFC3339),
-			WasOfficialOrigin: incomingProv.Status == release.ProvenanceVerified,
-		})
-		syncEnvFileIfPresent(curExe)
-		if err := win.LaunchDetached(managed, rawArgs, managedBinDir()); err != nil {
-			logf("替换后拉起托管版本失败: %v", err)
-			return false
-		}
-		return true
+		return launchManagedOrFocus(managed, rawArgs, false)
 
 	case 102:
-		// 若数据目录版本已在运行，直接免 UAC 唤醒即可；否则拉起它。
-		if TryActivateRunningInstance("", "") {
-			return true
+		if checked {
+			prefs.Mode = InstallModeManaged
+			if isOlder {
+				prefs.OlderAction = ConflictActionLaunchManaged
+			}
+			_ = writeInstallPrefs(prefs)
 		}
-		if err := win.LaunchDetached(managed, rawArgs, managedBinDir()); err != nil {
-			logf("拉起数据目录现有版本失败: %v", err)
-			return false
-		}
-		return true
+		return launchManagedOrFocus(managed, rawArgs, true)
 
 	case 103:
+		if checked {
+			prefs.Mode = InstallModePortable
+			prefs.OlderAction = ConflictActionAsk
+			prefs.NewerAction = ConflictActionAsk
+			_ = writeInstallPrefs(prefs)
+		}
 		return false
 
 	default:
@@ -594,6 +764,23 @@ func isCurrentOriginOfficial() bool {
 	return false
 }
 
+func buildProvenanceInfoMap(prov release.ProvenanceResult, managed, curExe string, isManaged bool) map[string]any {
+	prefs := readInstallPrefs()
+	return map[string]any{
+		"provenance":        prov,
+		"provenanceEnabled": release.ProvenanceEnabled(),
+		"trustedRepo":       release.TrustedRepo,
+		"managedPath":       managed,
+		"isManaged":         isManaged,
+		"wasOfficialOrigin": isCurrentOriginOfficial(),
+		"installMode":       prefs.Mode,
+		"olderAction":       prefs.OlderAction,
+		"newerAction":       prefs.NewerAction,
+		"currentExe":        curExe,
+		"isDevBuild":        buildNumber() <= 0,
+	}
+}
+
 // CurrentProvenanceInfo 查询（或返回缓存的）当前可执行文件的构建溯源状态信息。
 func CurrentProvenanceInfo(refresh bool) map[string]any {
 	curExe, exeErr := os.Executable()
@@ -605,14 +792,7 @@ func CurrentProvenanceInfo(refresh bool) map[string]any {
 		if cachedProvChecked && cachedProv != nil {
 			p := *cachedProv
 			provMu.Unlock()
-			return map[string]any{
-				"provenance":        p,
-				"provenanceEnabled": release.ProvenanceEnabled(),
-				"trustedRepo":       release.TrustedRepo,
-				"managedPath":       managed,
-				"isManaged":         isManaged,
-				"wasOfficialOrigin": isCurrentOriginOfficial(),
-			}
+			return buildProvenanceInfoMap(p, managed, curExe, isManaged)
 		}
 		provMu.Unlock()
 	}
@@ -660,14 +840,97 @@ func CurrentProvenanceInfo(refresh bool) map[string]any {
 	cachedProvChecked = true
 	provMu.Unlock()
 
-	return map[string]any{
-		"provenance":        prov,
-		"provenanceEnabled": release.ProvenanceEnabled(),
-		"trustedRepo":       release.TrustedRepo,
-		"managedPath":       managed,
-		"isManaged":         isManaged,
-		"wasOfficialOrigin": isCurrentOriginOfficial(),
+	return buildProvenanceInfoMap(prov, managed, curExe, isManaged)
+}
+
+// UpdateInstallMode 更新运行模式偏好、重置冲突记住动作，或立即将当前外部可执行文件托管到数据目录。
+func UpdateInstallMode(mode string, resetRemembered bool, migrateNow bool) (map[string]any, error) {
+	mode = strings.TrimSpace(mode)
+	if mode != InstallModeAuto && mode != InstallModeManaged && mode != InstallModePortable {
+		return nil, fmt.Errorf("不支持的运行模式：%s", mode)
 	}
+
+	prefs := readInstallPrefs()
+	if mode != "" {
+		prefs.Mode = mode
+	}
+	if resetRemembered {
+		prefs.OlderAction = ConflictActionAsk
+		prefs.NewerAction = ConflictActionAsk
+	}
+
+	if migrateNow {
+		curExe, err := os.Executable()
+		if err != nil {
+			return nil, fmt.Errorf("定位当前可执行文件失败：%w", err)
+		}
+		managed := managedExePath()
+		if sameFilePath(curExe, managed) {
+			syncManagedInstallMeta(curExe)
+		} else {
+			curSHA, _, err := release.FileSHA256(curExe)
+			if err != nil {
+				return nil, fmt.Errorf("读取当前程序哈希失败：%w", err)
+			}
+			oldPath := managed + ".old"
+			_ = os.Remove(oldPath)
+			hadManaged := fileExists(managed)
+			if hadManaged {
+				if err := os.Rename(managed, oldPath); err != nil {
+					return nil, fmt.Errorf("备份数据目录已有版本失败：%w", err)
+				}
+			}
+			if err := copyFileAtomic(curExe, managed); err != nil {
+				if hadManaged {
+					_ = os.Rename(oldPath, managed)
+				}
+				return nil, fmt.Errorf("复制到数据目录失败：%w", err)
+			}
+			if hadManaged {
+				_ = os.Remove(oldPath)
+			}
+			syncEnvFileIfPresent(curExe)
+
+			meta := InstallMeta{
+				Version:     Version,
+				Build:       buildNumber(),
+				BuildTime:   BuildTime,
+				SHA256:      curSHA,
+				TrustedRepo: release.TrustedRepo,
+				InstalledAt: time.Now().UTC().Format(time.RFC3339),
+			}
+			if sidecar := curExe + ".sigstore.json"; fileExists(sidecar) {
+				if b, readErr := os.ReadFile(sidecar); readErr == nil && len(b) > 0 {
+					if prov := release.VerifyBundleBytes(b, curSHA); prov.Status == release.ProvenanceVerified {
+						_ = writeFileAtomic(managedBundlePath(), b)
+						meta.ProvenanceStatus = string(prov.Status)
+						meta.ProvenanceSummary = prov.Summary
+						meta.CommitSHA = prov.CommitSHA
+						meta.RunURL = prov.RunURL
+						meta.WasOfficialOrigin = true
+					}
+				}
+			}
+			if !meta.WasOfficialOrigin {
+				provMu.Lock()
+				if cachedProv != nil && cachedProv.Status == release.ProvenanceVerified && (cachedProv.SHA256 == "" || strings.EqualFold(cachedProv.SHA256, curSHA)) {
+					meta.ProvenanceStatus = string(cachedProv.Status)
+					meta.ProvenanceSummary = cachedProv.Summary
+					meta.CommitSHA = cachedProv.CommitSHA
+					meta.RunURL = cachedProv.RunURL
+					meta.WasOfficialOrigin = true
+				}
+				provMu.Unlock()
+			}
+			_ = writeInstallMeta(meta)
+		}
+		prefs.Mode = InstallModeManaged
+	}
+
+	if err := writeInstallPrefs(prefs); err != nil {
+		return nil, fmt.Errorf("保存运行模式偏好失败：%w", err)
+	}
+	return CurrentProvenanceInfo(false), nil
 }
 
 func updateInstallMetaVerified(curExe string, prov release.ProvenanceResult) {
@@ -740,9 +1003,18 @@ func ApplyAppUpdate(forceUnverified bool) error {
 		return err
 	}
 
-	target := managedExePath()
+	managed := managedExePath()
+	target := managed
 	if curExe, exeErr := os.Executable(); exeErr == nil {
-		if !sameFilePath(curExe, target) && !fileExists(target) && buildNumber() <= 0 {
+		switch {
+		case sameFilePath(curExe, managed):
+			target = managed
+		case readInstallPrefs().Mode == InstallModePortable || buildNumber() <= 0:
+			// 绿色模式或本地自编译版：原地原子替换当前可执行文件，保持路径与文件名不变。
+			target = curExe
+		case fileExists(managed):
+			target = managed
+		default:
 			target = curExe
 		}
 	}
@@ -762,7 +1034,7 @@ func ApplyAppUpdate(forceUnverified bool) error {
 		}
 	}
 
-	if err := os.Rename(st.StagedPath, target); err != nil {
+	if err := moveFileAtomic(st.StagedPath, target); err != nil {
 		if hadTarget {
 			_ = os.Rename(oldPath, target)
 		}
@@ -773,10 +1045,7 @@ func ApplyAppUpdate(forceUnverified bool) error {
 	bundleTarget := target + ".sigstore.json"
 	if st.StagedBundlePath != "" {
 		_ = os.Remove(bundleTarget)
-		if err := os.Rename(st.StagedBundlePath, bundleTarget); err != nil {
-			_ = copyFileAtomic(st.StagedBundlePath, bundleTarget)
-			_ = os.Remove(st.StagedBundlePath)
-		}
+		_ = moveFileAtomic(st.StagedBundlePath, bundleTarget)
 	} else {
 		_ = os.Remove(bundleTarget)
 	}

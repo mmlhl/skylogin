@@ -268,6 +268,79 @@ async function checkUpdate() {
 
 const provenanceInfo = ref<ProvenanceInfo | null>(null);
 const refreshingProvenance = ref(false);
+const savingInstallMode = ref(false);
+
+const isManagedMode = computed(() => {
+  const info = provenanceInfo.value;
+  if (!info) return false;
+  return info.installMode === "managed" || (info.installMode !== "portable" && info.isManaged);
+});
+
+const installModeDesc = computed(() => {
+  const info = provenanceInfo.value;
+  if (info?.isDevBuild) {
+    return "当前为本地构建，默认原地绿色运行（不影响数据目录正式版）";
+  }
+  if (info?.installMode === "portable") {
+    return "当前为纯绿色原地运行模式（不复制到数据目录，更新时原地替换）";
+  }
+  return "当前为数据目录托管模式（升级后快捷方式无需重建）";
+});
+
+const hasRememberedPolicy = computed(() =>
+  Boolean(provenanceInfo.value?.olderAction || provenanceInfo.value?.newerAction),
+);
+
+const rememberedPolicyDesc = computed(() => {
+  const parts: string[] = [];
+  if (provenanceInfo.value?.olderAction === "launch_managed") {
+    parts.push("启动旧版文件时自动拉起数据目录最新版");
+  }
+  if (provenanceInfo.value?.newerAction === "auto_replace") {
+    parts.push("启动正版新版文件时自动更新数据目录");
+  }
+  return parts.length > 0 ? parts.join("；") : "每次启动不同版本时弹窗询问";
+});
+
+async function setInstallMode(mode: "managed" | "portable") {
+  if (savingInstallMode.value) return;
+  const info = provenanceInfo.value;
+  if (mode === "managed" && info?.installMode === "managed") return;
+  if (mode === "portable" && info?.installMode === "portable") return;
+  savingInstallMode.value = true;
+  try {
+    const migrateNow = mode === "managed" && !info?.isManaged && !info?.isDevBuild;
+    const r = await api.releaseSetInstallMode({ mode, migrateNow });
+    if (r.ok === false) {
+      message.error(r.message || "切换运行模式失败");
+      return;
+    }
+    provenanceInfo.value = r;
+    if (mode === "managed") {
+      message.success("已切换为数据目录托管模式，新建快捷方式将指向固定路径");
+    } else {
+      message.success("已切换为绿色原地运行模式，后续启动将直接从当前位置运行");
+    }
+  } finally {
+    savingInstallMode.value = false;
+  }
+}
+
+async function resetInstallPolicy() {
+  if (savingInstallMode.value || !hasRememberedPolicy.value) return;
+  savingInstallMode.value = true;
+  try {
+    const r = await api.releaseSetInstallMode({ resetRemembered: true });
+    if (r.ok === false) {
+      message.error(r.message || "重置失败");
+      return;
+    }
+    provenanceInfo.value = r;
+    message.success("已重置，下次遇到不同版本将重新弹窗询问");
+  } finally {
+    savingInstallMode.value = false;
+  }
+}
 
 const PROVENANCE_BADGES: Record<
   ProvenanceResult["status"],
@@ -667,6 +740,68 @@ async function doImport() {
                 </div>
               </div>
             </section>
+
+            <section class="card-group">
+              <h3 class="card-title">运行方式</h3>
+              <div class="card">
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>启动器运行模式</span>
+                      <span
+                        class="tip-dot"
+                        title="数据目录托管：固定在数据目录运行，桌面快捷方式升级后永不失效。绿色原地运行：不复制到数据目录，直接从当前位置启动，应用内更新时原地替换当前程序。本地开发/自打包构建始终默认原地运行。"
+                      >
+                        ?
+                      </span>
+                    </div>
+                    <div class="srow-desc">{{ installModeDesc }}</div>
+                    <div v-if="provenanceInfo?.currentExe" class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="provenanceInfo.currentExe">
+                        {{ provenanceInfo.currentExe }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <div class="segs">
+                      <button
+                        type="button"
+                        :class="{ on: isManagedMode }"
+                        :disabled="savingInstallMode"
+                        @click="setInstallMode('managed')"
+                      >
+                        托管到数据目录
+                      </button>
+                      <button
+                        type="button"
+                        :class="{ on: provenanceInfo?.installMode === 'portable' }"
+                        :disabled="savingInstallMode"
+                        @click="setInstallMode('portable')"
+                      >
+                        绿色原地运行
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">版本冲突处理记忆</div>
+                    <div class="srow-desc">{{ rememberedPolicyDesc }}</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="savingInstallMode || !hasRememberedPolicy"
+                      @click="resetInstallPolicy"
+                    >
+                      重置为每次询问
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
           </template>
 
           <!-- Tab 2: 设备与数据 -->
@@ -900,7 +1035,9 @@ async function doImport() {
                         {{
                           provenanceInfo.isManaged
                             ? "已托管至数据目录，升级后桌面快捷方式无需重建"
-                            : "当前从外部路径运行"
+                            : provenanceInfo.installMode === "portable"
+                              ? "当前为绿色原地运行模式（更新将原地替换当前文件）"
+                              : "当前从外部路径运行"
                         }}
                       </span>
                     </div>

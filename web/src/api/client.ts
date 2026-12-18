@@ -75,6 +75,11 @@ export interface ProvenanceInfo {
   managedPath: string;
   isManaged: boolean;
   wasOfficialOrigin: boolean;
+  installMode?: "" | "managed" | "portable";
+  olderAction?: "" | "launch_managed";
+  newerAction?: "" | "auto_replace";
+  currentExe?: string;
+  isDevBuild?: boolean;
 }
 
 /** 应用内更新下载与校验状态（对应 /api/release/download(/status)） */
@@ -252,6 +257,17 @@ export const api = {
     request<ProvenanceInfo>(
       `/api/release/provenance?refresh=${refresh ? "1" : "0"}`,
     ),
+
+  /** 设置启动器运行模式或重置已记住的版本冲突策略 */
+  releaseSetInstallMode: (opts: {
+    mode?: "" | "managed" | "portable";
+    resetRemembered?: boolean;
+    migrateNow?: boolean;
+  }) =>
+    request<ProvenanceInfo & { message?: string }>("/api/release/install-mode", {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
 
   /** 开始应用内下载更新包 */
   releaseStartDownload: (latest?: Partial<ReleaseLatest>) =>

@@ -22,13 +22,26 @@ var (
 )
 
 // shortcutTargetExe 返回创建桌面快捷方式时使用的可执行文件路径。
-// 若数据目录中已安装托管版本，优先指向托管路径，保证后续更新后快捷方式持续有效。
+// 本地自编译开发版或绿色原地运行模式下始终指向当前程序自身；托管模式下优先指向数据目录托管路径。
 func shortcutTargetExe() (string, error) {
+	curExe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if buildNumber() <= 0 {
+		return curExe, nil
+	}
+	if readInstallPrefs().Mode == InstallModePortable {
+		return curExe, nil
+	}
 	managed := managedExePath()
+	if sameFilePath(curExe, managed) {
+		return managed, nil
+	}
 	if st, err := os.Stat(managed); err == nil && !st.IsDir() {
 		return managed, nil
 	}
-	return os.Executable()
+	return curExe, nil
 }
 
 var (

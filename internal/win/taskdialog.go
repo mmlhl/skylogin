@@ -28,15 +28,17 @@ type TaskDialogButton struct {
 
 // TaskDialogOptions 描述原生 TaskDialog 的显示配置。
 type TaskDialogOptions struct {
-	Title       string
-	MainIcon    uintptr
-	Instruction string
-	Content     string
-	Footer      string
-	Buttons     []TaskDialogButton
-	DefaultID   int32
-	UseCmdLinks bool
-	AllowCancel bool
+	Title               string
+	MainIcon            uintptr
+	Instruction         string
+	Content             string
+	Footer              string
+	VerificationText    string // 底部可选复选框文案（为空时不显示）
+	VerificationChecked bool   // 底部复选框是否默认勾选
+	Buttons             []TaskDialogButton
+	DefaultID           int32
+	UseCmdLinks         bool
+	AllowCancel         bool
 }
 
 const (
@@ -45,6 +47,7 @@ const (
 
 	tdfAllowDialogCancellation = 0x0008
 	tdfUseCommandLinks         = 0x0010
+	tdfVerificationFlagChecked = 0x0100
 	tdcbfOKButton              = 0x0001
 
 	iccStandardClasses = 0x00004000
@@ -105,14 +108,22 @@ type taskDialogPayload struct {
 // 运行期会主动激活 Common Controls v6 上下文，保证在 go run 等未嵌入 manifest 的
 // 开发模式下也能正常调用 comctl32.dll!TaskDialogIndirect；若依然失败则降级为 MessageBoxW。
 func ShowTaskDialog(opts TaskDialogOptions) (int32, error) {
-	btnID, err := showTaskDialogNative(opts)
-	if err == nil {
-		return btnID, nil
-	}
-	return showMessageBoxFallback(opts)
+	btnID, _, err := ShowTaskDialogWithCheck(opts)
+	return btnID, err
 }
 
-func showTaskDialogNative(opts TaskDialogOptions) (int32, error) {
+// ShowTaskDialogWithCheck 显示 Windows 原生 TaskDialog，并额外返回底部可选复选框是否被勾选。
+// 若 TaskDialogIndirect 不可用并降级为 MessageBoxW，复选框状态恒为 false。
+func ShowTaskDialogWithCheck(opts TaskDialogOptions) (buttonID int32, checked bool, err error) {
+	btnID, checked, err := showTaskDialogNative(opts)
+	if err == nil {
+		return btnID, checked, nil
+	}
+	btnID, fbErr := showMessageBoxFallback(opts)
+	return btnID, false, fbErr
+}
+
+func showTaskDialogNative(opts TaskDialogOptions) (int32, bool, error) {
 	// ActCtx 绑定到当前 OS 线程的 TEB，且模态弹窗必须由单一线程跑消息循环。
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
@@ -124,14 +135,14 @@ func showTaskDialogNative(opts TaskDialogOptions) (int32, error) {
 
 	libName, err := windows.UTF16PtrFromString("comctl32.dll")
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 	mod, _, loadErr := procLoadLibraryW.Call(uintptr(unsafe.Pointer(libName)))
 	if mod == 0 {
 		if actErr != nil {
-			return 0, fmt.Errorf("激活 ComCtl32 v6 失败(%v) 且加载 comctl32.dll 失败: %v", actErr, loadErr)
+			return 0, false, fmt.Errorf("激活 ComCtl32 v6 失败(%v) 且加载 comctl32.dll 失败: %v", actErr, loadErr)
 		}
-		return 0, fmt.Errorf("加载 comctl32.dll 失败: %v", loadErr)
+		return 0, false, fmt.Errorf("加载 comctl32.dll 失败: %v", loadErr)
 	}
 	defer procFreeLibrary.Call(mod)
 
@@ -146,33 +157,34 @@ func showTaskDialogNative(opts TaskDialogOptions) (int32, error) {
 	procAddr := getProcAddress(mod, "TaskDialogIndirect")
 	if procAddr == 0 {
 		if actErr != nil {
-			return 0, fmt.Errorf("未找到 TaskDialogIndirect（激活 v6 上下文失败: %v）", actErr)
+			return 0, false, fmt.Errorf("未找到 TaskDialogIndirect（激活 v6 上下文失败: %v）", actErr)
 		}
-		return 0, fmt.Errorf("comctl32.dll 未导出 TaskDialogIndirect")
+		return 0, false, fmt.Errorf("comctl32.dll 未导出 TaskDialogIndirect")
 	}
 
 	payload, err := buildTaskDialogPayload(opts)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	var nButton int32
+	var verifyChecked int32
 	hr, _, _ := syscall.SyscallN(
 		procAddr,
 		uintptr(unsafe.Pointer(&payload.config[0])),
 		uintptr(unsafe.Pointer(&nButton)),
 		0,
-		0,
+		uintptr(unsafe.Pointer(&verifyChecked)),
 	)
 	runtime.KeepAlive(payload)
 
 	if hr != 0 {
-		return 0, fmt.Errorf("TaskDialogIndirect 返回 HRESULT=0x%08X", uint32(hr))
+		return 0, false, fmt.Errorf("TaskDialogIndirect 返回 HRESULT=0x%08X", uint32(hr))
 	}
 	if nButton == idCancel && !hasButtonID(opts.Buttons, idCancel) {
-		return 0, nil
+		return 0, verifyChecked != 0, nil
 	}
-	return nButton, nil
+	return nButton, verifyChecked != 0, nil
 }
 
 // activateComCtlV6 通过临时清单文件创建并激活 Common Controls v6 的 Activation Context，
@@ -236,6 +248,7 @@ func buildTaskDialogPayload(opts TaskDialogOptions) (*taskDialogPayload, error) 
 	titlePtr := allocOptionalUTF16(opts.Title, &p.keepAlive)
 	instructionPtr := allocOptionalUTF16(opts.Instruction, &p.keepAlive)
 	contentPtr := allocOptionalUTF16(opts.Content, &p.keepAlive)
+	verifyPtr := allocOptionalUTF16(opts.VerificationText, &p.keepAlive)
 	footerPtr := allocOptionalUTF16(opts.Footer, &p.keepAlive)
 
 	var buttonsPtr uintptr
@@ -256,6 +269,9 @@ func buildTaskDialogPayload(opts TaskDialogOptions) (*taskDialogPayload, error) 
 	}
 	if opts.UseCmdLinks && len(opts.Buttons) > 0 {
 		flags |= tdfUseCommandLinks
+	}
+	if opts.VerificationChecked {
+		flags |= tdfVerificationFlagChecked
 	}
 
 	var commonButtons uint32
@@ -278,8 +294,8 @@ func buildTaskDialogPayload(opts TaskDialogOptions) (*taskDialogPayload, error) 
 	binary.LittleEndian.PutUint32(cfg[72:76], uint32(opts.DefaultID))
 	binary.LittleEndian.PutUint32(cfg[76:80], 0)  // cRadioButtons
 	binary.LittleEndian.PutUint64(cfg[80:88], 0)  // pRadioButtons
-	binary.LittleEndian.PutUint32(cfg[88:92], 0)  // nDefaultRadioButton
-	binary.LittleEndian.PutUint64(cfg[92:100], 0) // pszVerificationText
+	binary.LittleEndian.PutUint32(cfg[88:92], 0)                // nDefaultRadioButton
+	binary.LittleEndian.PutUint64(cfg[92:100], uint64(verifyPtr)) // pszVerificationText
 	binary.LittleEndian.PutUint64(cfg[100:108], 0)
 	binary.LittleEndian.PutUint64(cfg[108:116], 0)
 	binary.LittleEndian.PutUint64(cfg[116:124], 0)

@@ -291,6 +291,7 @@ func RunUI(title string) error {
 		GetBuild:                 func() int { return buildNumber() },
 		SetReleaseState:          setReleaseState,
 		GetProvenance:            CurrentProvenanceInfo,
+		UpdateInstallMode:        UpdateInstallMode,
 		StartReleaseDownload:     StartAppUpdateDownload,
 		GetReleaseDownloadStatus: GetAppUpdateDownloadStatus,
 		CancelReleaseDownload:    CancelAppUpdateDownload,
