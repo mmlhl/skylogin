@@ -41,6 +41,14 @@ export interface ReleaseLatest {
   published_at: string;
 }
 
+/** 跨版本更新日志条目（对应 /api/release/check 返回中的 changelogs） */
+export interface ReleaseChangelogItem {
+  version: string;
+  build: number;
+  changelog: string;
+  published_at?: string;
+}
+
 /** Sigstore 官方构建溯源校验结果 */
 export interface ProvenanceResult {
   status: "verified" | "disabled" | "dev" | "unverified" | "mismatch";
@@ -222,15 +230,22 @@ export const api = {
       }),
     }),
 
-  /** 检查更新（构建号由后端注入，本地开发版为 0） */
-  releaseCheck: () =>
+  /** 检查更新（构建号由后端注入，本地开发版为 0；sinceBuild 可选用于拉取指定构建以来的更新日志） */
+  releaseCheck: (sinceBuild?: number) =>
     request<
       ApiResult & {
         build?: number;
+        version?: string;
         hasUpdate?: boolean;
         latest?: ReleaseLatest;
+        changelogs?: ReleaseChangelogItem[];
       }
-    >("/api/release/check", { method: "POST" }),
+    >("/api/release/check", {
+      method: "POST",
+      ...(sinceBuild && sinceBuild > 0
+        ? { body: JSON.stringify({ sinceBuild }) }
+        : {}),
+    }),
 
   /** 查询当前运行程序（及可选刷新）的 Sigstore 构建溯源信息 */
   releaseProvenance: (refresh = false) =>

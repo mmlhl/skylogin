@@ -23,6 +23,7 @@ import {
   api,
   type ProvenanceInfo,
   type ProvenanceResult,
+  type ReleaseChangelogItem,
   type ReleaseLatest,
 } from "../api/client";
 import { refresh, state } from "../composables/useAppState";
@@ -153,6 +154,8 @@ const checking = ref(false);
 const checkResult = ref<null | { hasUpdate: boolean; error?: string }>(null);
 const showUpdateModal = ref(false);
 const updateLatest = ref<ReleaseLatest | null>(null);
+const updateChangelogs = ref<ReleaseChangelogItem[]>([]);
+const currentBuildNum = ref(0);
 
 async function checkUpdate() {
   checking.value = true;
@@ -165,11 +168,17 @@ async function checkUpdate() {
       message.error(err);
       return;
     }
+    currentBuildNum.value = Number(r.build ?? 0);
     if (r.hasUpdate && r.latest) {
       updateLatest.value = r.latest;
+      updateChangelogs.value = r.changelogs ?? [];
       showUpdateModal.value = true;
+    } else if ((r.build ?? 0) <= 0) {
+      message.success(
+        `已是最新版本（当前开发构建 v${state.version}，云端最新 v${r.latest?.version ?? state.version}）`,
+      );
     } else {
-      message.success("已是最新版本");
+      message.success(`已是最新版本（v${state.version}，Build ${r.build}）`);
     }
   } finally {
     checking.value = false;
@@ -627,6 +636,9 @@ async function doImport() {
       <UpdateModal
         v-model:show="showUpdateModal"
         :latest="updateLatest"
+        :changelogs="updateChangelogs"
+        :current-version="state.version"
+        :current-build="currentBuildNum"
         :pan-url="state.settings.release.pan"
         :github-url="state.settings.release.github"
         :show-dismiss="false"

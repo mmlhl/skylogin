@@ -397,3 +397,174 @@ func TestDownloaderCancel(t *testing.T) {
 		t.Fatal("Cancel 后应清理 .download 临时文件")
 	}
 }
+
+func TestCompareSemver(t *testing.T) {
+	cases := []struct {
+		a, b   string
+		want   int
+		wantOK bool
+	}{
+		{"1.9.0+dev", "1.9.0", 0, true},
+		{"v1.9.0+dev.dirty", "V1.9.0", 0, true},
+		{"1.9.1", "1.9.0+dev", 1, true},
+		{"1.10.0", "1.9.9", 1, true},
+		{"1.8.9", "1.9.0", -1, true},
+		{"1.9", "1.9.0", 0, true},
+		{"1.9.0-rc.1", "1.9.0", 0, true},
+		{"dev", "1.9.0", 0, false},
+		{"1.9.0", "dev", 0, false},
+		{"", "1.9.0", 0, false},
+		{"1.9.0.1", "1.9.0", 0, false},
+	}
+
+	for _, tc := range cases {
+		got, ok := CompareSemver(tc.a, tc.b)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("CompareSemver(%q, %q) = (%d, %v), 期望 (%d, %v)", tc.a, tc.b, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestCheckUpdateDetailed(t *testing.T) {
+	saveTrustConfig(t)
+
+	multiChangelogs := []VersionChangelog{
+		{Version: "1.9.0", Build: 33, Changelog: "新增多版本日志展示", PublishedAt: "2026-12-18T10:00:00Z"},
+		{Version: "1.8.0", Build: 30, Changelog: "优化扫码稳定性", PublishedAt: "2026-12-10T10:00:00Z"},
+	}
+	allChangelogs := []VersionChangelog{
+		{Version: "1.9.0", Build: 33, Changelog: "新增多版本日志展示", PublishedAt: "2026-12-18T10:00:00Z"},
+		{Version: "1.8.0", Build: 30, Changelog: "优化扫码稳定性", PublishedAt: "2026-12-10T10:00:00Z"},
+		{Version: "1.7.1", Build: 28, Changelog: "修复窗口布局保存", PublishedAt: "2026-12-05T10:00:00Z"},
+	}
+
+	var gotBuild, gotVersion, gotSince string
+	var serverResp CheckResult
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version/check" {
+			http.NotFound(w, r)
+			return
+		}
+		gotBuild = r.URL.Query().Get("build")
+		gotVersion = r.URL.Query().Get("version")
+		gotSince = r.URL.Query().Get("since_build")
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(serverResp)
+	}))
+	defer srv.Close()
+	apiBase = srv.URL
+
+	t.Run("dev构建同版本不误报更新即使旧Worker返回has_update=true", func(t *testing.T) {
+		serverResp = CheckResult{
+			HasUpdate: true,
+			Latest: &Latest{
+				Version:     "1.9.0",
+				Build:       33,
+				Changelog:   "1.9.0 发布",
+				Force:       true,
+				PublishedAt: "2026-12-18T10:00:00Z",
+			},
+		}
+		res, err := CheckUpdateDetailed(0, "1.9.0+dev", 0)
+		if err != nil {
+			t.Fatalf("CheckUpdateDetailed 返回错误: %v", err)
+		}
+		if gotBuild != "0" || gotVersion != "1.9.0+dev" || gotSince != "" {
+			t.Fatalf("请求参数不符合预期: build=%q version=%q since=%q", gotBuild, gotVersion, gotSince)
+		}
+		if res.HasUpdate {
+			t.Fatalf("同版本 dev 构建不应误报更新: %+v", res)
+		}
+		if res.Latest == nil || res.Latest.Force {
+			t.Fatalf("无更新时 Force 应被清零: %+v", res.Latest)
+		}
+	})
+
+	t.Run("dev构建落后版本正常提示更新并保留多版本日志", func(t *testing.T) {
+		serverResp = CheckResult{
+			HasUpdate: true,
+			Latest: &Latest{
+				Version:     "1.9.0",
+				Build:       33,
+				Changelog:   "新增多版本日志展示",
+				PublishedAt: "2026-12-18T10:00:00Z",
+			},
+			Changelogs: multiChangelogs,
+		}
+		res, err := CheckUpdateDetailed(0, "1.8.0+dev", 0)
+		if err != nil {
+			t.Fatalf("CheckUpdateDetailed 返回错误: %v", err)
+		}
+		if !res.HasUpdate {
+			t.Fatalf("1.8.0+dev 对比 1.9.0 应有更新")
+		}
+		if len(res.Changelogs) != 2 || res.Changelogs[0].Version != "1.9.0" || res.Changelogs[1].Version != "1.8.0" {
+			t.Fatalf("多版本 Changelogs 不符合预期: %+v", res.Changelogs)
+		}
+	})
+
+	t.Run("正式构建同build同版本无更新", func(t *testing.T) {
+		serverResp = CheckResult{
+			HasUpdate: false,
+			Latest: &Latest{
+				Version:     "1.9.0",
+				Build:       33,
+				Changelog:   "新增多版本日志展示",
+				PublishedAt: "2026-12-18T10:00:00Z",
+			},
+		}
+		res, err := CheckUpdateDetailed(33, "1.9.0", 0)
+		if err != nil {
+			t.Fatalf("CheckUpdateDetailed 返回错误: %v", err)
+		}
+		if res.HasUpdate {
+			t.Fatalf("build=33, version=1.9.0 对比云端 1.9.0(33) 不应有更新")
+		}
+	})
+
+	t.Run("正式构建跨多版本升级保留全部中间日志", func(t *testing.T) {
+		serverResp = CheckResult{
+			HasUpdate: true,
+			Latest: &Latest{
+				Version:     "1.9.0",
+				Build:       33,
+				Changelog:   "新增多版本日志展示",
+				PublishedAt: "2026-12-18T10:00:00Z",
+			},
+			Changelogs: allChangelogs,
+		}
+		res, err := CheckUpdateDetailed(26, "1.7.0", 26)
+		if err != nil {
+			t.Fatalf("CheckUpdateDetailed 返回错误: %v", err)
+		}
+		if gotBuild != "26" || gotVersion != "1.7.0" || gotSince != "26" {
+			t.Fatalf("请求参数不符合预期: build=%q version=%q since=%q", gotBuild, gotVersion, gotSince)
+		}
+		if !res.HasUpdate {
+			t.Fatalf("build=26, version=1.7.0 对比云端 1.9.0(33) 应有更新")
+		}
+		if len(res.Changelogs) != 3 {
+			t.Fatalf("期望保留 3 条中间更新日志，实际 %d: %+v", len(res.Changelogs), res.Changelogs)
+		}
+	})
+
+	t.Run("兼容旧Worker未返回changelogs时用latest.changelog兜底", func(t *testing.T) {
+		serverResp = CheckResult{
+			HasUpdate: true,
+			Latest: &Latest{
+				Version:     "1.9.0",
+				Build:       33,
+				Changelog:   "单版本更新说明",
+				PublishedAt: "2026-12-18T10:00:00Z",
+			},
+		}
+		res, err := CheckUpdateDetailed(26, "1.7.0", 0)
+		if err != nil {
+			t.Fatalf("CheckUpdateDetailed 返回错误: %v", err)
+		}
+		if !res.HasUpdate || len(res.Changelogs) != 1 || res.Changelogs[0].Changelog != "单版本更新说明" {
+			t.Fatalf("单版本兜底日志不符合预期: %+v", res.Changelogs)
+		}
+	})
+}

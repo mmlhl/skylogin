@@ -1145,12 +1145,41 @@ func (s *Server) Handler() http.Handler {
 		if s.hooks.GetBuild != nil {
 			build = s.hooks.GetBuild()
 		}
-		latest, has, err := release.CheckUpdate(build)
+		version := ""
+		if s.hooks.Version != nil {
+			version = strings.TrimSpace(s.hooks.Version())
+		}
+		sinceBuild := 0
+		if v := strings.TrimSpace(r.URL.Query().Get("sinceBuild")); v != "" {
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				sinceBuild = n
+			}
+		}
+		if sinceBuild == 0 && r.Body != nil {
+			var body struct {
+				SinceBuild int `json:"sinceBuild"`
+			}
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err == nil && body.SinceBuild > 0 {
+				sinceBuild = body.SinceBuild
+			}
+		}
+		res, err := release.CheckUpdateDetailed(build, version, sinceBuild)
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
-		writeJSON(w, map[string]any{"ok": true, "hasUpdate": has, "latest": latest, "build": build})
+		changelogs := res.Changelogs
+		if changelogs == nil {
+			changelogs = []release.VersionChangelog{}
+		}
+		writeJSON(w, map[string]any{
+			"ok":         true,
+			"hasUpdate":  res.HasUpdate,
+			"latest":     res.Latest,
+			"changelogs": changelogs,
+			"build":      build,
+			"version":    version,
+		})
 	})
 
 	mux.HandleFunc("/api/release/announcements", func(w http.ResponseWriter, r *http.Request) {

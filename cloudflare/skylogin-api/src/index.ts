@@ -2,7 +2,7 @@
  * skylogin-api — SkyLogin 版本检查 + 正版溯源查询 + 更新公告接口
  *
  * 客户端接口（公开）：
- *   GET /version/check?build=N         → 最新版本信息（含 R2 直链、SHA-256、Sigstore Attestation 地址）
+ *   GET /version/check?build=N[&version=V][&since_build=M] → 最新版本信息、更新判断与多版本更新日志
  *   GET /version/verify?sha256=<hex>   → 按安装包 SHA-256 查询官方登记记录与 Attestation 地址
  *   GET /version/verify?build=N        → 按构建号查询官方登记记录与 Attestation 地址
  *   GET /announcements?version=N       → 增量拉取公告
@@ -53,7 +53,58 @@ function parseContent(raw: unknown): Record<string, unknown> {
   }
 }
 
-function formatVersion(row: VersionRow, clientBuild: number | null) {
+interface VersionChangelogRow {
+  version: string;
+  build: number;
+  changelog: string;
+  created_at: string;
+}
+
+interface VersionChangelogItem {
+  version: string;
+  build: number;
+  changelog: string;
+  published_at: string;
+}
+
+function parseSemver(raw: string): [number, number, number] | null {
+  const s = raw.trim().replace(/^v/i, "").split(/[+-]/)[0];
+  const m = /^(\d+)\.(\d+)(?:\.(\d+))?$/.exec(s);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] ?? "0")];
+}
+
+function compareSemver(a: string, b: string): number | null {
+  const pa = parseSemver(a);
+  const pb = parseSemver(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+function dedupeChangelogs(rows: VersionChangelogRow[]): VersionChangelogItem[] {
+  const seen = new Set<string>();
+  const list: VersionChangelogItem[] = [];
+  for (const row of rows) {
+    const text = (row.changelog ?? "").trim();
+    if (!text) continue;
+    const parsed = parseSemver(row.version);
+    const key = parsed ? parsed.join(".") : row.version.trim().replace(/^v/i, "").toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push({
+      version: row.version,
+      build: row.build,
+      changelog: row.changelog,
+      published_at: row.created_at,
+    });
+  }
+  return list;
+}
+
+function formatVersion(row: VersionRow, clientBuild: number | null, hasUpdateOverride?: boolean) {
   return {
     version: row.version,
     build: row.build,
@@ -65,7 +116,12 @@ function formatVersion(row: VersionRow, clientBuild: number | null) {
     commit_sha: row.commit_sha ?? "",
     run_url: row.run_url ?? "",
     changelog: row.changelog ?? "",
-    force: clientBuild === null ? row.force === 1 : row.force === 1 && row.build > clientBuild,
+    force:
+      hasUpdateOverride !== undefined
+        ? hasUpdateOverride && row.force === 1
+        : clientBuild === null
+          ? row.force === 1
+          : row.force === 1 && row.build > clientBuild,
     published_at: row.created_at,
   };
 }
@@ -87,14 +143,67 @@ export default {
            FROM versions ORDER BY build DESC LIMIT 1`
         ).first<VersionRow>();
 
-        if (!latest) return json({ has_update: false, latest: null }, CORS);
+        if (!latest) return json({ has_update: false, latest: null, changelogs: [] }, CORS);
 
-        const clientBuild = Number(url.searchParams.get("build") ?? "0");
-        const hasUpdate = latest.build > clientBuild;
+        const rawBuild = Number(url.searchParams.get("build") ?? "0");
+        const clientBuild = Number.isFinite(rawBuild) ? Math.trunc(rawBuild) : 0;
+        const clientVersion = (url.searchParams.get("version") ?? "").trim();
+        const rawSince = Number(url.searchParams.get("since_build") ?? "0");
+        const sinceBuild = Number.isFinite(rawSince) && rawSince > 0 ? Math.trunc(rawSince) : 0;
+
+        const cmp = clientVersion ? compareSemver(latest.version, clientVersion) : null;
+        let hasUpdate: boolean;
+        if (clientBuild <= 0) {
+          hasUpdate = cmp !== null ? cmp > 0 : latest.build > 0;
+        } else if (cmp !== null) {
+          hasUpdate = cmp > 0 ? true : cmp < 0 ? false : latest.build > clientBuild;
+        } else {
+          hasUpdate = latest.build > clientBuild;
+        }
+
+        let changelogs: VersionChangelogItem[] = [];
+        if (hasUpdate) {
+          const effectiveSince = sinceBuild > 0 ? sinceBuild : clientBuild;
+          let rows: VersionChangelogRow[];
+          if (effectiveSince > 0) {
+            const q = await env.DB.prepare(
+              `SELECT version, build, changelog, created_at
+               FROM versions WHERE build > ?1 ORDER BY build DESC LIMIT 30`
+            )
+              .bind(effectiveSince)
+              .all<VersionChangelogRow>();
+            rows = q.results ?? [];
+          } else {
+            const q = await env.DB.prepare(
+              `SELECT version, build, changelog, created_at
+               FROM versions ORDER BY build DESC LIMIT 30`
+            ).all<VersionChangelogRow>();
+            rows = q.results ?? [];
+          }
+          if (clientVersion && parseSemver(clientVersion) !== null) {
+            rows = rows.filter((r) => {
+              const c = compareSemver(r.version, clientVersion);
+              return c === null ? r.build > effectiveSince : c > 0;
+            });
+          }
+          changelogs = dedupeChangelogs(rows);
+          if (changelogs.length === 0 && (latest.changelog ?? "").trim() !== "") {
+            changelogs = [
+              {
+                version: latest.version,
+                build: latest.build,
+                changelog: latest.changelog,
+                published_at: latest.created_at,
+              },
+            ];
+          }
+        }
+
         return json(
           {
             has_update: hasUpdate,
-            latest: formatVersion(latest, clientBuild),
+            latest: formatVersion(latest, clientBuild, hasUpdate),
+            changelogs,
           },
           { ...CORS, "Cache-Control": "public, max-age=300" }
         );

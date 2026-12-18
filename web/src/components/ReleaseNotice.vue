@@ -13,7 +13,11 @@
 import { onMounted, ref } from "vue";
 import { useDialog } from "naive-ui";
 import { h } from "vue";
-import { api, type ReleaseLatest } from "../api/client";
+import {
+  api,
+  type ReleaseChangelogItem,
+  type ReleaseLatest,
+} from "../api/client";
 import { state } from "../composables/useAppState";
 import UpdateModal from "./UpdateModal.vue";
 
@@ -21,6 +25,8 @@ const dialog = useDialog();
 
 const showUpdateModal = ref(false);
 const pendingLatest = ref<ReleaseLatest | null>(null);
+const pendingChangelogs = ref<ReleaseChangelogItem[]>([]);
+const currentBuildNum = ref(0);
 
 function annSeenValue() {
   return state.settings.releaseAnnSeen;
@@ -31,8 +37,12 @@ function changelogLines(list: string[]) {
 }
 
 /** 有更新时的弹窗。force = 必须更新：不给「不再提示」、点遮罩不关。 */
-function showUpdate(latest: ReleaseLatest) {
+function showUpdate(
+  latest: ReleaseLatest,
+  changelogs: ReleaseChangelogItem[] = [],
+) {
   pendingLatest.value = latest;
+  pendingChangelogs.value = changelogs;
   showUpdateModal.value = true;
 }
 
@@ -45,13 +55,66 @@ function onDismissUpdate() {
 }
 
 /** 更新完成弹窗：只弹一次（记录已展示的构建号，之后自动不再弹）。 */
-function showUpdatedOnce(latest: ReleaseLatest) {
+function showUpdatedOnce(
+  latest: ReleaseLatest,
+  changelogs: ReleaseChangelogItem[] = [],
+) {
+  const ordered =
+    changelogs.length > 1
+      ? [...changelogs].sort((a, b) => (b.build ?? 0) - (a.build ?? 0))
+      : [];
   dialog.info({
     title: `已更新到 v${latest.version}`,
     content: () =>
-      h("div", [
-        h("p", { style: "margin:6px 0 2px" }, latest.changelog || "本次更新内容见软件内公告"),
-      ]),
+      ordered.length > 1
+        ? h(
+            "div",
+            { style: "max-height:260px;overflow-y:auto;margin-top:6px" },
+            ordered.map((item, idx) =>
+              h(
+                "div",
+                {
+                  style:
+                    idx < ordered.length - 1
+                      ? "padding:6px 0;border-bottom:1px solid rgba(255,255,255,0.08)"
+                      : "padding:6px 0 0",
+                },
+                [
+                  h(
+                    "div",
+                    { style: "display:flex;align-items:center;gap:6px;margin-bottom:4px" },
+                    [
+                      h("b", `v${item.version.replace(/^v/i, "")}`),
+                      h(
+                        "span",
+                        { style: "font-size:12px;opacity:.65" },
+                        `Build ${item.build}`,
+                      ),
+                      item.published_at
+                        ? h(
+                            "span",
+                            { style: "margin-left:auto;font-size:11.5px;opacity:.55" },
+                            item.published_at.slice(0, 10),
+                          )
+                        : null,
+                    ],
+                  ),
+                  h(
+                    "div",
+                    { style: "white-space:pre-wrap;word-break:break-word;line-height:1.6" },
+                    item.changelog || "暂无更新说明",
+                  ),
+                ],
+              ),
+            ),
+          )
+        : h("div", [
+            h(
+              "p",
+              { style: "margin:6px 0 2px;white-space:pre-wrap;word-break:break-word" },
+              latest.changelog || "本次更新内容见软件内公告",
+            ),
+          ]),
     positiveText: "知道了",
   });
 }
@@ -146,8 +209,9 @@ async function autoCheck() {
   try {
     const r = await api.releaseCheck();
     if (r.ok === false) return;
-    const build = Number((r as { build?: number }).build ?? 0);
+    const build = Number(r.build ?? 0);
     if (build <= 0) return; // 本地开发版不参与
+    currentBuildNum.value = build;
     const latest = r.latest;
     if (!latest) return;
     const dismissed = state.settings.updateDismissed;
@@ -159,10 +223,10 @@ async function autoCheck() {
         state.settings.updatePending = latest.build;
         void api.releaseState(state.settings.releaseAnnSeen, dismissed, latest.build);
       }
-      if (dismissed < latest.build) showUpdate(latest);
+      if (dismissed < latest.build) showUpdate(latest, r.changelogs ?? []);
     } else if (pending !== 0 && pending <= build) {
       // 之前在用旧版时提示过更新，现在追上了：弹一次「已更新」就清账
-      showUpdatedOnce(latest);
+      showUpdatedOnce(latest, r.changelogs ?? []);
       state.settings.updatePending = 0;
       void api.releaseState(state.settings.releaseAnnSeen, dismissed, 0);
     }
@@ -212,6 +276,9 @@ onMounted(() => {
   <UpdateModal
     v-model:show="showUpdateModal"
     :latest="pendingLatest"
+    :changelogs="pendingChangelogs"
+    :current-version="state.version"
+    :current-build="currentBuildNum"
     :pan-url="state.settings.release.pan"
     :github-url="state.settings.release.github"
     :show-dismiss="true"

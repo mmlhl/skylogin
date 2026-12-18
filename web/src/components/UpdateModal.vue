@@ -7,6 +7,7 @@ import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { NAlert, NButton, NModal, NProgress, NTag } from "naive-ui";
 import {
   api,
+  type ReleaseChangelogItem,
   type ReleaseDownloadState,
   type ReleaseLatest,
 } from "../api/client";
@@ -15,11 +16,17 @@ const props = withDefaults(
   defineProps<{
     show: boolean;
     latest: ReleaseLatest | null;
+    changelogs?: ReleaseChangelogItem[];
+    currentVersion?: string;
+    currentBuild?: number;
     panUrl?: string;
     githubUrl?: string;
     showDismiss?: boolean;
   }>(),
   {
+    changelogs: () => [],
+    currentVersion: "",
+    currentBuild: 0,
     panUrl: "",
     githubUrl: "",
     showDismiss: false,
@@ -103,6 +110,40 @@ const isBusy = computed(
 const canClose = computed(() => !isBusy.value && !props.latest?.force);
 
 const canInAppUpdate = computed(() => Boolean(props.latest?.direct_url?.trim()));
+
+function normalizeVersion(v?: string): string {
+  if (!v) return "";
+  return v.trim().replace(/^v/i, "").split("+")[0];
+}
+
+const isSameVersionRevision = computed(() => {
+  if (!props.latest || !props.currentVersion || !props.currentBuild) {
+    return false;
+  }
+  if (props.currentBuild <= 0 || props.latest.build <= props.currentBuild) {
+    return false;
+  }
+  const cur = normalizeVersion(props.currentVersion);
+  const next = normalizeVersion(props.latest.version);
+  return Boolean(cur && next && cur === next);
+});
+
+const effectiveChangelogs = computed<ReleaseChangelogItem[]>(() => {
+  if (props.changelogs && props.changelogs.length > 0) {
+    return [...props.changelogs].sort((a, b) => (b.build ?? 0) - (a.build ?? 0));
+  }
+  if (props.latest?.changelog) {
+    return [
+      {
+        version: props.latest.version,
+        build: props.latest.build,
+        changelog: props.latest.changelog,
+        published_at: props.latest.published_at,
+      },
+    ];
+  }
+  return [];
+});
 
 const resolvedGithubUrl = computed(
   () => props.latest?.download_url || props.githubUrl || "",
@@ -360,6 +401,22 @@ onBeforeUnmount(cleanupTimers);
             Build {{ latest.build }}
           </n-tag>
           <n-tag
+            v-if="isSameVersionRevision"
+            size="small"
+            :bordered="false"
+            class="um-tag-revision"
+          >
+            同版本修订 Build {{ currentBuild }} → {{ latest.build }}
+          </n-tag>
+          <n-tag
+            v-if="effectiveChangelogs.length > 1"
+            size="small"
+            type="info"
+            :bordered="false"
+          >
+            跨越 {{ effectiveChangelogs.length }} 个版本
+          </n-tag>
+          <n-tag
             v-if="latest.size && latest.size > 0"
             size="small"
             :bordered="false"
@@ -375,7 +432,29 @@ onBeforeUnmount(cleanupTimers);
 
     <div v-if="latest" class="um-body">
       <div class="um-changelog">
-        {{ latest.changelog || "暂无更新说明" }}
+        <template v-if="effectiveChangelogs.length > 1">
+          <div
+            v-for="item in effectiveChangelogs"
+            :key="`${item.version}-${item.build}`"
+            class="um-cl-item"
+          >
+            <div class="um-cl-head">
+              <strong class="um-cl-ver">v{{ item.version.replace(/^v/i, "") }}</strong>
+              <n-tag size="tiny" :bordered="false" class="um-cl-build">
+                Build {{ item.build }}
+              </n-tag>
+              <span v-if="item.published_at" class="um-cl-date">
+                {{ item.published_at.slice(0, 10) }}
+              </span>
+            </div>
+            <div class="um-cl-body">
+              {{ item.changelog || "暂无更新说明" }}
+            </div>
+          </div>
+        </template>
+        <div v-else class="um-cl-body">
+          {{ effectiveChangelogs[0]?.changelog || latest.changelog || "暂无更新说明" }}
+        </div>
       </div>
 
       <div v-if="showProgressSection" class="um-progress-box">
@@ -581,7 +660,11 @@ onBeforeUnmount(cleanupTimers);
 .um-tags {
   display: inline-flex;
   align-items: center;
+  flex-wrap: wrap;
   gap: 6px;
+}
+.um-tag-revision {
+  color: var(--dim, #c9c6c0);
 }
 .um-body {
   display: flex;
@@ -598,6 +681,40 @@ onBeforeUnmount(cleanupTimers);
   color: var(--dim, #c9c6c0);
   font-size: 13px;
   line-height: 1.65;
+  word-break: break-word;
+}
+.um-cl-item {
+  padding: 8px 0;
+  border-bottom: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+}
+.um-cl-item:first-child {
+  padding-top: 0;
+}
+.um-cl-item:last-child {
+  padding-bottom: 0;
+  border-bottom: none;
+}
+.um-cl-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+.um-cl-ver {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #f4f2ef);
+}
+.um-cl-build {
+  color: var(--faint, #8f8a80);
+}
+.um-cl-date {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--faint, #6d6a65);
+  font-variant-numeric: tabular-nums;
+}
+.um-cl-body {
   white-space: pre-wrap;
   word-break: break-word;
 }

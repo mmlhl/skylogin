@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -120,14 +121,127 @@ type Latest struct {
 	PublishedAt    string `json:"published_at"`
 }
 
+// VersionChangelog 是云端返回的单版本更新日志条目。
+type VersionChangelog struct {
+	Version     string `json:"version"`
+	Build       int    `json:"build"`
+	Changelog   string `json:"changelog"`
+	PublishedAt string `json:"published_at"`
+}
+
+// CheckResult 是版本检查的完整响应（含多版本增量更新日志）。
+type CheckResult struct {
+	HasUpdate  bool               `json:"has_update"`
+	Latest     *Latest            `json:"latest"`
+	Changelogs []VersionChangelog `json:"changelogs,omitempty"`
+}
+
+// parseSemver 解析语义化版本号（允许前导 v/V 与 +... / -... 后缀，支持 2 段或 3 段整数）。
+func parseSemver(raw string) ([3]int, bool) {
+	var out [3]int
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return out, false
+	}
+	if s[0] == 'v' || s[0] == 'V' {
+		s = s[1:]
+	}
+	if idx := strings.IndexAny(s, "+-"); idx >= 0 {
+		s = s[:idx]
+	}
+	parts := strings.Split(s, ".")
+	if len(parts) < 2 || len(parts) > 3 {
+		return out, false
+	}
+	for i, p := range parts {
+		if p == "" {
+			return out, false
+		}
+		for j := 0; j < len(p); j++ {
+			if p[j] < '0' || p[j] > '9' {
+				return out, false
+			}
+		}
+		n, err := strconv.Atoi(p)
+		if err != nil || n < 0 {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
+}
+
+// CompareSemver 比较两个语义化版本号的大小。
+// 会忽略前导 v/V 与 +... / -... 后缀，支持 major.minor[.patch]（patch 默认为 0）。
+// a > b 返回 (1, true)，a < b 返回 (-1, true)，相等返回 (0, true)；任一方非法返回 (0, false)。
+func CompareSemver(a, b string) (int, bool) {
+	pa, okA := parseSemver(a)
+	pb, okB := parseSemver(b)
+	if !okA || !okB {
+		return 0, false
+	}
+	for i := 0; i < 3; i++ {
+		if pa[i] > pb[i] {
+			return 1, true
+		}
+		if pa[i] < pb[i] {
+			return -1, true
+		}
+	}
+	return 0, true
+}
+
+// CheckUpdateDetailed 用本地构建号与当前版本号查询云端最新版本及多版本更新日志。
+func CheckUpdateDetailed(build int, currentVersion string, sinceBuild int) (*CheckResult, error) {
+	endpoint := apiBase + "/version/check?build=" + fmtInt(build)
+	if v := strings.TrimSpace(currentVersion); v != "" {
+		endpoint += "&version=" + url.QueryEscape(v)
+	}
+	if sinceBuild > 0 {
+		endpoint += "&since_build=" + fmtInt(sinceBuild)
+	}
+
+	var res CheckResult
+	if err := getJSON(endpoint, &res, 0); err != nil {
+		return nil, err
+	}
+	if res.Latest != nil {
+		cmp, ok := CompareSemver(res.Latest.Version, currentVersion)
+		if build <= 0 {
+			if ok {
+				res.HasUpdate = cmp > 0
+			}
+		} else {
+			if ok && cmp < 0 {
+				res.HasUpdate = false
+			} else if ok && cmp > 0 {
+				res.HasUpdate = true
+			} else {
+				res.HasUpdate = res.Latest.Build > build
+			}
+		}
+		if !res.HasUpdate {
+			res.Latest.Force = false
+		}
+		if res.HasUpdate && len(res.Changelogs) == 0 && strings.TrimSpace(res.Latest.Changelog) != "" {
+			res.Changelogs = []VersionChangelog{{
+				Version:     res.Latest.Version,
+				Build:       res.Latest.Build,
+				Changelog:   res.Latest.Changelog,
+				PublishedAt: res.Latest.PublishedAt,
+			}}
+		}
+	} else {
+		res.HasUpdate = false
+	}
+	return &res, nil
+}
+
 // CheckUpdate 用本地构建号查询云端最新版本。
 // 返回 (最新版本信息, 是否有更新, 错误)；云端没登记过版本时 latest 为 nil。
 func CheckUpdate(build int) (*Latest, bool, error) {
-	var res struct {
-		HasUpdate bool    `json:"has_update"`
-		Latest    *Latest `json:"latest"`
-	}
-	if err := getJSON(apiBase+"/version/check?build="+fmtInt(build), &res, 0); err != nil {
+	res, err := CheckUpdateDetailed(build, "", 0)
+	if err != nil {
 		return nil, false, err
 	}
 	if res.Latest == nil {
