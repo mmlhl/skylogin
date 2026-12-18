@@ -258,9 +258,11 @@ export const api = {
       `/api/release/provenance?refresh=${refresh ? "1" : "0"}`,
     ),
 
-  /** 设置启动器运行模式或重置已记住的版本冲突策略 */
+  /** 设置启动器运行模式或更新版本冲突处理策略 */
   releaseSetInstallMode: (opts: {
     mode?: "" | "managed" | "portable";
+    olderAction?: "" | "launch_managed";
+    newerAction?: "" | "auto_replace";
     resetRemembered?: boolean;
     migrateNow?: boolean;
   }) =>

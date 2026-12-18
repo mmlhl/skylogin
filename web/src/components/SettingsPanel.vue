@@ -279,27 +279,12 @@ const isManagedMode = computed(() => {
 const installModeDesc = computed(() => {
   const info = provenanceInfo.value;
   if (info?.isDevBuild) {
-    return "当前为本地构建，默认原地绿色运行（不影响数据目录正式版）";
+    return "当前为本地编译版本，默认原地绿色运行（不影响固定位置中的正式版启动器）";
   }
   if (info?.installMode === "portable") {
-    return "当前为纯绿色原地运行模式（不复制到数据目录，更新时原地替换）";
+    return "当前为纯绿色原地运行模式（不复制启动器，应用内更新时原地替换）";
   }
-  return "当前为数据目录托管模式（升级后快捷方式无需重建）";
-});
-
-const hasRememberedPolicy = computed(() =>
-  Boolean(provenanceInfo.value?.olderAction || provenanceInfo.value?.newerAction),
-);
-
-const rememberedPolicyDesc = computed(() => {
-  const parts: string[] = [];
-  if (provenanceInfo.value?.olderAction === "launch_managed") {
-    parts.push("启动旧版文件时自动拉起数据目录最新版");
-  }
-  if (provenanceInfo.value?.newerAction === "auto_replace") {
-    parts.push("启动正版新版文件时自动更新数据目录");
-  }
-  return parts.length > 0 ? parts.join("；") : "每次启动不同版本时弹窗询问";
+  return "当前为固定位置运行模式（升级后桌面快捷方式无需重建）";
 });
 
 async function setInstallMode(mode: "managed" | "portable") {
@@ -317,26 +302,42 @@ async function setInstallMode(mode: "managed" | "portable") {
     }
     provenanceInfo.value = r;
     if (mode === "managed") {
-      message.success("已切换为数据目录托管模式，新建快捷方式将指向固定路径");
+      message.success("已切换为固定位置运行模式，新建快捷方式将指向固定路径");
     } else {
-      message.success("已切换为绿色原地运行模式，后续启动将直接从当前位置运行");
+      message.success("已切换为当前位置绿色运行模式，后续启动将直接从当前位置运行");
     }
   } finally {
     savingInstallMode.value = false;
   }
 }
 
-async function resetInstallPolicy() {
-  if (savingInstallMode.value || !hasRememberedPolicy.value) return;
+async function setConflictPolicy(patch: {
+  olderAction?: "" | "launch_managed";
+  newerAction?: "" | "auto_replace";
+}) {
+  if (savingInstallMode.value) return;
+  const info = provenanceInfo.value;
+  if (
+    patch.olderAction !== undefined &&
+    (info?.olderAction ?? "") === patch.olderAction
+  ) {
+    return;
+  }
+  if (
+    patch.newerAction !== undefined &&
+    (info?.newerAction ?? "") === patch.newerAction
+  ) {
+    return;
+  }
   savingInstallMode.value = true;
   try {
-    const r = await api.releaseSetInstallMode({ resetRemembered: true });
+    const r = await api.releaseSetInstallMode(patch);
     if (r.ok === false) {
-      message.error(r.message || "重置失败");
+      message.error(r.message || "更新版本冲突策略失败");
       return;
     }
     provenanceInfo.value = r;
-    message.success("已重置，下次遇到不同版本将重新弹窗询问");
+    message.success("已更新版本冲突处理策略");
   } finally {
     savingInstallMode.value = false;
   }
@@ -742,15 +743,15 @@ async function doImport() {
             </section>
 
             <section class="card-group">
-              <h3 class="card-title">运行方式</h3>
+              <h3 class="card-title">启动器运行方式</h3>
               <div class="card">
                 <div class="srow srow-wrap">
                   <div class="srow-meta">
                     <div class="srow-title">
-                      <span>启动器运行模式</span>
+                      <span>启动器运行位置</span>
                       <span
                         class="tip-dot"
-                        title="数据目录托管：固定在数据目录运行，桌面快捷方式升级后永不失效。绿色原地运行：不复制到数据目录，直接从当前位置启动，应用内更新时原地替换当前程序。本地开发/自打包构建始终默认原地运行。"
+                        title="固定位置运行（推荐）：将启动器程序复制到固定目录运行（不影响账号与配置数据），后续应用内更新后桌面快捷方式永不失效。当前位置绿色运行：不复制启动器，直接从当前位置启动，应用内更新时原地替换当前程序。本地自编译版本始终默认原地绿色运行。"
                       >
                         ?
                       </span>
@@ -770,7 +771,7 @@ async function doImport() {
                         :disabled="savingInstallMode"
                         @click="setInstallMode('managed')"
                       >
-                        托管到数据目录
+                        固定位置运行
                       </button>
                       <button
                         type="button"
@@ -778,26 +779,67 @@ async function doImport() {
                         :disabled="savingInstallMode"
                         @click="setInstallMode('portable')"
                       >
-                        绿色原地运行
+                        当前位置绿色运行
                       </button>
                     </div>
                   </div>
                 </div>
 
-                <div class="srow">
+                <div v-if="provenanceInfo?.installMode !== 'portable'" class="srow srow-wrap">
                   <div class="srow-meta">
-                    <div class="srow-title">版本冲突处理记忆</div>
-                    <div class="srow-desc">{{ rememberedPolicyDesc }}</div>
+                    <div class="srow-title">手动打开新版启动器时</div>
+                    <div class="srow-desc">
+                      手动下载新版启动器并双击打开时，是否自动替换已安装的启动器（未通过官方正版校验时始终弹窗提示）
+                    </div>
                   </div>
                   <div class="srow-ctrl">
-                    <button
-                      type="button"
-                      class="ctrl-btn"
-                      :disabled="savingInstallMode || !hasRememberedPolicy"
-                      @click="resetInstallPolicy"
-                    >
-                      重置为每次询问
-                    </button>
+                    <div class="segs">
+                      <button
+                        type="button"
+                        :class="{ on: !provenanceInfo?.newerAction }"
+                        :disabled="savingInstallMode"
+                        @click="setConflictPolicy({ newerAction: '' })"
+                      >
+                        每次询问
+                      </button>
+                      <button
+                        type="button"
+                        :class="{ on: provenanceInfo?.newerAction === 'auto_replace' }"
+                        :disabled="savingInstallMode"
+                        @click="setConflictPolicy({ newerAction: 'auto_replace' })"
+                      >
+                        自动替换（仅正版）
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
+                <div v-if="provenanceInfo?.installMode !== 'portable'" class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">手动打开旧版启动器时</div>
+                    <div class="srow-desc">
+                      误点桌面或下载目录中的旧版启动器时，是否直接拉起已安装的最新版本
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <div class="segs">
+                      <button
+                        type="button"
+                        :class="{ on: !provenanceInfo?.olderAction }"
+                        :disabled="savingInstallMode"
+                        @click="setConflictPolicy({ olderAction: '' })"
+                      >
+                        每次询问
+                      </button>
+                      <button
+                        type="button"
+                        :class="{ on: provenanceInfo?.olderAction === 'launch_managed' }"
+                        :disabled="savingInstallMode"
+                        @click="setConflictPolicy({ olderAction: 'launch_managed' })"
+                      >
+                        直接启动新版
+                      </button>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1034,9 +1076,9 @@ async function doImport() {
                       <span class="prov-managed">
                         {{
                           provenanceInfo.isManaged
-                            ? "已托管至数据目录，升级后桌面快捷方式无需重建"
+                            ? "启动器运行于固定安装位置，升级后桌面快捷方式无需重建"
                             : provenanceInfo.installMode === "portable"
-                              ? "当前为绿色原地运行模式（更新将原地替换当前文件）"
+                              ? "当前为纯绿色原地运行模式（应用内更新将原地替换当前启动器）"
                               : "当前从外部路径运行"
                         }}
                       </span>

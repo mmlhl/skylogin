@@ -187,6 +187,10 @@ func TestHasDifferentManagedVersion_PortableMode(t *testing.T) {
 	}
 }
 
+func strPtr(s string) *string {
+	return &s
+}
+
 func TestUpdateInstallMode(t *testing.T) {
 	setupInstallTempDir(t)
 	// 预设缓存避免测试过程中触发真实网络溯源验证。
@@ -201,8 +205,14 @@ func TestUpdateInstallMode(t *testing.T) {
 		provMu.Unlock()
 	}()
 
-	if _, err := UpdateInstallMode("invalid", false, false); err == nil {
+	if _, err := UpdateInstallMode(InstallModeUpdate{Mode: strPtr("invalid")}); err == nil {
 		t.Fatal("传入非法 mode 时应返回错误")
+	}
+	if _, err := UpdateInstallMode(InstallModeUpdate{OlderAction: strPtr("invalid")}); err == nil {
+		t.Fatal("传入非法 olderAction 时应返回错误")
+	}
+	if _, err := UpdateInstallMode(InstallModeUpdate{NewerAction: strPtr("invalid")}); err == nil {
+		t.Fatal("传入非法 newerAction 时应返回错误")
 	}
 
 	if err := writeInstallPrefs(InstallPrefs{
@@ -214,7 +224,7 @@ func TestUpdateInstallMode(t *testing.T) {
 	}
 
 	// 仅重置记住的选择时应保留当前 Mode。
-	info, err := UpdateInstallMode(InstallModeAuto, true, false)
+	info, err := UpdateInstallMode(InstallModeUpdate{ResetRemembered: true})
 	if err != nil {
 		t.Fatalf("UpdateInstallMode(resetRemembered) 失败: %v", err)
 	}
@@ -225,8 +235,35 @@ func TestUpdateInstallMode(t *testing.T) {
 		t.Fatalf("resetRemembered 后动作应为空，got older=%v newer=%v", info["olderAction"], info["newerAction"])
 	}
 
+	// 直接设置 olderAction 与 newerAction。
+	info, err = UpdateInstallMode(InstallModeUpdate{
+		OlderAction: strPtr(ConflictActionLaunchManaged),
+		NewerAction: strPtr(ConflictActionAutoReplace),
+	})
+	if err != nil {
+		t.Fatalf("直接设置 olderAction/newerAction 失败: %v", err)
+	}
+	if info["installMode"] != InstallModeManaged {
+		t.Fatalf("仅设置冲突动作不应改变 installMode，got %v", info["installMode"])
+	}
+	if info["olderAction"] != ConflictActionLaunchManaged || info["newerAction"] != ConflictActionAutoReplace {
+		t.Fatalf("设置冲突动作后不匹配: got older=%v newer=%v", info["olderAction"], info["newerAction"])
+	}
+
+	// 单独重置回每次询问（""）。
+	info, err = UpdateInstallMode(InstallModeUpdate{
+		OlderAction: strPtr(ConflictActionAsk),
+		NewerAction: strPtr(ConflictActionAsk),
+	})
+	if err != nil {
+		t.Fatalf("清空 olderAction/newerAction 失败: %v", err)
+	}
+	if info["olderAction"] != "" || info["newerAction"] != "" {
+		t.Fatalf("清空后动作应为空，got older=%v newer=%v", info["olderAction"], info["newerAction"])
+	}
+
 	// 切换到 portable 模式。
-	info, err = UpdateInstallMode(InstallModePortable, false, false)
+	info, err = UpdateInstallMode(InstallModeUpdate{Mode: strPtr(InstallModePortable)})
 	if err != nil {
 		t.Fatalf("切换到 portable 失败: %v", err)
 	}
@@ -235,7 +272,10 @@ func TestUpdateInstallMode(t *testing.T) {
 	}
 
 	// 切回 managed 且 migrateNow=true：应把当前 exe 复制到 managedExePath 并写入 install.json。
-	info, err = UpdateInstallMode(InstallModeManaged, false, true)
+	info, err = UpdateInstallMode(InstallModeUpdate{
+		Mode:       strPtr(InstallModeManaged),
+		MigrateNow: true,
+	})
 	if err != nil {
 		t.Fatalf("migrateNow 切换到 managed 失败: %v", err)
 	}

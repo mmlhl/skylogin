@@ -411,14 +411,14 @@ func replaceManagedExe(curExe, curSHA, managed string, incomingProv release.Prov
 	hadManaged := fileExists(managed)
 	if hadManaged {
 		if err := os.Rename(managed, oldPath); err != nil {
-			return fmt.Errorf("备份数据目录旧版本失败: %w", err)
+			return fmt.Errorf("备份固定位置旧版本失败: %w", err)
 		}
 	}
 	if err := copyFileAtomic(curExe, managed); err != nil {
 		if hadManaged {
 			_ = os.Rename(oldPath, managed)
 		}
-		return fmt.Errorf("替换数据目录版本失败: %w", err)
+		return fmt.Errorf("替换固定位置版本失败: %w", err)
 	}
 	if incomingProv.Status == release.ProvenanceVerified && len(incomingBundle) > 0 {
 		_ = writeFileAtomic(managedBundlePath(), incomingBundle)
@@ -493,17 +493,17 @@ func EnsureManagedInstall(rawArgs []string) bool {
 	if !fileExists(managed) {
 		if prefs.Mode == InstallModeAuto {
 			btnID, _, dlgErr := win.ShowTaskDialogWithCheck(win.TaskDialogOptions{
-				Title:       "光遇账号登录器 - 选择运行方式",
+				Title:       "光遇账号登录器 - 选择启动器运行方式",
 				MainIcon:    win.TaskIconInformation,
-				Instruction: "首次启动：请选择程序运行方式",
-				Content:     "• 托管到数据目录（推荐）：复制到数据目录运行，桌面快捷方式与应用内更新路径永不失效。\n• 保持当前位置绿色运行：不复制到数据目录，直接从当前位置启动；应用内更新时原地替换当前文件。\n\n此选择将被记住，后续可随时在「设置 -> 外观与启动」中修改。",
-				Footer:      "数据目录路径：" + managed,
+				Instruction: "首次启动：是否将启动器放到固定位置？",
+				Content:     "• 放到固定位置运行（推荐）：将启动器程序复制到固定目录运行（不影响账号与配置数据），后续应用内更新后，桌面快捷方式永不失效。\n• 保持当前位置绿色运行：不复制启动器，直接从当前位置启动；应用内更新将原地替换当前程序。\n\n此选择将被记住，后续可随时在「设置 -> 外观与启动」中修改。",
+				Footer:      "启动器固定位置：" + managed,
 				DefaultID:   201,
 				UseCmdLinks: true,
 				AllowCancel: true,
 				Buttons: []win.TaskDialogButton{
-					{ID: 201, Text: "托管到数据目录并启动（推荐）\n复制程序到数据目录运行，升级后快捷方式无需重新创建"},
-					{ID: 202, Text: "保持当前位置绿色运行\n不复制到数据目录，直接从当前路径启动"},
+					{ID: 201, Text: "将启动器放到固定位置并启动（推荐）\n复制启动器程序到固定位置运行，升级后桌面快捷方式无需重建"},
+					{ID: 202, Text: "保持当前位置绿色运行\n不复制启动器，直接从当前路径启动"},
 				},
 			})
 			if dlgErr != nil {
@@ -599,12 +599,12 @@ func EnsureManagedInstall(rawArgs []string) bool {
 	}
 
 	content := fmt.Sprintf(
-		"当前启动文件：%s（构建 %d）｜%s\n数据目录版本：%s（构建 %s）｜%s",
+		"当前双击的启动器：%s（构建 %d）｜%s\n已安装的启动器：%s（构建 %s）｜%s",
 		curVerText, curBuild, incomingProv.Summary,
 		instVerText, instBuildText, installedStatusText,
 	)
 	if warnUnverified {
-		content += "\n\n⚠ 安全提示：数据目录当前版本为官方构建，而本次启动的文件未通过官方正版构建校验（可能是第三方修改版、离线状态或尚未发布）。如您确认信任该文件，仍可选择替换。"
+		content += "\n\n⚠ 安全提示：当前已安装的启动器为官方构建，而您本次打开的文件未通过官方正版构建校验（可能是第三方修改版、离线状态或尚未发布）。如您确认信任该文件，仍可选择替换。"
 	}
 
 	mainIcon := win.TaskIconInformation
@@ -617,19 +617,19 @@ func EnsureManagedInstall(rawArgs []string) bool {
 	}
 
 	btnID, checked, dlgErr := win.ShowTaskDialogWithCheck(win.TaskDialogOptions{
-		Title:            "光遇账号登录器 - 检测到不同版本",
+		Title:            "光遇账号登录器 - 检测到不同版本的启动器",
 		MainIcon:         mainIcon,
-		Instruction:      "当前启动的版本与数据目录中已安装的版本不一致",
+		Instruction:      "当前打开的启动器与已安装的启动器版本不一致",
 		Content:          content,
-		Footer:           "数据目录路径：" + managed,
-		VerificationText: "记住我的选择（后续可在「设置 -> 外观与启动」中修改或重置）",
+		Footer:           "已安装启动器位置：" + managed,
+		VerificationText: "记住此次操作，后续遇到同情况不再提示（可在「设置 -> 外观与启动」中更改）",
 		UseCmdLinks:      true,
 		AllowCancel:      true,
 		DefaultID:        defaultID,
 		Buttons: []win.TaskDialogButton{
-			{ID: 101, Text: "替换数据目录中的版本并启动\n将当前程序复制到数据目录，已有桌面快捷方式将自动指向新版本"},
-			{ID: 102, Text: "保留数据目录现有版本并启动\n不覆盖现有程序，直接启动数据目录中的版本"},
-			{ID: 103, Text: "从当前位置绿色运行（不替换）\n不改动数据目录文件；勾选下方「记住」将切换为纯绿色原地运行模式"},
+			{ID: 101, Text: "替换为当前启动器并启动\n用本次打开的启动器覆盖已安装版本，已有桌面快捷方式将自动指向新版本"},
+			{ID: 102, Text: "保留已安装的启动器并启动\n不覆盖，直接启动固定位置中已安装的启动器"},
+			{ID: 103, Text: "仅从当前位置绿色运行（不替换）\n不改动已安装的启动器；勾选下方「记住」将切换为纯绿色原地运行模式"},
 		},
 	})
 	if dlgErr != nil {
@@ -843,23 +843,45 @@ func CurrentProvenanceInfo(refresh bool) map[string]any {
 	return buildProvenanceInfoMap(prov, managed, curExe, isManaged)
 }
 
-// UpdateInstallMode 更新运行模式偏好、重置冲突记住动作，或立即将当前外部可执行文件托管到数据目录。
-func UpdateInstallMode(mode string, resetRemembered bool, migrateNow bool) (map[string]any, error) {
-	mode = strings.TrimSpace(mode)
-	if mode != InstallModeAuto && mode != InstallModeManaged && mode != InstallModePortable {
-		return nil, fmt.Errorf("不支持的运行模式：%s", mode)
-	}
+// InstallModeUpdate 描述更新运行模式偏好与版本冲突处理策略的请求参数。
+type InstallModeUpdate struct {
+	Mode            *string `json:"mode,omitempty"`
+	OlderAction     *string `json:"olderAction,omitempty"`
+	NewerAction     *string `json:"newerAction,omitempty"`
+	ResetRemembered bool    `json:"resetRemembered,omitempty"`
+	MigrateNow      bool    `json:"migrateNow,omitempty"`
+}
 
+// UpdateInstallMode 更新运行模式偏好、版本冲突处理策略、重置冲突记住动作，或立即将当前外部启动器复制到固定位置。
+func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 	prefs := readInstallPrefs()
-	if mode != "" {
+	if req.Mode != nil {
+		mode := strings.TrimSpace(*req.Mode)
+		if mode != InstallModeAuto && mode != InstallModeManaged && mode != InstallModePortable {
+			return nil, fmt.Errorf("不支持的运行模式：%s", mode)
+		}
 		prefs.Mode = mode
 	}
-	if resetRemembered {
+	if req.OlderAction != nil {
+		older := strings.TrimSpace(*req.OlderAction)
+		if older != ConflictActionAsk && older != ConflictActionLaunchManaged {
+			return nil, fmt.Errorf("不支持的旧版本处理策略：%s", older)
+		}
+		prefs.OlderAction = older
+	}
+	if req.NewerAction != nil {
+		newer := strings.TrimSpace(*req.NewerAction)
+		if newer != ConflictActionAsk && newer != ConflictActionAutoReplace {
+			return nil, fmt.Errorf("不支持的新版本处理策略：%s", newer)
+		}
+		prefs.NewerAction = newer
+	}
+	if req.ResetRemembered {
 		prefs.OlderAction = ConflictActionAsk
 		prefs.NewerAction = ConflictActionAsk
 	}
 
-	if migrateNow {
+	if req.MigrateNow {
 		curExe, err := os.Executable()
 		if err != nil {
 			return nil, fmt.Errorf("定位当前可执行文件失败：%w", err)
@@ -877,14 +899,14 @@ func UpdateInstallMode(mode string, resetRemembered bool, migrateNow bool) (map[
 			hadManaged := fileExists(managed)
 			if hadManaged {
 				if err := os.Rename(managed, oldPath); err != nil {
-					return nil, fmt.Errorf("备份数据目录已有版本失败：%w", err)
+					return nil, fmt.Errorf("备份固定位置已有版本失败：%w", err)
 				}
 			}
 			if err := copyFileAtomic(curExe, managed); err != nil {
 				if hadManaged {
 					_ = os.Rename(oldPath, managed)
 				}
-				return nil, fmt.Errorf("复制到数据目录失败：%w", err)
+				return nil, fmt.Errorf("复制到固定位置失败：%w", err)
 			}
 			if hadManaged {
 				_ = os.Remove(oldPath)

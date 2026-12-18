@@ -290,9 +290,17 @@ func RunUI(title string) error {
 		SetMaskTitles:            setMaskTitlesOn,
 		GetBuild:                 func() int { return buildNumber() },
 		SetReleaseState:          setReleaseState,
-		GetProvenance:            CurrentProvenanceInfo,
-		UpdateInstallMode:        UpdateInstallMode,
-		StartReleaseDownload:     StartAppUpdateDownload,
+		GetProvenance: CurrentProvenanceInfo,
+		UpdateInstallMode: func(mode, olderAction, newerAction *string, resetRemembered, migrateNow bool) (map[string]any, error) {
+			return UpdateInstallMode(InstallModeUpdate{
+				Mode:            mode,
+				OlderAction:     olderAction,
+				NewerAction:     newerAction,
+				ResetRemembered: resetRemembered,
+				MigrateNow:      migrateNow,
+			})
+		},
+		StartReleaseDownload: StartAppUpdateDownload,
 		GetReleaseDownloadStatus: GetAppUpdateDownloadStatus,
 		CancelReleaseDownload:    CancelAppUpdateDownload,
 		ApplyReleaseUpdate:       ApplyAppUpdate,
