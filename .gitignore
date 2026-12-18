@@ -68,6 +68,7 @@ __pycache__/
 # AI 文档（只在本机，不提交）
 /AGENTS.md
 /.ai/
+/docs/HANDOFF.md
 
 
 
