@@ -91,7 +91,7 @@ function toggle(a: Account) {
               </p>
               <div class="bacts">
                 <button v-if="a.running" class="btn primary stop" @click="store.stop(a.id)"><Square />停止运行</button>
-                <button v-else class="btn primary" @click="store.launch(a.id)"><Play />启动光遇</button>
+                <button v-else class="btn primary" :disabled="!!store.launchingId" @click="store.launch(a.id)"><Play />{{ store.launchingId === a.id ? "启动中…" : "启动光遇" }}</button>
                 <button class="btn" @click="store.refreshCred(a.id)"><RefreshCw />刷新凭证</button>
                 <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
                 <button class="ico" title="游戏设置（画质 / 帧率）" @click="demoUi.openQuality(a.id)"><SlidersHorizontal /></button>
@@ -358,6 +358,7 @@ function toggle(a: Account) {
     margin-left: auto;
   }
 }
+.btn.primary:disabled { opacity: 0.65; cursor: wait; }
 .banner.current { box-shadow:inset 3px 0 0 var(--acc); }
 .banner.picked { background:color-mix(in srgb,var(--acc) 5%,var(--s1)); }
 .brow:focus-visible,.banner button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; border-radius:8px; }

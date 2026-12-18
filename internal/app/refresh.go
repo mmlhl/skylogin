@@ -35,7 +35,7 @@ func refreshAccount(acc Account) (Account, error) {
 	}
 
 	var tok map[string]any
-	if err := retry(3, 800*time.Millisecond, func() error {
+	if err := retry(2, 500*time.Millisecond, func() error {
 		var e error
 		tok, e = huawei.GetAccessToken(acc.ServiceToken, protocol.Get().HuaweiPackage, protocol.Get().HuaweiAppID, dev.Udid16())
 		return e
@@ -48,7 +48,7 @@ func refreshAccount(acc Account) (Account, error) {
 	}
 
 	var sign map[string]any
-	if err := retry(3, 800*time.Millisecond, func() error {
+	if err := retry(2, 500*time.Millisecond, func() error {
 		var e error
 		sign, e = huawei.GetGameSession(accessToken, profile.HuaweiAppID, dev.PhoneType, dev)
 		return e
@@ -71,7 +71,7 @@ func refreshAccount(acc Account) (Account, error) {
 		acc.OpenID = oid
 	}
 	acc.UpdatedAt = time.Now().Unix()
-	_ = saveAccount(acc)
+	_ = saveAccountKeepCurrent(acc)
 	return acc, nil
 }
 
@@ -85,7 +85,7 @@ func refreshChannelScannedAccount(acc Account) (Account, error) {
 		return acc, err
 	}
 	var sign map[string]any
-	if err := retry(3, 800*time.Millisecond, func() error {
+	if err := retry(2, 500*time.Millisecond, func() error {
 		var e error
 		sign, e = huawei.GetGameSession(acc.AccessToken, profile.HuaweiAppID, dev.PhoneType, dev)
 		return e
@@ -106,7 +106,7 @@ func refreshChannelScannedAccount(acc Account) (Account, error) {
 		acc.OpenID = oid
 	}
 	acc.UpdatedAt = time.Now().Unix()
-	_ = saveAccount(acc)
+	_ = saveAccountKeepCurrent(acc)
 	logf("%s：渠道凭证已刷新（ts 换新）", displayName(acc))
 	return acc, nil
 }

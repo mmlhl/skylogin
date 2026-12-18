@@ -442,7 +442,24 @@ func (s *Server) Handler() http.Handler {
 	})
 
 	mux.HandleFunc("/api/launch", func(w http.ResponseWriter, r *http.Request) {
-		msg, err := s.hooks.Start()
+		var body struct {
+			ID string `json:"id"`
+		}
+		if r.Body != nil {
+			if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+				writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
+				return
+			}
+		}
+		var (
+			msg string
+			err error
+		)
+		if id := strings.TrimSpace(body.ID); id != "" && s.hooks.StartAccount != nil {
+			msg, err = s.hooks.StartAccount(id)
+		} else {
+			msg, err = s.hooks.Start()
+		}
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return

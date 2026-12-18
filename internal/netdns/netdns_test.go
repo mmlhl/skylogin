@@ -6,7 +6,11 @@ package netdns
 import (
 	"context"
 	"encoding/binary"
+	"errors"
+	"fmt"
+	"io"
 	"net"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -172,5 +176,175 @@ func TestParseDoHAnswer(t *testing.T) {
 	// 坏 JSON 不能 panic
 	if got := parseDoHAnswer([]byte(`not json`)); len(got) != 0 {
 		t.Fatalf("坏 JSON 不该返回地址: %v", got)
+	}
+}
+
+func TestNewTransportTimeoutsAndSingleton(t *testing.T) {
+	tr1 := NewTransport()
+	tr2 := NewTransport()
+	if tr1 == nil {
+		t.Fatal("NewTransport 不应返回 nil")
+	}
+	if tr1 != tr2 {
+		t.Fatal("NewTransport 应当返回同一个单例 Transport")
+	}
+	if tr1.IdleConnTimeout <= 0 || tr1.IdleConnTimeout > 30*time.Second {
+		t.Fatalf("IdleConnTimeout 不符合预期（应位于 (0, 30s]）: %v", tr1.IdleConnTimeout)
+	}
+	if tr1.ResponseHeaderTimeout <= 0 {
+		t.Fatalf("ResponseHeaderTimeout 应当大于 0: %v", tr1.ResponseHeaderTimeout)
+	}
+	if tr1.TLSHandshakeTimeout <= 0 {
+		t.Fatalf("TLSHandshakeTimeout 应当大于 0: %v", tr1.TLSHandshakeTimeout)
+	}
+	if tr1.ExpectContinueTimeout <= 0 {
+		t.Fatalf("ExpectContinueTimeout 应当大于 0: %v", tr1.ExpectContinueTimeout)
+	}
+}
+
+func TestInvalidateHostAndResetConnections(t *testing.T) {
+	clearCache()
+	t.Cleanup(clearCache)
+
+	putCache("a.example", []string{"1.1.1.1"}, nil, okTTL)
+	putCache("b.example", []string{"2.2.2.2"}, nil, okTTL)
+
+	InvalidateHost("a.example")
+	if _, _, ok := fromCache("a.example"); ok {
+		t.Fatal("InvalidateHost 后 a.example 缓存应当被清除")
+	}
+	if _, _, ok := fromCache("b.example"); !ok {
+		t.Fatal("InvalidateHost 不应影响其它域名的缓存")
+	}
+
+	_ = NewTransport()
+	ResetConnections()
+	if _, _, ok := fromCache("b.example"); ok {
+		t.Fatal("ResetConnections 后所有缓存应当被清空")
+	}
+
+	// 并发安全压测：并发读写缓存、InvalidateHost 与 ResetConnections 不应 panic 或数据损坏
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			host := fmt.Sprintf("host-%d.example", id%4)
+			for i := 0; i < 50; i++ {
+				putCache(host, []string{"127.0.0.1"}, nil, okTTL)
+				_, _, _ = fromCache(host)
+				if i%3 == 0 {
+					InvalidateHost(host)
+				}
+				if i%10 == 0 {
+					ResetConnections()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+}
+
+func TestRecoverOnError(t *testing.T) {
+	clearCache()
+	t.Cleanup(clearCache)
+	_ = NewTransport()
+
+	// 普通业务错误不应清空缓存
+	putCache("keep.example", []string{"1.2.3.4"}, nil, okTTL)
+	RecoverOnError(nil)
+	RecoverOnError(errors.New("普通业务错误：token 已失效"))
+	if _, _, ok := fromCache("keep.example"); !ok {
+		t.Fatal("普通业务错误不应导致 DNS 缓存被清空")
+	}
+
+	// context.DeadlineExceeded 应当清空缓存
+	RecoverOnError(fmt.Errorf("请求超时: %w", context.DeadlineExceeded))
+	if _, _, ok := fromCache("keep.example"); ok {
+		t.Fatal("context.DeadlineExceeded 应当触发 ResetConnections 清空缓存")
+	}
+
+	// 连接断开类错误也应当清空缓存
+	for _, err := range []error{
+		io.EOF,
+		errors.New("read tcp 127.0.0.1:12345: connection reset by peer"),
+		errors.New("net/http: timeout awaiting response headers"),
+	} {
+		putCache("conn.example", []string{"1.2.3.4"}, nil, okTTL)
+		RecoverOnError(err)
+		if _, _, ok := fromCache("conn.example"); ok {
+			t.Fatalf("可恢复网络错误 %q 应当清空缓存", err)
+		}
+	}
+}
+
+func TestDialContextInvalidatesStaleCacheAndReResolves(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("监听本地端口失败: %v", err)
+	}
+	defer ln.Close()
+
+	// 后台接收测试连接，避免半连接队列干扰
+	accepted := make(chan net.Conn, 2)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		t.Fatalf("解析本地监听端口失败: %v", err)
+	}
+
+	// 找一个确定对 127.0.0.1:port 不通且能快速返回失败的本地脏 IP
+	var staleIP string
+	for _, candidate := range []string{"127.0.0.2", "::1"} {
+		c, derr := net.DialTimeout("tcp", net.JoinHostPort(candidate, port), 300*time.Millisecond)
+		if derr != nil {
+			staleIP = candidate
+			break
+		}
+		_ = c.Close()
+	}
+	if staleIP == "" {
+		t.Skip("当前环境未找到可立即拒绝连接的本地测试地址，跳过脏缓存重解析测试")
+	}
+
+	var sysCalls atomic.Int32
+	isolate(t, "127.0.0.1:1", func(_ context.Context, host string) ([]string, error) {
+		sysCalls.Add(1)
+		return []string{"127.0.0.1"}, nil
+	})
+
+	// 预置一条指向不可达 IP 的脏缓存
+	putCache("stale.test", []string{staleIP}, nil, okTTL)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	conn, err := dialContext(ctx, "tcp", net.JoinHostPort("stale.test", port))
+	if err != nil {
+		t.Fatalf("命中脏缓存后应当自动失效并重新解析成功，但拨号失败: %v", err)
+	}
+	_ = conn.Close()
+
+	select {
+	case srvConn := <-accepted:
+		_ = srvConn.Close()
+	case <-time.After(time.Second):
+		t.Fatal("本地监听端未收到拨号连接")
+	}
+
+	if got := sysCalls.Load(); got != 1 {
+		t.Fatalf("应当在脏缓存失效后重新解析 1 次，实际解析次数: %d", got)
+	}
+	addrs, _, ok := fromCache("stale.test")
+	if !ok || len(addrs) != 1 || addrs[0] != "127.0.0.1" {
+		t.Fatalf("重新解析后缓存应当更新为 127.0.0.1，实际为: %v (ok=%v)", addrs, ok)
 	}
 }

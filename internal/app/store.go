@@ -153,7 +153,17 @@ func saveList(list []Account) error {
 	return secretfile.WriteFile(accountsPath(), b, 0o600)
 }
 
-// saveAccount 保存/更新一条账号记录。
+// saveAccount 保存/更新一条账号记录，并自动将其设为当前选中账号。
+func saveAccount(a Account) error {
+	return saveAccountWithOptions(a, true)
+}
+
+// saveAccountKeepCurrent 保存/更新一条账号记录，但不修改当前选中账号（用于后台凭证续期、时间戳更新）。
+func saveAccountKeepCurrent(a Account) error {
+	return saveAccountWithOptions(a, false)
+}
+
+// saveAccountWithOptions 保存/更新一条账号记录。
 //
 // 两条铁律，否则同账号的多条记录会被互相吃掉：
 //   - 副本（CopyKey 非空）只覆盖**自己那一行**，绝不碰原始行；
@@ -162,7 +172,7 @@ func saveList(list []Account) error {
 //
 // 凭证是按 PlayerID（远程身份）共享的：登录拿到新 token 后，同 PlayerID
 // 的副本也一起更新——副本才不会拿着旧 token 报"凭证失效"。
-func saveAccount(a Account) error {
+func saveAccountWithOptions(a Account, makeCurrent bool) error {
 	list, _ := loadAccounts()
 	replaced := false
 	if a.CopyKey != "" {
@@ -217,9 +227,11 @@ func saveAccount(a Account) error {
 	if err := saveList(list); err != nil {
 		return err
 	}
-	// 新登录/更新的账号自动设为当前（按行键）
-	if err := setCurrent(accountKey(a)); err != nil {
-		return err
+	if makeCurrent {
+		// 新登录/更新的账号自动设为当前（按行键）
+		if err := setCurrent(accountKey(a)); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -24,11 +24,13 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"strings"
 	"sync"
 	"time"
 )
@@ -38,9 +40,9 @@ const (
 	systemTimeout = 4 * time.Second
 	// publicTimeout 单个公共 DNS 的查询上限。
 	publicTimeout = 3 * time.Second
-	// okTTL / failTTL 解析结果缓存。失败也缓存一小会儿，
-	// 否则一次签票流程里几个请求会各自把整套兜底重跑一遍。
-	okTTL   = 5 * time.Minute
+	// okTTL / failTTL 解析结果缓存。成功缓存 90 秒兼顾单次启动/多开预检复用与
+	// 网络/代理切换后的快速恢复；失败也缓存一小会儿，避免整套兜底反复重跑。
+	okTTL   = 90 * time.Second
 	failTTL = 30 * time.Second
 )
 
@@ -258,12 +260,73 @@ func putCache(host string, addrs []string, err error, ttl time.Duration) {
 	cache[host] = cacheEntry{addrs: addrs, err: err, expire: time.Now().Add(ttl)}
 }
 
+// InvalidateHost 使指定主机的 DNS 缓存立即失效。
+func InvalidateHost(host string) {
+	if host == "" {
+		return
+	}
+	cacheMu.Lock()
+	delete(cache, host)
+	cacheMu.Unlock()
+}
+
+// ResetConnections 关闭全局连接池中的空闲连接并清空 DNS 缓存。
+func ResetConnections() {
+	sharedMu.RLock()
+	t := sharedTransport
+	sharedMu.RUnlock()
+	if t != nil {
+		t.CloseIdleConnections()
+	}
+	cacheMu.Lock()
+	cache = map[string]cacheEntry{}
+	cacheMu.Unlock()
+}
+
+// RecoverOnError 在发生超时、取消或连接断开等可恢复网络错误时重置连接池与 DNS 缓存，
+// 避免后续重试继续命中已失效的空闲连接或脏 IP 缓存。
+func RecoverOnError(err error) {
+	if isRecoverableNetError(err) {
+		ResetConnections()
+	}
+}
+
+func isRecoverableNetError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	msg := err.Error()
+	lower := strings.ToLower(msg)
+	for _, sub := range []string{
+		"connection reset",
+		"broken pipe",
+		"forcibly closed",
+		"awaiting headers",
+		"awaiting response headers",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return strings.Contains(msg, "EOF")
+}
+
 // dialContext 是带兜底的拨号：自己解析域名，再按解析结果拨 IP。
 //
 // 只替换"域名 → IP"这一步，TLS 的 SNI 仍由 http.Transport 按 URL 里的
 // 主机名设置，所以证书校验不受影响。
 func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	d := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+	d := &net.Dialer{Timeout: 5 * time.Second, KeepAlive: 30 * time.Second}
 
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -274,20 +337,51 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 		return d.DialContext(ctx, network, addr)
 	}
 
+	_, _, wasCached := fromCache(host)
 	addrs, lerr := LookupHost(ctx, host)
 	if lerr != nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Err: lerr}
 	}
+	conn, lastErr := dialAddrs(ctx, d, network, port, addrs)
+	if conn != nil {
+		return conn, nil
+	}
+
+	// 命中了缓存却全部 IP 拨号失败：可能是代理/加速器切换后残留了脏 IP，
+	// 在上下文仍有效时主动失效该域名缓存并重新解析再试一轮。
+	if wasCached && ctx.Err() == nil {
+		InvalidateHost(host)
+		if freshAddrs, ferr := LookupHost(ctx, host); ferr == nil && len(freshAddrs) > 0 {
+			retryConn, rerr := dialAddrs(ctx, d, network, port, freshAddrs)
+			if retryConn != nil {
+				return retryConn, nil
+			}
+			if rerr != nil {
+				lastErr = rerr
+			}
+		}
+	}
+
+	if lastErr == nil {
+		lastErr = fmt.Errorf("解析 %s 没有得到可用地址", host)
+	}
+	return nil, lastErr
+}
+
+func dialAddrs(ctx context.Context, d *net.Dialer, network, port string, addrs []string) (net.Conn, error) {
 	var lastErr error
 	for _, ip := range addrs {
+		if ctx.Err() != nil {
+			if lastErr == nil {
+				lastErr = ctx.Err()
+			}
+			break
+		}
 		conn, derr := d.DialContext(ctx, network, net.JoinHostPort(ip, port))
 		if derr == nil {
 			return conn, nil
 		}
 		lastErr = derr
-	}
-	if lastErr == nil {
-		lastErr = fmt.Errorf("解析 %s 没有得到可用地址", host)
 	}
 	return nil, lastErr
 }
@@ -299,6 +393,7 @@ func NewClient(timeout time.Duration) *http.Client {
 
 var (
 	sharedOnce      sync.Once
+	sharedMu        sync.RWMutex
 	sharedTransport *http.Transport
 )
 
@@ -311,9 +406,18 @@ func NewTransport() *http.Transport {
 	sharedOnce.Do(func() {
 		t := http.DefaultTransport.(*http.Transport).Clone()
 		t.DialContext = dialContext
+		t.IdleConnTimeout = 30 * time.Second
+		t.ResponseHeaderTimeout = 12 * time.Second
+		t.TLSHandshakeTimeout = 8 * time.Second
+		t.ExpectContinueTimeout = 2 * time.Second
+		sharedMu.Lock()
 		sharedTransport = t
+		sharedMu.Unlock()
 	})
-	return sharedTransport
+	sharedMu.RLock()
+	t := sharedTransport
+	sharedMu.RUnlock()
+	return t
 }
 
 // Wrap 给一个自己配好的 Transport 接上 DNS 兜底。

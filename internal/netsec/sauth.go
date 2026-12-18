@@ -35,7 +35,7 @@ import (
 // 正好卡在"华为渠道账号"这一步，界面上看着像凭证坏了，其实一次公共 DNS 就能过。
 //
 // 同时全局共享一个客户端也保住了连接池：签票是连续请求，别每次重开 TCP + TLS。
-var uniSdkHTTP = netdns.NewClient(25 * time.Second)
+var uniSdkHTTP = netdns.NewClient(15 * time.Second)
 
 // ChannelInfo 描述渠道身份差异：SAUTH 和登录包里的 login_channel /
 // app_channel / pay_channel / sdk_version，以及 get_access_token / realname
@@ -104,9 +104,10 @@ func NewSAUTH(uid, session, gameID string, custom map[string]any, dev *device.Cl
 // 但和"本机 DNS 坏了"叠在一起，服务端更容易回 code=400 invalid param，
 // 排错时就分不清是网络还是参数问题了。
 func OutboundIP() string {
-	client := netdns.NewClient(6 * time.Second)
+	client := netdns.NewClient(4 * time.Second)
 	resp, err := client.Get("https://who.nie.netease.com/")
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return ""
 	}
 	defer resp.Body.Close()
@@ -145,6 +146,7 @@ func PostSignedWithKey(data map[string]any, shortGameID, signingKey string) (map
 
 	resp, err := uniSdkHTTP.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()

@@ -48,6 +48,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     tagOrder: [] as string[],
     maskAll: true,
     selectedIds: [] as string[],
+    launchingId: "",
     toasts: [] as { id: number; text: string }[],
   });
 
@@ -263,6 +264,9 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     get toasts() {
       return st.toasts;
     },
+    get launchingId() {
+      return st.launchingId;
+    },
 
     select(id) {
       const intent = ++selectionIntent;
@@ -287,27 +291,51 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     },
 
     launch(id) {
+      if (st.launchingId) {
+        toast("正在启动中，请稍候…");
+        return;
+      }
       const target = id ?? currentId();
       if (!target) return toast("还没有账号，先添加一个");
+      st.launchingId = target;
       void (async () => {
-        await selectionQueue;
-        if (target !== confirmedSelection) {
-          const s = await api.selectAccount(target);
-          if (s.ok === false) return toast(s.message || "切换失败");
-          confirmedSelection = target;
-          selectionOverlay = { value: target, pending: false, fence: latestStateReadSequence() };
-          sync();
+        try {
+          await selectionQueue;
+          if (target !== confirmedSelection) {
+            const s = await api.selectAccount(target);
+            if (s.ok === false) {
+              toast(s.message || "切换失败");
+              return;
+            }
+            confirmedSelection = target;
+            selectionOverlay = { value: target, pending: false, fence: latestStateReadSequence() };
+            sync();
+          }
+          const r = await api.launch(target);
+          if (r.ok === false) {
+            toast(r.message || "启动失败");
+            return;
+          }
+          toast("已发起启动，等待游戏窗口…");
+        } catch (e) {
+          toast(e instanceof Error ? e.message : "启动失败，请重试");
+        } finally {
+          st.launchingId = "";
+          void refresh();
         }
-        const r = await api.launch();
-        if (r.ok === false) toast(r.message || "启动失败");
       })();
     },
 
     stop(id) {
       const name = find(id)?.name ?? "账号";
-      void api.stopAccount(id).then((r) => {
-        if (r.ok === false) toast(r.message || `停止 ${name} 失败`);
-      });
+      void api
+        .stopAccount(id)
+        .then((r) => {
+          if (r.ok === false) toast(r.message || `停止 ${name} 失败`);
+        })
+        .catch((e) => {
+          toast(e instanceof Error ? e.message : `停止 ${name} 失败`);
+        });
     },
 
     refreshCred(id) {

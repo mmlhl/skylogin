@@ -203,7 +203,7 @@ func settingsView() map[string]any {
 		"mirrorDir":        fever.MirrorRoot(exe, c.MirrorDir),
 		"mirrorDefault":    fever.DefaultMirrorRoot(exe),
 		"mirrorSameVolume": fever.SameVolume(fever.MirrorRoot(exe, c.MirrorDir), filepath.Dir(exe)),
-		"mirrorSizeText":   fever.HumanSize(fever.DirLogicalSize(filepath.Dir(exe))),
+		"mirrorSizeText":   fever.HumanSize(mirrorLogicalSize(exe)),
 		"multiQualityMode": c.MultiQualityMode,
 		"multiQualityFps":  c.MultiQualityFps,
 		"mouseArbiter":     c.MouseArbiterEnabled,

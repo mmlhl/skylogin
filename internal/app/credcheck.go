@@ -36,12 +36,12 @@ import (
 const (
 	// credCheckInterval 两次后台全量体检之间的间隔（4 小时）。
 	credCheckInterval = 4 * time.Hour
-	// credCheckFirstDelay 程序启动后先等 3 秒再温和起步，避免抢占首屏加载。
-	credCheckFirstDelay = 3 * time.Second
+	// credCheckFirstDelay 程序启动后先等 1 秒再起步，避免抢占首屏加载。
+	credCheckFirstDelay = 1 * time.Second
 	// credCheckCooldown 持久化冷却期（10 分钟）：近期确认有效的账号，短时间重开启动器不再重复联网。
 	credCheckCooldown = 10 * time.Minute
-	// credCheckGap 单个账号之间的慢速间隔，避免高频集中打接口。
-	credCheckGap = 2 * time.Second
+	// credCheckGap 单个账号之间的轻量间隔，单线程串行避免一下子集中打接口。
+	credCheckGap = 500 * time.Millisecond
 )
 
 // startCredCheck 在后台有序执行「旧会话续期 → 慢速轻量体检」（静默，不弹窗）。

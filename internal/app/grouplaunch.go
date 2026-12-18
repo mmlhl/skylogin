@@ -762,6 +762,12 @@ func launchGroup(id string) (string, error) {
 }
 
 func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
+	releaseLaunch, ok := tryBeginLaunch()
+	if !ok {
+		return "", fmt.Errorf("正在启动游戏中，请稍候（上一次启动请求尚未完成）")
+	}
+	defer releaseLaunch()
+
 	list, err := loadGroups()
 	if err != nil {
 		return "", fmt.Errorf("读启动组失败: %w", err)
@@ -800,8 +806,6 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	// 留着会把下一次单开/副本也当成容器模式。
 	defer nextContainerFullscreen.Store(false)
 
-	hostMu.Lock()
-	defer hostMu.Unlock()
 	exe := resolveSkyPath()
 	if exe == "" {
 		return "", fmt.Errorf("没有找到光遇主程序，请在设置里手动选择 sky.exe")
@@ -819,17 +823,31 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	// 启动组也是多开：自动进入要等各自窗口就位后立即开始，并尊重组的开墙开关；
 	// 容器模式需等 WebView2 容器首帧槽位同步完成后再放行自动进入，避免抢焦点/挪位置导致漏点。
 	armAutoEnterBatchEx(len(plan.picked), groupAutoWallEnabled(g), groupDockEnabled(g))
+
+	// 网络预检（ops.precheck）不持有 hostMu，进入 ops.before 后再上锁保护宿主、镜像和启动过程。
+	hostLocked := false
+	defer func() {
+		if hostLocked {
+			hostMu.Unlock()
+		}
+	}()
+
 	started, launchErr := executeGroupBatchWithSkip(plan, groupBatchOps{
 		precheck: func(a []Account) ([]Account, []string, []string, int) {
 			return precheckGroupAccounts(a, byKey, dev)
 		},
 		before: func() error {
+			hostMu.Lock()
+			hostLocked = true
+			if !g.StopFirst && liveClients() > 0 {
+				return fmt.Errorf("已经有客户端在运行。这套组设成了不先停，请先手动停止")
+			}
 			if g.StopFirst {
 				if err := stopAllClients(); err != nil {
 					return err
 				}
 			}
-			if _, ok := launcherPIDFn(); ok && host == nil && loadConfig().CloseLauncherEnabled() {
+			if _, ok := launcherPIDFn(); ok && (host == nil || host.HWND() == 0) && loadConfig().CloseLauncherEnabled() {
 				if err := killLauncherFn(); err != nil {
 					return err
 				}

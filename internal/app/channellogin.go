@@ -566,13 +566,17 @@ func ensureM4399Credential(acc *Account) error {
 	// 记下最后一次失败的原始错误：全断时要靠它区分"凭证坏了"和"网络不通"
 	var lastErr error
 
-	// oauth-check 是真值；查不了（网络原因）时继续尝试恢复
+	// oauth-check 是真值；网络错误直接保持原状态，不继续白白串行重试刷新接口
 	if valid, err := channel.M4399Check(acc.UserID, acc.GameAuthSign); err == nil && valid {
 		acc.CredState = "ok"
 		acc.LastCheck = time.Now().Unix()
-		_ = saveAccount(*acc)
+		_ = saveAccountKeepCurrent(*acc)
 		return nil
 	} else if err != nil {
+		if channel.IsNetwork(err) {
+			logf("4399账号 %s：网络不可达，无法验证凭证，保持原状态（%v）", displayName(*acc), err)
+			return nil
+		}
 		lastErr = err
 	}
 
@@ -586,7 +590,7 @@ func ensureM4399Credential(acc *Account) error {
 		acc.CredState = "ok"
 		acc.LastCheck = time.Now().Unix()
 		acc.UpdatedAt = time.Now().Unix()
-		if err := saveAccount(*acc); err != nil {
+		if err := saveAccountKeepCurrent(*acc); err != nil {
 			logf("4399 凭证刷新落盘失败: %v", err)
 		}
 		logf("4399账号 %s：凭证已静默续期", displayName(*acc))
@@ -675,7 +679,7 @@ func ensureUCCredential(acc *Account) error {
 	acc.CredState = "ok"
 	acc.LastCheck = time.Now().Unix()
 	acc.UpdatedAt = time.Now().Unix()
-	if err := saveAccount(*acc); err != nil {
+	if err := saveAccountKeepCurrent(*acc); err != nil {
 		logf("九游账号 %s 续期落盘失败: %v", displayName(*acc), err)
 		return fmt.Errorf("九游账号续期后保存失败: %w", err)
 	}
@@ -728,7 +732,7 @@ func autoReloginUC(acc *Account) error {
 	acc.CredState = "ok"
 	acc.LastCheck = time.Now().Unix()
 	acc.UpdatedAt = time.Now().Unix()
-	if err := saveAccount(*acc); err != nil {
+	if err := saveAccountKeepCurrent(*acc); err != nil {
 		return fmt.Errorf("九游自动重登后保存失败: %w", err)
 	}
 	logf("九游账号 %s：自动重登成功，已刷新 sid", displayName(*acc))

@@ -40,7 +40,7 @@ const (
 	m4399OauthCheckURL   = "http://m.4399api.com/openapiv2/oauth-check.html"
 	m4399OauthRefreshURL = "https://m.4399api.com/openapiv2/oauth-getinfobyrefresh.html"
 
-	m4399HTTPTimeout = 20 * time.Second
+	m4399HTTPTimeout = 10 * time.Second
 )
 
 // M4399Device 是 4399 侧的稳定设备身份。凭证与它绑定，
@@ -130,6 +130,7 @@ func m4399Post(endpoint string, dev M4399Device, uid string, extra map[string]st
 	client := netdns.NewClient(m4399HTTPTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -233,6 +234,7 @@ func M4399Check(uid, state string) (bool, error) {
 	client := netdns.NewClient(m4399HTTPTimeout)
 	resp, err := client.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return false, err
 	}
 	defer resp.Body.Close()

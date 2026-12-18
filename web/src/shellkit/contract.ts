@@ -339,6 +339,8 @@ export interface CapturedRect {
   readonly selectedIds: readonly string[];
   /** 后端提示（凭证过期等）；空对象 = 没有 */
   readonly authHint: AuthHint;
+  /** 当前正在发起单开启动的账号 ID（空字符串表示空闲），供按钮显示“启动中…”并防连点 */
+  readonly launchingId?: string;
 
   select(id: string): void;
   /** 启动一个账号（缺省 = 当前账号）。游戏单实例时会被拒绝并 toast。 */

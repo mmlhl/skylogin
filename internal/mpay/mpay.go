@@ -40,7 +40,7 @@ func New() *Client {
 		Base: profile.MpayBaseURL,
 		// 走带 DNS 兜底的客户端：这台机器解析不出 service.mkey.163.com 时
 		// 自动改用公共 DNS，而不是直接把"解析失败"当成凭证过期。
-		http: netdns.NewClient(25 * time.Second),
+		http: netdns.NewClient(15 * time.Second),
 		cv:   protocol.Get().MpayAppCv,
 	}
 }
@@ -57,6 +57,7 @@ func (c *Client) get(path string, q url.Values) (map[string]any, error) {
 	u := c.Base + path + "?" + q.Encode()
 	resp, err := c.http.Get(u)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -119,6 +120,7 @@ func (c *Client) Confirm(uuid, gameID string, payload map[string]string) (map[st
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -265,6 +267,7 @@ func (c *Client) ConfirmForm(form map[string]string) (map[string]any, error) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	resp, err := c.http.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -428,6 +431,7 @@ func (c *Client) RegisterDevice(longGameID, shortGameID string, info DeviceInfo)
 	u := c.Base + "/mpay/games/" + longGameID + "/devices"
 	resp, err := c.http.PostForm(u, form)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return "", "", err
 	}
 	defer resp.Body.Close()
@@ -497,6 +501,7 @@ func (c *Client) QRImage(uuid, longGameID, appCv string) ([]byte, error) {
 	u := c.Base + "/mpay/api/qrcode/image?" + q.Encode()
 	resp, err := c.http.Get(u)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()

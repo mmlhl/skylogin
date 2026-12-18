@@ -333,7 +333,7 @@ func convertPlatformCred(acc Account) (Account, bool) {
 	acc.LastError = ""
 	acc.LastCheck = time.Now().Unix()
 	acc.UpdatedAt = time.Now().Unix()
-	if err := saveAccount(acc); err != nil {
+	if err := saveAccountKeepCurrent(acc); err != nil {
 		logf("%s：换到游戏凭证但保存失败（%v）", displayName(acc), err)
 		return acc, false
 	}

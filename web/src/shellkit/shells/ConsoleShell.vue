@@ -687,7 +687,7 @@ const lastCheckText = computed(() => {
 
       <div class="dacts">
         <button v-if="runningSelf" class="btn" @click="store.stop(cur.id)"><Square />停止运行</button>
-        <button v-else class="btn primary" @click="store.launch(cur.id)"><Play />启动光遇</button>
+        <button v-else class="btn primary" :disabled="!!store.launchingId" @click="store.launch(cur.id)"><Play />{{ store.launchingId === cur.id ? "启动中…" : "启动光遇" }}</button>
         <button class="btn" @click="store.refreshCred(cur.id)"><RefreshCw />刷新凭证</button>
         <button class="btn" title="创建这条账号的副本（可以在另一个区玩，互不影响）" @click="demoUi.openDuplicate(cur.id)"><CopyPlus />创建副本</button>
         <button class="btn" title="发送该账号到桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(cur.id)"><ExternalLink />桌面快捷方式</button>
@@ -1530,6 +1530,7 @@ const lastCheckText = computed(() => {
 .dtitle { flex-wrap: wrap; min-width: 0; }
 .dtitle h3 { min-width: 0; overflow-wrap: anywhere; line-height: 1.4; }
 .dtitle .ico, .dtitle .pill { flex-shrink: 0; }
+.btn.primary:disabled { opacity: 0.65; cursor: wait; }
 button:focus-visible, input:focus-visible { outline: 1px solid var(--acc); outline-offset: 2px; }
 @media (prefers-reduced-motion: reduce) { .rl-move { transition: none; } }
 </style>

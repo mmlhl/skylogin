@@ -72,12 +72,74 @@ var (
 	// preparingMirrors > 0 表示当前有批次正在准备镜像或拉起客户端，
 	// 期间 watchMirrors 不得清理目录，防止 StopFirst 空窗期误删新镜像。
 	preparingMirrors atomic.Int32
+	// lastClientExitAt 记录最近一次客户端退出的时间戳（UnixNano），用于单开快速重开时的冷却避让。
+	lastClientExitAt atomic.Int64
+	// singleRelaunchCooldown 单实例退出后等待互斥锁完全释放的冷却时长（测试可覆盖）。
+	singleRelaunchCooldown = 1200 * time.Millisecond
 )
+
+// noteClientExited 记录客户端刚刚退出，供单开重开时短暂避让单实例锁释放窗口。
+func noteClientExited() {
+	lastClientExitAt.Store(time.Now().UnixNano())
+}
+
+// reapDeadClients 主动回收已退出的旧客户端路由并记下退出时间：
+// 运行超 60 秒的游戏关闭后若玩家立刻再点启动，routeJanitor（5s 周期）可能还没扫到，
+// 先主动回收才能让 waitSingleRelaunchCooldown 准确触发、避让游戏单实例锁释放窗口。
+func reapDeadClients() bool {
+	clientsMu.Lock()
+	exited := false
+	for pid, slot := range clients {
+		if fever.ProcessAlive(pid) {
+			continue
+		}
+		logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
+		delete(clients, pid)
+		forgetPowerState(pid)
+		if fellback == slot {
+			fellback = nil
+		}
+		exited = true
+	}
+	for accID, pid := range runningByAccount {
+		if !fever.ProcessAlive(pid) {
+			delete(runningByAccount, accID)
+			exited = true
+		}
+	}
+	clientsMu.Unlock()
+	if exited {
+		noteClientExited()
+	}
+	return exited
+}
+
+// waitSingleRelaunchCooldown 若距离上次客户端退出不足 singleRelaunchCooldown，则睡满剩余时长。
+func waitSingleRelaunchCooldown() {
+	if singleRelaunchCooldown <= 0 {
+		return
+	}
+	last := lastClientExitAt.Load()
+	if last <= 0 {
+		return
+	}
+	remain := singleRelaunchCooldown - time.Since(time.Unix(0, last))
+	if remain > 0 {
+		logf("距上次游戏退出不足 %.1f 秒，等待 %.0fms 让系统释放单实例锁…",
+			singleRelaunchCooldown.Seconds(), float64(remain.Milliseconds()))
+		time.Sleep(remain)
+	}
+}
 
 // ensureHostLocked 保证宿主窗口存在。调用方必须持有 hostMu。
 func ensureHostLocked() error {
 	if host != nil {
-		return nil
+		if host.HWND() != 0 {
+			return nil
+		}
+		logf("检测到 IPC 宿主窗口已失效（HWND=0），正在重建…")
+		host.Stop()
+		host = nil
 	}
 	var h *fever.Host
 	h = fever.NewHostWithClass(hostClassFn(), func(req fever.TicketRequest) bool {
@@ -323,6 +385,7 @@ func routeJanitor() {
 		}
 
 		clientsMu.Lock()
+		exited := false
 		for pid, slot := range clients {
 			if fever.ProcessAlive(pid) {
 				continue
@@ -333,12 +396,17 @@ func routeJanitor() {
 			if fellback == slot {
 				fellback = nil
 			}
+			exited = true
 		}
 		// 清掉已经退出的进程的"运行中"标记
 		for accID, pid := range runningByAccount {
 			if !fever.ProcessAlive(pid) {
 				delete(runningByAccount, accID)
+				exited = true
 			}
+		}
+		if exited {
+			noteClientExited()
 		}
 		empty := len(clients) == 0
 		anyAlive := len(runningByAccount) > 0
@@ -668,8 +736,10 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 				}
 				continue
 			}
+			lived := time.Since(slot.createdAt)
 			code, ok := fever.ExitCodeOf(pid)
-			logClientExit(slot, name, pid, time.Since(slot.createdAt), code, ok)
+			logClientExit(slot, name, pid, lived, code, ok)
+			noteClientExited()
 			clientsMu.Lock()
 			delete(clients, pid)
 			if cur, ok := runningByAccount[accID]; ok && cur == pid {
@@ -682,7 +752,14 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			// 发过票说明凭证链路是通的，再启一次会把这个账号顶掉，比不启更糟；
 			// 用户点「停止」之后更不能再把它拉起来。
 			retry := mayRetryCrash(slot.stopped, !slot.ticketSent.IsZero(), slot.retried, multi)
+			quickSingleExit := !multi && !slot.stopped && slot.ticketSent.IsZero() && lived < 15*time.Second
 			clientsMu.Unlock()
+			if quickSingleExit {
+				detail := exitCodeDetail(code, ok)
+				setLaunchAlert("游戏启动后很快退出",
+					fmt.Sprintf("「%s」在启动后 %.1f 秒就退出了（%s）。常见原因：上一个游戏进程尚未完全释放单实例锁，稍等 2 秒再点「启动光遇」即可。",
+						name, lived.Seconds(), detail))
+			}
 			if retry {
 				go retryCrashedClient(slot, name, ovMode, ovFps)
 			}
@@ -712,11 +789,15 @@ func mayRetryCrash(stopped, ticketSent, retried, multi bool) bool {
 // 这一行是排查"多开只起来一部分"的关键：0/1 是游戏自己退出（重复实例、
 // 自身检测），0xC0000xxx 是真的崩了（缺 DLL / 访问冲突），两者处理方式
 // 完全不同，以前日志里只有一句"客户端已退出"分不出来。
-func logClientExit(slot *multiSlot, name string, pid uint32, lived time.Duration, code uint32, ok bool) {
-	detail := "退出码拿不到（可能已被系统回收）"
-	if ok {
-		detail = fmt.Sprintf("退出码=%d（0x%X，%s）", code, code, exitHint(code))
+func exitCodeDetail(code uint32, ok bool) string {
+	if !ok {
+		return "退出码拿不到（可能已被系统回收）"
 	}
+	return fmt.Sprintf("退出码=%d（0x%X，%s）", code, code, exitHint(code))
+}
+
+func logClientExit(slot *multiSlot, name string, pid uint32, lived time.Duration, code uint32, ok bool) {
+	detail := exitCodeDetail(code, ok)
 	state := "还没发过票"
 	if !slot.ticketSent.IsZero() {
 		state = "已经发过票"
@@ -1005,6 +1086,7 @@ func stopAccount(accountID string) error {
 	// 直接终止，没有正常的退出流程），留着框窗就变成一个关不掉的孤儿窗格。
 	win.DropFrameByPID(pid)
 	_ = fever.KillProcessTree(pid)
+	noteClientExited()
 	clientsMu.Lock()
 	delete(clients, pid)
 	forgetPowerState(pid)

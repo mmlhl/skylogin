@@ -98,17 +98,54 @@ export interface ReleaseDownloadState {
   error?: string;
 }
 
-/** 通用请求：自动带 JSON 头、自动解析、失败抛错 */
+const DEFAULT_REQUEST_TIMEOUT_MS = 35000;
+
+/** 通用请求：自动带 JSON 头、自动解析、超时中断抛错、失败返回 { ok: false } */
 async function request<T = ApiResult>(
   path: string,
   init?: RequestInit,
+  timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
 ): Promise<T> {
-  const res = await fetch(path, {
-    cache: "no-store",
-    ...init,
-    headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
-  });
-  const text = await res.text();
+  const controller = timeoutMs > 0 ? new AbortController() : undefined;
+  let timedOut = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  if (controller) {
+    timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, timeoutMs);
+  }
+  const externalSignal = init?.signal;
+  const onExternalAbort = () => controller?.abort();
+  if (externalSignal && controller) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  let res: Response;
+  let text: string;
+  try {
+    res = await fetch(path, {
+      cache: "no-store",
+      ...init,
+      signal: controller?.signal ?? externalSignal,
+      headers: { "Content-Type": "application/json", ...(init?.headers || {}) },
+    });
+    text = await res.text();
+  } catch (e) {
+    if (
+      timedOut ||
+      (e instanceof DOMException && e.name === "AbortError") ||
+      (e instanceof Error && e.name === "AbortError")
+    ) {
+      throw new Error("请求超时，请稍后重试");
+    }
+    throw e;
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (externalSignal && controller) {
+      externalSignal.removeEventListener("abort", onExternalAbort);
+    }
+  }
   let data: unknown = {};
   try {
     data = text ? JSON.parse(text) : {};
@@ -150,7 +187,10 @@ export const api = {
   /** 拉取整个界面状态（左栏账号、扫码进度、设置、提示） */
   state: async () => {
     const sequence = ++stateReadSequence;
-    const data = await request<AppState>("/api/state");
+    const data = await request<AppState>("/api/state", undefined, 8000);
+    if ((data as { ok?: boolean }).ok === false) {
+      throw new Error((data as { message?: string }).message || "获取状态失败");
+    }
     // 轮询可以重叠，较早发出的慢响应不能把运行状态等其它字段整体带回旧快照。
     if (latestStateSnapshot && sequence < (latestStateSnapshot.clientReadSequence ?? 0)) return latestStateSnapshot;
     latestStateSnapshot = { ...data, clientReadSequence: sequence };
@@ -195,7 +235,15 @@ export const api = {
     }),
 
   /** 启动游戏：Go 会关掉发烧平台、取票、冒充平台窗口 */
-  launch: () => request("/api/launch", { method: "POST" }),
+  launch: (id?: string) =>
+    request(
+      "/api/launch",
+      {
+        method: "POST",
+        ...(id ? { body: JSON.stringify({ id }) } : {}),
+      },
+      45000,
+    ),
 
   /** 多开：每个账号起一个客户端；带 cols/rows 时窗口就绪后渐进平铺；w/h 自定义窗口尺寸；
    *  display "cascade" = 窗口堆叠（文件窗式错开），"fullscreen" = 全屏（不排列，切换靠监控墙）；
@@ -210,30 +258,34 @@ export const api = {
     free?: MultiLaunchFreeOptions,
     skipFailed?: boolean,
   ): Promise<LaunchResult> =>
-    request<LaunchResult>("/api/launch-multi", {
-      method: "POST",
-      body: JSON.stringify({
-        ids,
-        cols: layout?.cols,
-        rows: layout?.rows,
-        w: size?.w,
-        h: size?.h,
-        display: display && display !== "tile" ? display : undefined,
-        qualityMode,
-        qualityFps,
-        // 自由小窗：只有窗口形态是 free 时才带这一层参数，其它模式后端仍走传统网格
-        windowMode: free?.windowMode,
-        containerMode: free?.containerMode,
-        preset: free?.preset,
-        templateId: free?.templateId,
-        composeDsl: free?.composeDsl,
-        primaryAspect: free?.primaryAspect,
-        auxAspect: free?.auxAspect,
-        autoSwapFocus: free?.autoSwapFocus,
-        primaryKeys: free?.primaryKeys,
-        skipFailed: Boolean(skipFailed),
-      }),
-    }),
+    request<LaunchResult>(
+      "/api/launch-multi",
+      {
+        method: "POST",
+        body: JSON.stringify({
+          ids,
+          cols: layout?.cols,
+          rows: layout?.rows,
+          w: size?.w,
+          h: size?.h,
+          display: display && display !== "tile" ? display : undefined,
+          qualityMode,
+          qualityFps,
+          // 自由小窗：只有窗口形态是 free 时才带这一层参数，其它模式后端仍走传统网格
+          windowMode: free?.windowMode,
+          containerMode: free?.containerMode,
+          preset: free?.preset,
+          templateId: free?.templateId,
+          composeDsl: free?.composeDsl,
+          primaryAspect: free?.primaryAspect,
+          auxAspect: free?.auxAspect,
+          autoSwapFocus: free?.autoSwapFocus,
+          primaryKeys: free?.primaryKeys,
+          skipFailed: Boolean(skipFailed),
+        }),
+      },
+      45000,
+    ),
 
   /** 检查更新（构建号由后端注入，本地开发版为 0；sinceBuild 可选用于拉取指定构建以来的更新日志） */
   releaseCheck: (sinceBuild?: number) =>
@@ -467,10 +519,14 @@ export const api = {
 
   /** 按一套启动组拉起客户端（后端会先停掉正在跑的，再按位置摆） */
   launchGroup: (id: string, skipFailed = false): Promise<LaunchResult> =>
-    request<LaunchResult>("/api/groups/launch", {
-      method: "POST",
-      body: JSON.stringify({ id, skipFailed: Boolean(skipFailed) }),
-    }),
+    request<LaunchResult>(
+      "/api/groups/launch",
+      {
+        method: "POST",
+        body: JSON.stringify({ id, skipFailed: Boolean(skipFailed) }),
+      },
+      45000,
+    ),
 
   /**
    * 读当前运行中客户端的窗口矩形（按启动顺序）。
@@ -631,17 +687,21 @@ export const api = {
   }) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(payload) }),
 
-  /** 选择游戏 exe（会弹系统文件框） */
+  /** 选择游戏 exe（会弹系统文件框，传 0 不设超时） */
   pickSkyPath: () =>
-    request<ApiResult & { path?: string }>(`/api/settings/pick-path${qs({})}`, {
-      method: "POST",
-    }),
+    request<ApiResult & { path?: string }>(
+      `/api/settings/pick-path${qs({})}`,
+      { method: "POST" },
+      0,
+    ),
 
-  /** 选择多开镜像目录（会弹系统文件夹框） */
+  /** 选择多开镜像目录（会弹系统文件夹框，传 0 不设超时） */
   pickFolder: () =>
-    request<ApiResult & { path?: string }>("/api/settings/pick-folder", {
-      method: "POST",
-    }),
+    request<ApiResult & { path?: string }>(
+      "/api/settings/pick-folder",
+      { method: "POST" },
+      0,
+    ),
 
   /**
    * 重新注册设备号。
@@ -668,14 +728,15 @@ export const api = {
       }),
     }),
 
-  /** 导出账号、启动组与配置为跨设备 .zip 备份（会弹系统保存框） */
+  /** 导出账号、启动组与配置为跨设备 .zip 备份（会弹系统保存框，传 0 不设超时） */
   exportData: (): Promise<ApiResult<{ path?: string; cancelled?: boolean }>> =>
     request<ApiResult<{ path?: string; cancelled?: boolean }>>(
       "/api/data/export",
       { method: "POST" },
+      0,
     ),
 
-  /** 从 .zip 备份恢复账号、设备ID、渠道Cookie与配置（会弹系统打开框） */
+  /** 从 .zip 备份恢复账号、设备ID、渠道Cookie与配置（会弹系统打开框，传 0 不设超时） */
   importData: (): Promise<
     ApiResult<{
       path?: string;
@@ -695,7 +756,7 @@ export const api = {
         devices?: number;
         cookies?: number;
       }>
-    >("/api/data/import", { method: "POST" }),
+    >("/api/data/import", { method: "POST" }, 0),
 
   /** 记住左栏宽度（拖完调一次） */
   setRailWidth: (width: number) =>

@@ -19,11 +19,11 @@ import (
 	"skylogin/internal/netdns"
 )
 
-// tokenHTTP 是换 token / 换游戏会话共用的客户端：走 DNS 兜底，超时 20 秒。
+// tokenHTTP 是换 token / 换游戏会话共用的客户端：走 DNS 兜底，超时 15 秒。
 //
 // 原来用的是 http.DefaultClient（没有超时）。华为的 oauth / dbankcloud 域名
 // 在本机 DNS 被拦时同样只会给一句 no such host，用户看到的就是"登录莫名其妙失败"。
-var tokenHTTP = netdns.NewClient(20 * time.Second)
+var tokenHTTP = netdns.NewClient(15 * time.Second)
 
 // BindST 把 ST 变换成绑定包名的 secret token。
 //
@@ -69,6 +69,7 @@ func GetAccessToken(st, packageName, clientID, deviceID string) (map[string]any,
 
 	resp, err := tokenHTTP.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()
@@ -121,6 +122,7 @@ func GetGameSession(accessToken, appID, phoneType string, dev *device.AndroidPro
 
 	resp, err := tokenHTTP.Do(req)
 	if err != nil {
+		netdns.RecoverOnError(err)
 		return nil, err
 	}
 	defer resp.Body.Close()

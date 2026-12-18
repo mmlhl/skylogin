@@ -57,8 +57,8 @@ const expired = computed(() => cur.value?.cred === "expired");
 
         <div class="facts">
           <button v-if="runningSelf" class="big ghost" @click="store.stop(cur.id)"><Square />停止运行</button>
-          <button v-else class="big" :class="{ warn: expired }" @click="expired ? store.refreshCred(cur.id) : store.launch(cur.id)">
-            <RefreshCw v-if="expired" /><Play v-else />{{ expired ? "刷新凭证" : "启动光遇" }}
+          <button v-else class="big" :class="{ warn: expired }" :disabled="!expired && !!store.launchingId" @click="expired ? store.refreshCred(cur.id) : store.launch(cur.id)">
+            <RefreshCw v-if="expired" /><Play v-else />{{ expired ? "刷新凭证" : store.launchingId === cur.id ? "启动中…" : "启动光遇" }}
           </button>
           <button class="ghostbig" @click="demoUi.openMulti()"><Layers />多开</button>
         </div>
@@ -202,8 +202,12 @@ const expired = computed(() => cur.value?.cred === "expired");
   width: 16px;
   height: 16px;
 }
-.big:hover {
+.big:hover:not(:disabled) {
   filter: brightness(1.05);
+}
+.big:disabled {
+  opacity: 0.65;
+  cursor: wait;
 }
 .big.warn {
   background: color-mix(in srgb, var(--bad) 82%, #000);

@@ -93,7 +93,7 @@ function menuOf(sectionKey: string, a: Account) {
               <span v-else class="gstate"><em class="dot ok" />就绪</span>
               <button v-if="a.running" class="btn sm" @click.stop="store.stop(a.id)"><Square />停止</button>
               <button v-else-if="a.cred === 'expired'" class="btn sm danger" @click.stop="store.refreshCred(a.id)"><RefreshCw />刷新凭证</button>
-              <button v-else class="btn sm primary" @click.stop="store.launch(a.id)"><Play />启动</button>
+              <button v-else class="btn sm primary" :disabled="!!store.launchingId" @click.stop="store.launch(a.id)"><Play />{{ store.launchingId === a.id ? "启动中…" : "启动" }}</button>
             </div>
           </div>
         </div>
@@ -356,6 +356,7 @@ function menuOf(sectionKey: string, a: Account) {
   align-items: center;
   gap: 7px;
 }
+.btn.primary:disabled { opacity: 0.65; cursor: wait; }
 .gcard.on { box-shadow:inset 0 0 0 1px var(--acc); }
 .gcard.picked { background:color-mix(in srgb,var(--acc) 7%,var(--s1)); }
 .gcard:focus-visible,.gcard button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; }

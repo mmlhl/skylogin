@@ -349,7 +349,7 @@ func ensureMyappCredential(acc *Account) error {
 				d.LastCheck = now
 				if raw, e := json.Marshal(d); e == nil {
 					acc.MyappCred = string(raw)
-					_ = saveAccount(*acc)
+					_ = saveAccountKeepCurrent(*acc)
 				}
 				logf("应用宝 QQ 账号 %s：atk 保活成功（服务端是否顺延有效期待观察）", displayName(*acc))
 			} else {
@@ -406,7 +406,7 @@ func ensureMyappCredential(acc *Account) error {
 	acc.CredState = "ok"
 	acc.LastCheck = now
 	acc.UpdatedAt = now
-	_ = saveAccount(*acc)
+	_ = saveAccountKeepCurrent(*acc)
 	logf("应用宝账号 %s：微信凭证已静默续期", displayName(*acc))
 	return nil
 }

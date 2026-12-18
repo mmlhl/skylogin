@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"skylogin/internal/channel"
@@ -23,7 +24,17 @@ import (
 var (
 	hostMu sync.Mutex
 	host   *fever.Host
+	// launchInFlight 非阻塞单飞锁：防止网络预检/取票期间用户连点触发并发启动。
+	launchInFlight atomic.Bool
 )
+
+// tryBeginLaunch 尝试占用启动单飞锁；已有启动流程进行中时立即返回 false。
+func tryBeginLaunch() (func(), bool) {
+	if !launchInFlight.CompareAndSwap(false, true) {
+		return nil, false
+	}
+	return func() { launchInFlight.Store(false) }, true
+}
 
 // 下面这些变量可以被测试替换，方便在没有网络、没有真游戏的环境里做端到端验证。
 var (
@@ -53,6 +64,7 @@ type ticketSource interface {
 func launchGame() (string, error) {
 	acc, err := pickAccount()
 	if err != nil {
+		logf("单开启动失败（选账号）: %v", err)
 		return "", err
 	}
 	return launchAccount(acc)
@@ -62,31 +74,46 @@ func launchGame() (string, error) {
 //
 // 从 launchGame 里拆出来的原因：启动组里可能只有一个账号（典型是"全屏挂机"），
 // 它也必须能启动，但不能靠"把当前账号临时切过去"来实现——那会改用户的选中项。
-func launchAccount(acc Account) (string, error) {
+func launchAccount(acc Account) (msg string, err error) {
+	defer func() {
+		if err != nil {
+			logf("单开启动失败（%s）: %v", displayName(acc), err)
+		}
+	}()
+
+	releaseLaunch, ok := tryBeginLaunch()
+	if !ok {
+		return "", fmt.Errorf("正在启动游戏中，请稍候（上一次启动请求尚未完成）")
+	}
+	defer releaseLaunch()
+
 	// 游戏是全局单实例：已经有客户端在跑时，单开必然被拦，直接说清楚
 	if n := liveClients(); n > 0 {
 		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次，请先点「停止运行」", n)
 	}
-	dev, err := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
-	if err != nil {
-		return "", err
+	dev, derr := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
+	if derr != nil {
+		return "", derr
 	}
-
-	hostMu.Lock()
-	defer hostMu.Unlock()
+	exe := resolveSkyPath()
+	if exe == "" {
+		return "", fmt.Errorf("没有找到光遇主程序，请在设置里手动选择 sky.exe")
+	}
+	if _, serr := os.Stat(exe); serr != nil {
+		return "", fmt.Errorf("找不到光遇主程序: %s（可在 %s 里填写 sky_exe）",
+			exe, filepath.Join(dataDir(), "config.json"))
+	}
 
 	logf("账号: %s (玩家ID %s)", acc.NickName, acc.PlayerID)
 
-	// 已经有一个客户端在跑时，不要动它的宿主窗口
-	firstClient := host == nil
 	// 渠道账号：启动前做凭证保活（能静默续期就续期，全失败才拦下）
 	//
 	// 应用宝（myapp）也走这条路：它没有华为的 ST，硬走 refreshFn 只会报
 	// "账号没有保存 ST"，然后拿空凭证去组登录包，启动必然失败。
 	if acc.Channel == channel.KeyBili || acc.Channel == channel.KeyM4399 ||
 		acc.Channel == channel.KeyVivo || acc.Channel == channel.KeyUC || acc.Channel == channel.KeyMyapp {
-		if err := ensureChannelCredential(&acc); err != nil {
-			return "", err
+		if cerr := ensureChannelCredential(&acc); cerr != nil {
+			return "", cerr
 		}
 		logf("%s账号 %s：凭证就绪", channel.LabelOf(acc.Channel), acc.Username)
 	} else if acc.Channel != "netease" {
@@ -111,18 +138,6 @@ func launchAccount(acc Account) (string, error) {
 			}
 		} else {
 			logf("凭证刷新失败，继续使用本地缓存: %v", rerr)
-		}
-	}
-
-	if _, ok := launcherPIDFn(); ok && firstClient {
-		if !loadConfig().CloseLauncherEnabled() {
-			logf("发烧平台正在运行，但设置里关掉了「启动前关闭」，可能抢不到 IPC 窗口")
-		} else {
-			logf("检测到发烧平台占用 IPC 窗口，正在关闭…")
-			if err := killLauncherFn(); err != nil {
-				return "", err
-			}
-			logf("发烧平台已关闭")
 		}
 	}
 
@@ -157,23 +172,14 @@ func launchAccount(acc Account) (string, error) {
 		payload.Body = p.Body
 	}
 
-	exe := resolveSkyPath()
-	if exe == "" {
-		return "", fmt.Errorf("没有找到光遇主程序，请在设置里手动选择 sky.exe")
-	}
-	if _, serr := os.Stat(exe); serr != nil {
-		return "", fmt.Errorf("找不到光遇主程序: %s（可在 %s 里填写 sky_exe）",
-			exe, filepath.Join(dataDir(), "config.json"))
-	}
-
 	// 先看有没有"手机扫码"留下的票或 20 秒内已签发的缓存票据（一次性，用完即弃）
-	var ticket, channel string
+	var ticket, chName string
 	var ticketErr error
 	if code, ch, ok := takePending(); ok {
-		ticket, channel = code, ch
+		ticket, chName = code, ch
 		logf("使用手机扫码的票据（channel=%s），本次启动不再向华为取票", ch)
 	} else if cached, ok := takeFreshPrecheck(acc, time.Now()); ok && cached.ticket != "" {
-		ticket, channel = cached.ticket, cached.channel
+		ticket, chName = cached.ticket, cached.channel
 		logf("单开：复用 20 秒内已签发的新鲜票据（%s）", displayName(acc))
 	} else if canUseNetEase(acc) {
 		// 网易账号：用存下来的 token 现签一张票，不用再登录。
@@ -189,7 +195,7 @@ func launchAccount(acc Account) (string, error) {
 			// 没有票就别启动游戏了，否则玩家只会看到一次失败
 			return "", fmt.Errorf("网易账号「%s」凭证已过期，请在账号菜单里点「刷新凭证」", displayName(acc))
 		}
-		ticket, channel = t, ch
+		ticket, chName = t, ch
 		logf("已拿到票据（channel=%s，网易账号 %s）", ch, acc.Username)
 		// mintTicket 内部可能触发了 autoRelogin 写回新 token/deviceID：重读最新行再记时间，避免旧副本覆盖新凭证。
 		if latest, lok := findAccountByUserID(acc.UserID); lok && accountKey(latest) == accountKey(acc) {
@@ -207,20 +213,46 @@ func launchAccount(acc Account) (string, error) {
 		if ticketErr != nil {
 			logf("取票失败: %v（仍会启动游戏，但可能需要手动登录）", ticketErr)
 		} else {
-			channel = opChannel(acc)
-			logf("已拿到票据（channel=%s）", channel)
+			chName = opChannel(acc)
+			logf("已拿到票据（channel=%s）", chName)
 		}
 	}
-	if channel == "" {
-		channel = opChannel(acc)
+	if chName == "" {
+		chName = opChannel(acc)
+	}
+
+	// 若上一局刚退出且 routeJanitor 尚未扫到，先主动回收并短暂避让游戏单实例锁释放窗口（不占 hostMu）
+	reapDeadClients()
+	waitSingleRelaunchCooldown()
+
+	// 网络预检与取票全部完成后再加 hostMu，避免阻塞 routeJanitor 与并发操作
+	hostMu.Lock()
+	defer hostMu.Unlock()
+
+	if n := liveClients(); n > 0 {
+		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次，请先点「停止运行」", n)
+	}
+
+	// 已经有一个有效宿主窗口在跑时，不要关闭发烧平台或破坏它的 IPC
+	firstClient := host == nil || host.HWND() == 0
+	if _, ok := launcherPIDFn(); ok && firstClient {
+		if !loadConfig().CloseLauncherEnabled() {
+			logf("发烧平台正在运行，但设置里关掉了「启动前关闭」，可能抢不到 IPC 窗口")
+		} else {
+			logf("检测到发烧平台占用 IPC 窗口，正在关闭…")
+			if kerr := killLauncherFn(); kerr != nil {
+				return "", kerr
+			}
+			logf("发烧平台已关闭")
+		}
 	}
 
 	// 宿主窗口常驻：已经有客户端在跑时不能重建，否则会抢掉它的取票窗口。
-	if err := ensureHostLocked(); err != nil {
-		return "", err
+	if herr := ensureHostLocked(); herr != nil {
+		return "", herr
 	}
 
-	msg, err := startClient(acc, dev, ticket, channel)
+	msg, err = startClient(acc, dev, ticket, chName)
 	if err != nil {
 		return "", err
 	}
@@ -294,7 +326,7 @@ func refreshVivoCredential(acc *Account) error {
 // refreshNetEaseTicketTime 记一下发票时间（失败不影响启动）。
 func refreshNetEaseTicketTime(a Account) {
 	a.LastTicket = time.Now().Unix()
-	if err := saveAccount(a); err != nil {
+	if err := saveAccountKeepCurrent(a); err != nil {
 		logf("更新账号时间失败: %v", err)
 	}
 }
@@ -355,8 +387,11 @@ func launchMany(ids []string, ovMode string, ovFps int) (string, error) {
 }
 
 func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool) (string, error) {
-	hostMu.Lock()
-	defer hostMu.Unlock()
+	releaseLaunch, ok := tryBeginLaunch()
+	if !ok {
+		return "", fmt.Errorf("正在启动游戏中，请稍候（上一次启动请求尚未完成）")
+	}
+	defer releaseLaunch()
 
 	if n := liveClients(); n > 0 {
 		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次：请先全部停止，再用多开一起启动", n)
@@ -403,14 +438,6 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 		return "", fmt.Errorf("找不到光遇主程序: %s", exe)
 	}
 
-	// 发烧平台会抢 IPC 窗口；只在还没有自己的宿主窗口时去关（否则会误杀自己的窗口）
-	if _, ok := launcherPIDFn(); ok && host == nil && loadConfig().CloseLauncherEnabled() {
-		logf("检测到发烧平台占用 IPC 窗口，正在关闭…")
-		if err := killLauncherFn(); err != nil {
-			return "", err
-		}
-	}
-
 	dev, derr := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
 	if derr != nil {
 		return "", derr
@@ -445,6 +472,22 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 		}
 	}
 	picked = alive
+
+	// 预检全部通过后再加 hostMu，避免网络签票阶段阻塞 routeJanitor
+	hostMu.Lock()
+	defer hostMu.Unlock()
+
+	if n := liveClients(); n > 0 {
+		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次：请先全部停止，再用多开一起启动", n)
+	}
+
+	// 发烧平台会抢 IPC 窗口；只在还没有有效宿主窗口时去关（否则会误杀自己的窗口）
+	if _, ok := launcherPIDFn(); ok && (host == nil || host.HWND() == 0) && loadConfig().CloseLauncherEnabled() {
+		logf("检测到发烧平台占用 IPC 窗口，正在关闭…")
+		if err := killLauncherFn(); err != nil {
+			return "", err
+		}
+	}
 
 	if err := ensureHostLocked(); err != nil {
 		return "", err
