@@ -94,7 +94,7 @@ go test ./...
 
 - **发版与 CI**：推送 `v*` 标签或手动触发 GitHub Actions 会自动构建、生成 Sigstore 构建证明、推送至 Cloudflare R2 并发布 GitHub Release（详见 [.github/workflows/build.yml](.github/workflows/build.yml)）。
 - **开源二次分发定制**：更新服务与正版溯源配置集中在 [internal/release/trust.go](internal/release/trust.go) 与 [internal/release/release.go](internal/release/release.go)，Fork 后改 `TrustedRepo` 即可接入自己仓库的构建溯源校验（无需私钥），留空即可关闭校验提示；云端 Worker 源码位于 [cloudflare/skylogin-api](cloudflare/skylogin-api/)。
-- **深入开发文档**：[维护交接手册](docs/HANDOFF.md) · [渠道免选区实测](docs/渠道记忆.md) · [无头登录与续期](docs/无头登录与续期.md) · [应用宝协议说明](docs/channels/应用宝.md)
+- **深入开发文档**：[渠道免选区实测](docs/渠道记忆.md) · [无头登录与续期](docs/无头登录与续期.md) · [应用宝协议说明](docs/channels/应用宝.md)
 
 ## 致谢
 
