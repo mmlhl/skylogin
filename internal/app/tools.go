@@ -190,7 +190,6 @@ func settingsView() map[string]any {
 		"appBuildTime":    BuildTime,
 		"release": map[string]any{
 			"github":            release.GitHubURL,
-			"pan":               release.PanURL,
 			"trustedRepo":       release.TrustedRepo,
 			"provenanceEnabled": release.ProvenanceEnabled(),
 			"managedPath":       managedExePath(),

@@ -320,6 +320,6 @@ jobs:
             - 出问题时点界面里的「打开日志」，把 log.txt 发出来
             - 目前仍在开发阶段，遇到问题请到交流群反馈
 
-            **下载**：本页 `skylogin-v${{ steps.ver.outputs.version }}.exe`，或 [123 网盘](https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX)
+            **下载**：本页 `skylogin-v${{ steps.ver.outputs.version }}.exe`（已安装客户端亦可直接在软件内检查并在线更新）
 
             **交流群**：QQ `1053415841`（使用问题、反馈都放这里）

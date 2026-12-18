@@ -42,7 +42,7 @@ function emptyState(): AppState {
       maskTitles: true,
       appBuild: "0",
       appBuildTime: "",
-      release: { github: "", pan: "" },
+      release: { github: "" },
       releaseAnnSeen: 0,
       updateDismissed: 0,
       updatePending: 0,

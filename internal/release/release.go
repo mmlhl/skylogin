@@ -2,7 +2,7 @@
 //
 // 设计为可独立移除的模块：fork 想去掉更新与公告功能，删掉本目录、
 // internal/web/server.go 里两处 "release" 路由注册、
-// web 前端 SettingsPanel 的「网盘与关于」区块即可，其余代码零依赖。
+// web 前端 SettingsPanel 的「更新与关于」区块即可，其余代码零依赖。
 //
 // 所有对外地址集中在本文件的常量里，fork 后改这几个常量即可接入
 // 自己的云端；管理接口（发布公告 / 登记版本）不在客户端，密钥只存在
@@ -29,8 +29,6 @@ const (
 	APIBase = "https://api-skylogin.mmlhl.party"
 	// GitHubURL 仓库发布页
 	GitHubURL = "https://github.com/mmlhl/skylogin/releases/latest"
-	// PanURL 网盘下载页（123 云盘分享链接）
-	PanURL = "https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX"
 )
 
 var (
@@ -45,13 +43,12 @@ var (
 func DownloadLinks() []struct{ Name, URL string } {
 	return []struct{ Name, URL string }{
 		{"GitHub 发布页", GitHubURL},
-		{"123 网盘", PanURL},
 	}
 }
 
 // AllowExternal 判断一个 URL 是否允许由登录器打开（下载渠道与构建溯源白名单）。
 func AllowExternal(rawURL string) bool {
-	for _, allowed := range []string{GitHubURL, "https://github.com/mmlhl/skylogin/releases", PanURL} {
+	for _, allowed := range []string{GitHubURL, "https://github.com/mmlhl/skylogin/releases"} {
 		if rawURL == allowed || (len(rawURL) > len(allowed) && rawURL[:len(allowed)] == allowed) {
 			return true
 		}

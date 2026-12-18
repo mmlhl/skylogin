@@ -174,7 +174,7 @@ export interface Settings {
   appBuild: string;
   appBuildTime: string;
   /** 下载渠道（独立模块 release 注入） */
-  release: { github: string; pan: string };
+  release: { github: string };
   /** 官方登录窗的调试参数（设置页「开发者调试」） */
   mpayDebug: {
     /** game = 游戏目录的 4.20；platform = 平台目录的 4.21 */

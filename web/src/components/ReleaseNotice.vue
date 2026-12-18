@@ -6,7 +6,7 @@
  * 逻辑全部来自独立模块 internal/release：fork 移除该模块 + 本组件即可。
  *
  * - 构建号为 0（本地开发版）时不自动检查，不打扰开发；
- * - 有更新 → 弹窗展示版本号 + 更新日志 + 下载渠道（GitHub / 123 网盘）；
+ * - 有更新 → 弹窗展示版本号 + 更新日志 + 下载渠道（应用内更新 / GitHub 发布页）；
  *   force = 必须更新时弹窗不可点遮罩关闭；
  * - 公告按 localStorage 记住的序号增量拉取，展示后更新序号。
  */
@@ -279,7 +279,6 @@ onMounted(() => {
     :changelogs="pendingChangelogs"
     :current-version="state.version"
     :current-build="currentBuildNum"
-    :pan-url="state.settings.release.pan"
     :github-url="state.settings.release.github"
     :show-dismiss="true"
     @dismiss="onDismissUpdate"

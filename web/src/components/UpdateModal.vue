@@ -1,7 +1,7 @@
 <script setup lang="ts">
 /**
  * 通用版本更新弹窗：展示更新日志、应用内高速下载进度、SHA-256 与 Sigstore 官方构建溯源校验状态，
- * 以及 GitHub / 123 网盘兜底下载入口。由 ReleaseNotice（自动检查）与 SettingsPanel（手动检查）共同复用。
+ * 以及 GitHub Release 兜底下载入口。由 ReleaseNotice（自动检查）与 SettingsPanel（手动检查）共同复用。
  */
 import { computed, onBeforeUnmount, ref, watch } from "vue";
 import { NAlert, NButton, NModal, NProgress, NTag } from "naive-ui";
@@ -19,7 +19,6 @@ const props = withDefaults(
     changelogs?: ReleaseChangelogItem[];
     currentVersion?: string;
     currentBuild?: number;
-    panUrl?: string;
     githubUrl?: string;
     showDismiss?: boolean;
   }>(),
@@ -27,7 +26,6 @@ const props = withDefaults(
     changelogs: () => [],
     currentVersion: "",
     currentBuild: 0,
-    panUrl: "",
     githubUrl: "",
     showDismiss: false,
   },
@@ -37,9 +35,6 @@ const emit = defineEmits<{
   (e: "update:show", v: boolean): void;
   (e: "dismiss"): void;
 }>();
-
-const DEFAULT_PAN_URL =
-  "https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX";
 
 function emptyDownloadState(): ReleaseDownloadState {
   return {
@@ -148,8 +143,6 @@ const effectiveChangelogs = computed<ReleaseChangelogItem[]>(() => {
 const resolvedGithubUrl = computed(
   () => props.latest?.download_url || props.githubUrl || "",
 );
-
-const resolvedPanUrl = computed(() => props.panUrl || DEFAULT_PAN_URL);
 
 const showProgressSection = computed(
   () => hasStarted.value || dlState.value.status !== "idle",
@@ -574,14 +567,6 @@ onBeforeUnmount(cleanupTimers);
             </n-button>
           </div>
           <div class="um-footer-right">
-            <n-button
-              v-if="resolvedPanUrl"
-              size="small"
-              secondary
-              @click="openExternal(resolvedPanUrl)"
-            >
-              123 网盘
-            </n-button>
             <n-button
               v-if="resolvedGithubUrl"
               size="small"

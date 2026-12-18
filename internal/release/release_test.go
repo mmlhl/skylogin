@@ -75,7 +75,7 @@ func TestAllowExternalAndDownloadURL(t *testing.T) {
 		want bool
 	}{
 		{GitHubURL, true},
-		{PanURL, true},
+		{"https://1822397226.share.123pan.cn/123pan/87OJjv-vhMl?pwd=l5sX", false},
 		{"https://dl-skylogin.mmlhl.party/v1.0.0/skylogin.exe", true},
 		{"https://dl-skylogin.mmlhl.party", true},
 		{"https://dl-skylogin.mmlhl.party.evil.com/skylogin.exe", false},
