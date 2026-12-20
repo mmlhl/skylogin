@@ -520,6 +520,14 @@ export function installMock() {
         message: "预览模式：已模拟创建管理员桌面快捷方式",
       });
     }
+    if (url.includes("/api/shortcuts/launcher")) {
+      return json({
+        ok: true,
+        exists: true,
+        path: "C:\\Users\\Demo\\Desktop\\光遇账号登录器.lnk",
+        message: "预览模式：已模拟创建启动器桌面快捷方式",
+      });
+    }
     if (url.includes("/api/groups/") || url.includes("/api/clients/rects")) {
       const path = new URL(url, window.location.href).pathname;
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};

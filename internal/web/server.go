@@ -50,8 +50,9 @@ type Hooks struct {
 	Accounts  func() []map[string]any
 	Start                 func() (string, error)
 	StartAccount          func(id string) (string, error)
-	CreateAccountShortcut func(id string) (string, error)
-	CreateGroupShortcut   func(id string) (string, error)
+	CreateAccountShortcut  func(id string) (string, error)
+	CreateGroupShortcut    func(id string) (string, error)
+	CreateLauncherShortcut func() (string, error)
 	AcceptAgreement       func() error
 	QuitApp               func()
 	StartMany             func(ids []string) (string, error)
@@ -1476,6 +1477,19 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "path": p, "message": "已创建桌面快捷方式"})
+	})
+
+	mux.HandleFunc("/api/shortcuts/launcher", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.CreateLauncherShortcut == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "创建启动器桌面快捷方式不可用"})
+			return
+		}
+		p, err := s.hooks.CreateLauncherShortcut()
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true, "path": p, "exists": true, "message": "已创建启动器桌面快捷方式"})
 	})
 
 	mux.HandleFunc("/api/agreement/accept", func(w http.ResponseWriter, r *http.Request) {

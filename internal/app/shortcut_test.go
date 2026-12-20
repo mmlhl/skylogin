@@ -1,6 +1,7 @@
 package app
 
 import (
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -98,4 +99,95 @@ func saveGroupFromPayloadWithID(id, name, key string) error {
 		Slots: []GroupSlot{{AccountKey: key}},
 	})
 	return saveGroups(list)
+}
+
+func TestCreateLauncherDesktopShortcutAndVerify(t *testing.T) {
+	oldDesktop, oldExe, oldCreate, oldVerify := shortcutDesktopDirFn, shortcutExeFn, shortcutCreateFn, shortcutVerifyFn
+	t.Cleanup(func() {
+		shortcutDesktopDirFn = oldDesktop
+		shortcutExeFn = oldExe
+		shortcutCreateFn = oldCreate
+		shortcutVerifyFn = oldVerify
+	})
+
+	desktop := t.TempDir()
+	shortcutDesktopDirFn = func() (string, error) { return desktop, nil }
+	shortcutExeFn = func() (string, error) { return `C:\Apps\skylogin.exe`, nil }
+	shortcutVerifyFn = verifyShortcutFileExists
+
+	if _, exists := launcherDesktopShortcutStatus(); exists {
+		t.Fatal("初始桌面不应检测到启动器快捷方式")
+	}
+
+	// 场景 1：创建函数未写出文件，必须被校验逻辑拦截报错。
+	shortcutCreateFn = func(opts win.ShortcutOptions) error {
+		return nil
+	}
+	if _, err := createLauncherDesktopShortcut(); err == nil || !strings.Contains(err.Error(), "未检测到已生成的桌面快捷方式") {
+		t.Fatalf("未生成快捷方式时必须报错，实际 err=%v", err)
+	}
+
+	// 场景 2：正常写出 .lnk 文件后校验通过，且不带 RunAsAdmin 与额外参数。
+	var captured win.ShortcutOptions
+	shortcutCreateFn = func(opts win.ShortcutOptions) error {
+		captured = opts
+		return os.WriteFile(opts.LinkPath, []byte("mock-lnk-content"), 0o600)
+	}
+	linkPath, err := createLauncherDesktopShortcut()
+	if err != nil {
+		t.Fatalf("createLauncherDesktopShortcut 失败: %v", err)
+	}
+	if captured.Arguments != "" {
+		t.Fatalf("启动器快捷方式不应带参数，实际: %q", captured.Arguments)
+	}
+	if captured.RunAsAdmin {
+		t.Fatal("启动器快捷方式不应硬写 RunAsAdmin=true")
+	}
+	if filepath.Base(linkPath) != launcherShortcutTitle+".lnk" {
+		t.Fatalf("启动器快捷方式文件名不符: %q", linkPath)
+	}
+	gotPath, exists := launcherDesktopShortcutStatus()
+	if !exists || gotPath != linkPath {
+		t.Fatalf("创建后状态检测异常: exists=%v path=%q", exists, gotPath)
+	}
+}
+
+func TestEnsureLauncherShortcutWithVerifyWarnsOnFailure(t *testing.T) {
+	oldDesktop, oldCreate, oldVerify, oldWarn := shortcutDesktopDirFn, shortcutCreateFn, shortcutVerifyFn, notifyShortcutWarningFn
+	t.Cleanup(func() {
+		shortcutDesktopDirFn = oldDesktop
+		shortcutCreateFn = oldCreate
+		shortcutVerifyFn = oldVerify
+		notifyShortcutWarningFn = oldWarn
+	})
+
+	desktop := t.TempDir()
+	shortcutDesktopDirFn = func() (string, error) { return desktop, nil }
+	shortcutVerifyFn = verifyShortcutFileExists
+
+	warned := false
+	notifyShortcutWarningFn = func(title, instruction, content string) {
+		warned = true
+	}
+
+	// 模拟安全软件拦截导致文件未落盘：必须触发检测告警
+	shortcutCreateFn = func(opts win.ShortcutOptions) error { return nil }
+	if ok := ensureLauncherShortcutWithVerify(`C:\Apps\skylogin.exe`); ok {
+		t.Fatal("未检测到快捷方式时应返回 false")
+	}
+	if !warned {
+		t.Fatal("未检测到快捷方式时必须触发提示回调")
+	}
+
+	// 模拟真实写出 .lnk 文件：校验通过且不弹窗告警
+	warned = false
+	shortcutCreateFn = func(opts win.ShortcutOptions) error {
+		return os.WriteFile(opts.LinkPath, []byte("mock-lnk-content"), 0o600)
+	}
+	if ok := ensureLauncherShortcutWithVerify(`C:\Apps\skylogin.exe`); !ok {
+		t.Fatal("快捷方式落盘并校验通过时应返回 true")
+	}
+	if warned {
+		t.Fatal("校验通过时不应触发告警回调")
+	}
 }

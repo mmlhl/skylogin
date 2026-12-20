@@ -492,15 +492,22 @@ func EnsureManagedInstall(rawArgs []string) bool {
 	// 情况 1：数据目录尚无托管可执行文件。
 	if !fileExists(managed) {
 		if prefs.Mode == InstallModeAuto {
-			btnID, _, dlgErr := win.ShowTaskDialogWithCheck(win.TaskDialogOptions{
-				Title:       "光遇账号登录器 - 选择启动器运行方式",
-				MainIcon:    win.TaskIconInformation,
-				Instruction: "首次启动：是否将启动器放到固定位置？",
-				Content:     "• 放到固定位置运行（推荐）：将启动器程序复制到固定目录运行（不影响账号与配置数据），后续应用内更新后，桌面快捷方式永不失效。\n• 保持当前位置绿色运行：不复制启动器，直接从当前位置启动；应用内更新将原地替换当前程序。\n\n此选择将被记住，后续可随时在「设置 -> 外观与启动」中修改。",
-				Footer:      "启动器固定位置：" + managed,
-				DefaultID:   201,
-				UseCmdLinks: true,
-				AllowCancel: true,
+			_, hasShortcut := launcherDesktopShortcutStatus()
+			verifyText := "同时在桌面创建「光遇账号登录器」快捷方式"
+			if hasShortcut {
+				verifyText = "同时更新桌面「光遇账号登录器」快捷方式（当前桌面已存在）"
+			}
+			btnID, createShortcut, dlgErr := showTaskDialogWithCheckFn(win.TaskDialogOptions{
+				Title:               "光遇账号登录器 - 选择启动器运行方式",
+				MainIcon:            win.TaskIconInformation,
+				Instruction:         "首次启动：是否将启动器放到固定位置？",
+				Content:             "• 放到固定位置运行（推荐）：将启动器程序复制到固定目录运行（不影响账号与配置数据），后续应用内更新后，桌面快捷方式永不失效。\n• 保持当前位置绿色运行：不复制启动器，直接从当前位置启动；应用内更新将原地替换当前程序。\n\n此选择将被记住，后续可随时在「设置 -> 外观与启动」中修改。",
+				Footer:              "启动器固定位置：" + managed,
+				VerificationText:    verifyText,
+				VerificationChecked: true,
+				DefaultID:           201,
+				UseCmdLinks:         true,
+				AllowCancel:         true,
 				Buttons: []win.TaskDialogButton{
 					{ID: 201, Text: "将启动器放到固定位置并启动（推荐）\n复制启动器程序到固定位置运行，升级后桌面快捷方式无需重建"},
 					{ID: 202, Text: "保持当前位置绿色运行\n不复制启动器，直接从当前路径启动"},
@@ -518,10 +525,16 @@ func EnsureManagedInstall(rawArgs []string) bool {
 					logf("首次复制到数据目录失败: %v", err)
 					return false
 				}
+				if createShortcut {
+					ensureLauncherShortcutWithVerify(managed)
+				}
 				return launchManagedOrFocus(managed, rawArgs, false)
 			case 202:
 				prefs.Mode = InstallModePortable
 				_ = writeInstallPrefs(prefs)
+				if createShortcut {
+					ensureLauncherShortcutWithVerify(curExe)
+				}
 				return false
 			default:
 				return true
@@ -764,20 +777,52 @@ func isCurrentOriginOfficial() bool {
 	return false
 }
 
+var (
+	showTaskDialogWithCheckFn = win.ShowTaskDialogWithCheck
+	notifyShortcutWarningFn   = func(title, instruction, content string) {
+		_, _ = win.ShowTaskDialog(win.TaskDialogOptions{
+			Title:       title,
+			MainIcon:    win.TaskIconWarning,
+			Instruction: instruction,
+			Content:     content,
+			AllowCancel: true,
+		})
+	}
+)
+
+// ensureLauncherShortcutWithVerify 创建启动器桌面快捷方式并校验落盘；若失败或未检测到文件，记录日志并提示用户。
+func ensureLauncherShortcutWithVerify(targetExe string) bool {
+	linkPath, err := createLauncherDesktopShortcutFor(targetExe)
+	if err != nil {
+		logf("首次启动创建桌面快捷方式失败或校验未通过: %v", err)
+		notifyShortcutWarningFn(
+			"光遇账号登录器 - 桌面快捷方式提示",
+			"未能自动创建桌面快捷方式",
+			fmt.Sprintf("原因：%v\n\n这不会影响启动器正常运行，您稍后可在「设置 -> 外观与启动」中手动点击「发送到桌面」重试。", err),
+		)
+		return false
+	}
+	logf("首次启动已创建并校验桌面快捷方式: %s", linkPath)
+	return true
+}
+
 func buildProvenanceInfoMap(prov release.ProvenanceResult, managed, curExe string, isManaged bool) map[string]any {
 	prefs := readInstallPrefs()
+	shortcutPath, shortcutExists := launcherDesktopShortcutStatus()
 	return map[string]any{
-		"provenance":        prov,
-		"provenanceEnabled": release.ProvenanceEnabled(),
-		"trustedRepo":       release.TrustedRepo,
-		"managedPath":       managed,
-		"isManaged":         isManaged,
-		"wasOfficialOrigin": isCurrentOriginOfficial(),
-		"installMode":       prefs.Mode,
-		"olderAction":       prefs.OlderAction,
-		"newerAction":       prefs.NewerAction,
-		"currentExe":        curExe,
-		"isDevBuild":        buildNumber() <= 0,
+		"provenance":             prov,
+		"provenanceEnabled":      release.ProvenanceEnabled(),
+		"trustedRepo":            release.TrustedRepo,
+		"managedPath":            managed,
+		"isManaged":              isManaged,
+		"wasOfficialOrigin":      isCurrentOriginOfficial(),
+		"installMode":            prefs.Mode,
+		"olderAction":            prefs.OlderAction,
+		"newerAction":            prefs.NewerAction,
+		"currentExe":             curExe,
+		"isDevBuild":             buildNumber() <= 0,
+		"launcherShortcutExists": shortcutExists,
+		"launcherShortcutPath":   shortcutPath,
 	}
 }
 

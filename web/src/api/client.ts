@@ -80,6 +80,8 @@ export interface ProvenanceInfo {
   newerAction?: "" | "auto_replace";
   currentExe?: string;
   isDevBuild?: boolean;
+  launcherShortcutExists?: boolean;
+  launcherShortcutPath?: string;
 }
 
 /** 应用内更新下载与校验状态（对应 /api/release/download(/status)） */
@@ -413,6 +415,12 @@ export const api = {
     request<ApiResult & { path?: string }>("/api/shortcuts/group", {
       method: "POST",
       body: JSON.stringify({ id }),
+    }),
+
+  /** 为启动器本体在桌面创建快捷方式并校验落盘 */
+  createLauncherShortcut: () =>
+    request<ApiResult & { path?: string; exists?: boolean }>("/api/shortcuts/launcher", {
+      method: "POST",
     }),
 
   /** 把正在运行的客户端窗口按 cols×rows 网格铺到主屏；w/h 自定义窗口尺寸 */

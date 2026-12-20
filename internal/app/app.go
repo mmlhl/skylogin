@@ -252,8 +252,9 @@ func RunUI(title string) error {
 		Accounts:        accountsView,
 		Start:                 launchGame,
 		StartAccount:          launchAccountByKey,
-		CreateAccountShortcut: createAccountDesktopShortcut,
-		CreateGroupShortcut:   createGroupDesktopShortcut,
+		CreateAccountShortcut:  createAccountDesktopShortcut,
+		CreateGroupShortcut:    createGroupDesktopShortcut,
+		CreateLauncherShortcut: createLauncherDesktopShortcut,
 		AcceptAgreement:       acceptUserAgreement,
 		QuitApp: func() {
 			go func() {

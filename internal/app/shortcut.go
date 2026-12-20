@@ -15,11 +15,23 @@ import (
 	"skylogin/internal/win"
 )
 
+const launcherShortcutTitle = "光遇账号登录器"
+
 var (
 	shortcutDesktopDirFn = win.DesktopDir
 	shortcutExeFn        = shortcutTargetExe
 	shortcutCreateFn     = win.CreateShortcut
+	shortcutVerifyFn     = verifyShortcutFileExists
 )
+
+// verifyShortcutFileExists 校验桌面快捷方式文件已真实生成且非空。
+func verifyShortcutFileExists(linkPath string) bool {
+	if strings.TrimSpace(linkPath) == "" {
+		return false
+	}
+	st, err := os.Stat(linkPath)
+	return err == nil && !st.IsDir() && st.Size() > 0
+}
 
 // shortcutTargetExe 返回创建桌面快捷方式时使用的可执行文件路径。
 // 本地自编译开发版或绿色原地运行模式下始终指向当前程序自身；托管模式下优先指向数据目录托管路径。
@@ -118,6 +130,58 @@ func launchAccountByKey(accountID string) (string, error) {
 func buildShortcutLinkPath(desktopDir, title string) string {
 	safe := win.SanitizeShortcutName(title)
 	return filepath.Join(desktopDir, fmt.Sprintf("光遇 - %s.lnk", safe))
+}
+
+func launcherShortcutLinkPath(desktopDir string) string {
+	return filepath.Join(desktopDir, launcherShortcutTitle+".lnk")
+}
+
+// launcherDesktopShortcutStatus 检测桌面是否已存在启动器快捷方式，并返回期望路径与存在状态。
+func launcherDesktopShortcutStatus() (string, bool) {
+	desktop, err := shortcutDesktopDirFn()
+	if err != nil || strings.TrimSpace(desktop) == "" {
+		return "", false
+	}
+	p := launcherShortcutLinkPath(desktop)
+	return p, shortcutVerifyFn(p)
+}
+
+// createLauncherDesktopShortcutFor 在桌面为指定启动器路径创建快捷方式，并校验文件确实已生成。
+func createLauncherDesktopShortcutFor(targetExe string) (string, error) {
+	desktop, err := shortcutDesktopDirFn()
+	if err != nil {
+		return "", err
+	}
+	exe := strings.TrimSpace(targetExe)
+	if exe == "" {
+		exe, err = shortcutExeFn()
+		if err != nil {
+			return "", err
+		}
+	}
+	linkPath := launcherShortcutLinkPath(desktop)
+	err = shortcutCreateFn(win.ShortcutOptions{
+		LinkPath:    linkPath,
+		TargetPath:  exe,
+		Arguments:   "",
+		WorkingDir:  filepath.Dir(exe),
+		Description: launcherShortcutTitle,
+		IconPath:    exe,
+		// 与账号/启动组快捷方式一致：不硬写 RunAsAdmin，冷启动由程序自提权、热启动免 UAC 唤醒。
+		RunAsAdmin: false,
+	})
+	if err != nil {
+		return "", err
+	}
+	if !shortcutVerifyFn(linkPath) {
+		return "", fmt.Errorf("未检测到已生成的桌面快捷方式（%s），可能被安全软件拦截或桌面目录不可写", linkPath)
+	}
+	return linkPath, nil
+}
+
+// createLauncherDesktopShortcut 为当前运行模式的启动器创建桌面快捷方式。
+func createLauncherDesktopShortcut() (string, error) {
+	return createLauncherDesktopShortcutFor("")
 }
 
 // createAccountDesktopShortcut 为指定账号在桌面创建管理员权限快捷方式。

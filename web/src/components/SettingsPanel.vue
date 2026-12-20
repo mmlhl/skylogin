@@ -269,6 +269,40 @@ async function checkUpdate() {
 const provenanceInfo = ref<ProvenanceInfo | null>(null);
 const refreshingProvenance = ref(false);
 const savingInstallMode = ref(false);
+const creatingLauncherShortcut = ref(false);
+
+const launcherShortcutDesc = computed(() => {
+  const info = provenanceInfo.value;
+  if (!info) return "为启动器本体在桌面创建快捷方式，双击即可打开主界面";
+  if (info.launcherShortcutExists) {
+    return "已检测到桌面快捷方式（升级后自动保持有效）";
+  }
+  return "桌面尚未检测到启动器快捷方式，点击右侧按钮一键发送到桌面";
+});
+
+async function sendLauncherShortcutToDesktop() {
+  if (creatingLauncherShortcut.value) return;
+  creatingLauncherShortcut.value = true;
+  try {
+    const r = await api.createLauncherShortcut();
+    if (r.ok === false) {
+      message.error(r.message || "创建启动器桌面快捷方式失败");
+      return;
+    }
+    if (provenanceInfo.value) {
+      provenanceInfo.value = {
+        ...provenanceInfo.value,
+        launcherShortcutExists: r.exists ?? true,
+        launcherShortcutPath: r.path || provenanceInfo.value.launcherShortcutPath,
+      };
+    }
+    message.success(r.path ? `已发送到桌面：${r.path}` : r.message || "已创建启动器桌面快捷方式");
+  } catch (e) {
+    message.error(e instanceof Error ? e.message : "创建启动器桌面快捷方式失败");
+  } finally {
+    creatingLauncherShortcut.value = false;
+  }
+}
 
 const isManagedMode = computed(() => {
   const info = provenanceInfo.value;
@@ -785,6 +819,45 @@ async function doImport() {
                   </div>
                 </div>
 
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>启动器桌面快捷方式</span>
+                      <span
+                        v-if="provenanceInfo?.launcherShortcutExists"
+                        class="mode-badge"
+                      >
+                        已创建
+                      </span>
+                    </div>
+                    <div class="srow-desc">{{ launcherShortcutDesc }}</div>
+                    <div v-if="provenanceInfo?.launcherShortcutPath" class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="provenanceInfo.launcherShortcutPath">
+                        {{ provenanceInfo.launcherShortcutPath }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="creatingLauncherShortcut"
+                      @click="sendLauncherShortcutToDesktop"
+                    >
+                      <ExternalLink :size="13" />
+                      <span>
+                        {{
+                          creatingLauncherShortcut
+                            ? "创建中…"
+                            : provenanceInfo?.launcherShortcutExists
+                              ? "重新发送到桌面"
+                              : "发送到桌面"
+                        }}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
                 <div v-if="provenanceInfo?.installMode !== 'portable'" class="srow srow-wrap">
                   <div class="srow-meta">
                     <div class="srow-title">手动打开新版启动器时</div>
@@ -811,6 +884,45 @@ async function doImport() {
                         自动替换（仅正版）
                       </button>
                     </div>
+                  </div>
+                </div>
+
+                <div class="srow srow-wrap">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>启动器桌面快捷方式</span>
+                      <span
+                        v-if="provenanceInfo?.launcherShortcutExists"
+                        class="mode-badge"
+                      >
+                        已创建
+                      </span>
+                    </div>
+                    <div class="srow-desc">{{ launcherShortcutDesc }}</div>
+                    <div v-if="provenanceInfo?.launcherShortcutPath" class="srow-desc">
+                      <span class="mono-pill ellipsis" :title="provenanceInfo.launcherShortcutPath">
+                        {{ provenanceInfo.launcherShortcutPath }}
+                      </span>
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="creatingLauncherShortcut"
+                      @click="sendLauncherShortcutToDesktop"
+                    >
+                      <ExternalLink :size="13" />
+                      <span>
+                        {{
+                          creatingLauncherShortcut
+                            ? "创建中…"
+                            : provenanceInfo?.launcherShortcutExists
+                              ? "重新发送到桌面"
+                              : "发送到桌面"
+                        }}
+                      </span>
+                    </button>
                   </div>
                 </div>
 
