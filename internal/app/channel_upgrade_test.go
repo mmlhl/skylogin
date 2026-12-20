@@ -201,7 +201,7 @@ func TestVivoSilentReloginNeverAutoSendsSMS(t *testing.T) {
 		LastCheck:    time.Now().Add(-24 * time.Hour).Unix(),
 	}
 	_ = saveAccount(acc)
-	_ = saveAccountPassword("sub-sms-1", "13900139000", "pwd123")
+	_ = saveAccountPassword("sub-sms-1", "13800138000", "pwd123")
 	_ = saveVivoMasterToken("sub-sms-1", "master-sms-1", "expired-vt")
 
 	list, _ := loadAccounts()

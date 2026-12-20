@@ -38,7 +38,7 @@ func TestSMSFlowSendSuccessAndLogin(t *testing.T) {
 			if !strings.Contains(r.Header.Get("Referer"), "/oauth2/authorize.do") {
 				t.Fatalf("sendPhoneLoginCode Referer 错误: %q", r.Header.Get("Referer"))
 			}
-			if r.URL.Query().Get("phone") != "13800000000" {
+			if r.URL.Query().Get("phone") != "13800138000" {
 				t.Fatalf("phone 参数错误: %q", r.URL.Query().Get("phone"))
 			}
 			_, _ = w.Write([]byte("1,发送成功"))
@@ -48,7 +48,7 @@ func TestSMSFlowSendSuccessAndLogin(t *testing.T) {
 			if err != nil || ck.Value != "sms-sid-01" {
 				t.Fatalf("getPhoneLoginUsers 缺少会话 Cookie: %v", err)
 			}
-			if r.URL.Query().Get("phone") != "13800000000" || r.URL.Query().Get("phoneCaptcha") != "123456" {
+			if r.URL.Query().Get("phone") != "13800138000" || r.URL.Query().Get("phoneCaptcha") != "123456" {
 				t.Fatalf("getPhoneLoginUsers 查询参数错误: %s", r.URL.RawQuery)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -66,7 +66,7 @@ func TestSMSFlowSendSuccessAndLogin(t *testing.T) {
 				t.Fatalf("解析表单失败: %v", err)
 			}
 			if r.Form.Get("client_id") != "demo-cid" || r.Form.Get("state") != "demo-state" ||
-				r.Form.Get("phone") != "13800000000" || r.Form.Get("phone_captcha") != "123456" {
+				r.Form.Get("phone") != "13800138000" || r.Form.Get("phone_captcha") != "123456" {
 				t.Fatalf("登录表单字段不符: %+v", r.Form)
 			}
 			http.Redirect(w, r, srv.URL+"/openapi/oauth-callback.html?refresh_token=rt-sms-001", http.StatusFound)
@@ -92,12 +92,12 @@ func TestSMSFlowSendSuccessAndLogin(t *testing.T) {
 		t.Fatalf("SMSFlow 初始化状态不符: %+v", flow)
 	}
 
-	capCh, err := c.SendPhoneCode(context.Background(), flow, "13800000000", "", "")
+	capCh, err := c.SendPhoneCode(context.Background(), flow, "13800138000", "", "")
 	if err != nil || capCh != nil {
 		t.Fatalf("SendPhoneCode 期望直接成功，实际 capCh=%+v err=%v", capCh, err)
 	}
 
-	users, err := c.GetPhoneUsers(context.Background(), flow, "13800000000", "123456")
+	users, err := c.GetPhoneUsers(context.Background(), flow, "13800138000", "123456")
 	if err != nil {
 		t.Fatalf("GetPhoneUsers 单账号期望无错，实际: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestSMSFlowSendSuccessAndLogin(t *testing.T) {
 		t.Fatalf("单账号无需选择时应返回 nil，实际: %+v", users)
 	}
 
-	sess, err := c.LoginByPhone(context.Background(), flow, "13800000000", "123456", "")
+	sess, err := c.LoginByPhone(context.Background(), flow, "13800138000", "123456", "")
 	if err != nil {
 		t.Fatalf("LoginByPhone 失败: %v", err)
 	}
@@ -138,7 +138,7 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 				return
 			}
 			q := r.URL.Query()
-			if q.Get("phone") != "13900000000" || q.Get("captchaId") != "cap123" || q.Get("captcha") != "ABCD" {
+			if q.Get("phone") != "13800138000" || q.Get("captchaId") != "cap123" || q.Get("captcha") != "ABCD" {
 				t.Fatalf("图形验证码重提参数错误: %s", r.URL.RawQuery)
 			}
 			_, _ = w.Write([]byte("3,多账号已发送"))
@@ -162,7 +162,7 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 			if err := r.ParseForm(); err != nil {
 				t.Fatalf("解析表单失败: %v", err)
 			}
-			if r.Form.Get("username") != "u_beta" || r.Form.Get("phone") != "13900000000" || r.Form.Get("phone_captcha") != "654321" {
+			if r.Form.Get("username") != "u_beta" || r.Form.Get("phone") != "13800138000" || r.Form.Get("phone_captcha") != "654321" {
 				t.Fatalf("多账号登录表单参数不符: %+v", r.Form)
 			}
 			http.Redirect(w, r, srv.URL+"/openapi/oauth-callback.html?refresh_token=rt-multi-02", http.StatusFound)
@@ -183,7 +183,7 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 		t.Fatalf("StartSMSFlow 失败: %v", err)
 	}
 
-	capCh, err := c.SendPhoneCode(context.Background(), flow, "13900000000", "", "")
+	capCh, err := c.SendPhoneCode(context.Background(), flow, "13800138000", "", "")
 	if !errors.Is(err, ErrNeedCaptcha) {
 		t.Fatalf("期望返回 ErrNeedCaptcha，实际为: %v", err)
 	}
@@ -192,12 +192,12 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 		t.Fatalf("CaptchaChallenge 不符预期: %+v", capCh)
 	}
 
-	capCh2, err := c.SendPhoneCode(context.Background(), flow, "13900000000", capCh.CaptchaID, "ABCD")
+	capCh2, err := c.SendPhoneCode(context.Background(), flow, "13800138000", capCh.CaptchaID, "ABCD")
 	if err != nil || capCh2 != nil {
 		t.Fatalf("带图码重发短信期望成功，实际 capCh=%+v err=%v", capCh2, err)
 	}
 
-	users, err := c.GetPhoneUsers(context.Background(), flow, "13900000000", "654321")
+	users, err := c.GetPhoneUsers(context.Background(), flow, "13800138000", "654321")
 	if err != nil {
 		t.Fatalf("GetPhoneUsers 多账号查询失败: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 		t.Fatalf("多账号列表不符预期: %+v", users)
 	}
 
-	sess, err := c.LoginByPhone(context.Background(), flow, "13900000000", "654321", users[1].Username)
+	sess, err := c.LoginByPhone(context.Background(), flow, "13800138000", "654321", users[1].Username)
 	if err != nil {
 		t.Fatalf("LoginByPhone 多账号登录失败: %v", err)
 	}

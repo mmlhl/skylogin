@@ -40,7 +40,7 @@ func TestMD5Hex(t *testing.T) {
 func TestSignGoldenAndProperties(t *testing.T) {
 	// 构造一组包含空串、数字、中文与已存在 "s" 键的参数映射。
 	params := map[string]string{
-		"account":    "13800000000",
+		"account":    "13800138000",
 		"pwd":        MD5Hex("test_password"),
 		"e":          "1",
 		"pkgName":    PkgName,
@@ -63,7 +63,7 @@ func TestSignGoldenAndProperties(t *testing.T) {
 		"012345678987654",
 		"1",
 		"1",
-		"13800000000",
+		"13800138000",
 		pwdMD5,
 		"33",
 		"V2241A",

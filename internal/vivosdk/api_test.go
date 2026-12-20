@@ -64,7 +64,7 @@ func TestLoginByPasswordSuccess(t *testing.T) {
 			t.Fatalf("意外路径: %s", r.URL.Path)
 		}
 		form := verifyRequestForm(t, r)
-		if form.Get("account") != "13800000000" {
+		if form.Get("account") != "13800138000" {
 			t.Fatalf("account 不匹配: %q", form.Get("account"))
 		}
 		if form.Get("pwd") != MD5Hex("fake_pass_123") {
@@ -95,7 +95,7 @@ func TestLoginByPasswordSuccess(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv.URL, srv.URL)
-	sess, verify, captcha, err := c.LoginByPassword(context.Background(), "13800000000", "fake_pass_123", LoginOpts{})
+	sess, verify, captcha, err := c.LoginByPassword(context.Background(), "13800138000", "fake_pass_123", LoginOpts{})
 	if err != nil {
 		t.Fatalf("LoginByPassword 期望成功，实际错误: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestLoginByPasswordVerifyChallenges(t *testing.T) {
 			defer srv.Close()
 
 			c := newTestClient(t, srv.URL, srv.URL)
-			sess, verify, captcha, err := c.LoginByPassword(context.Background(), "13800000000", "fake_pass", LoginOpts{})
+			sess, verify, captcha, err := c.LoginByPassword(context.Background(), "13800138000", "fake_pass", LoginOpts{})
 			if !errors.Is(err, ErrNeedVerify) {
 				t.Fatalf("期望返回 ErrNeedVerify，实际为: %v", err)
 			}
@@ -200,7 +200,7 @@ func TestLoginByPasswordCaptchaAndRetry(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv.URL, srv.URL)
-	_, _, capCh, err := c.LoginByPassword(context.Background(), "13800000000", "fake_pass", LoginOpts{
+	_, _, capCh, err := c.LoginByPassword(context.Background(), "13800138000", "fake_pass", LoginOpts{
 		SliderVersionType: "2",
 	})
 	if !errors.Is(err, ErrNeedCaptcha) {
@@ -213,7 +213,7 @@ func TestLoginByPasswordCaptchaAndRetry(t *testing.T) {
 		t.Fatalf("SDKParams 解析失败: %+v", capCh.SDKParams)
 	}
 
-	sess, _, _, err := c.LoginByPassword(context.Background(), "13800000000", "fake_pass", LoginOpts{
+	sess, _, _, err := c.LoginByPassword(context.Background(), "13800138000", "fake_pass", LoginOpts{
 		SliderVersionType: "2",
 		Stoken:            capCh.Stoken,
 		Ticket:            "fake_ticket",
@@ -238,7 +238,7 @@ func TestLoginByPasswordWrongPasswordError(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv.URL, srv.URL)
-	_, _, _, err := c.LoginByPassword(context.Background(), "13800000000", "wrong", LoginOpts{})
+	_, _, _, err := c.LoginByPassword(context.Background(), "13800138000", "wrong", LoginOpts{})
 	if err == nil {
 		t.Fatalf("期望返回密码错误")
 	}
@@ -452,7 +452,7 @@ func TestCaptchaNestedSDKParamsStringAndEmailVerify(t *testing.T) {
 	defer srv.Close()
 
 	c := newTestClient(t, srv.URL, srv.URL)
-	_, _, capCh, err := c.LoginByPassword(context.Background(), "13800000000", "fake_pass", LoginOpts{})
+	_, _, capCh, err := c.LoginByPassword(context.Background(), "13800138000", "fake_pass", LoginOpts{})
 	if !errors.Is(err, ErrNeedCaptcha) {
 		t.Fatalf("期望 ErrNeedCaptcha，实际为: %v", err)
 	}

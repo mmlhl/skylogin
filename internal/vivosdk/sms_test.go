@@ -26,7 +26,7 @@ func TestSendSMSLoginCodeSuccess(t *testing.T) {
 		if _, hasFuncFlag := form["functionFlag"]; hasFuncFlag {
 			t.Fatalf("短信登录请求不应携带 functionFlag")
 		}
-		if form.Get("requestType") != "1" || form.Get("account") != "13800000000" {
+		if form.Get("requestType") != "1" || form.Get("account") != "13800138000" {
 			t.Fatalf("业务参数错误: requestType=%q account=%q", form.Get("requestType"), form.Get("account"))
 		}
 		if form.Get("areaCode") != "86" || form.Get("countryCode") != "CN" || form.Get("regionCode") != "CN" {
@@ -53,7 +53,7 @@ func TestSendSMSLoginCodeSuccess(t *testing.T) {
 	defer srv.Close()
 
 	c := newSMSTestClient(t, srv.URL)
-	seqNo, capCh, err := c.SendSMSLoginCode(context.Background(), "13800000000", SMSOpts{})
+	seqNo, capCh, err := c.SendSMSLoginCode(context.Background(), "13800138000", SMSOpts{})
 	if err != nil {
 		t.Fatalf("SendSMSLoginCode 期望成功，实际错误: %v", err)
 	}
@@ -105,7 +105,7 @@ func TestSendSMSLoginCodeCaptchaAndRetry(t *testing.T) {
 	defer srv.Close()
 
 	c := newSMSTestClient(t, srv.URL)
-	seqNo, capCh, err := c.SendSMSLoginCode(context.Background(), "13800000000", SMSOpts{})
+	seqNo, capCh, err := c.SendSMSLoginCode(context.Background(), "13800138000", SMSOpts{})
 	if !errors.Is(err, ErrNeedCaptcha) {
 		t.Fatalf("期望返回 ErrNeedCaptcha，实际为: %v", err)
 	}
@@ -116,7 +116,7 @@ func TestSendSMSLoginCodeCaptchaAndRetry(t *testing.T) {
 		t.Fatalf("CaptchaChallenge 内容不符合预期: %+v", capCh)
 	}
 
-	seqNo2, capCh2, err := c.SendSMSLoginCode(context.Background(), "13800000000", SMSOpts{
+	seqNo2, capCh2, err := c.SendSMSLoginCode(context.Background(), "13800138000", SMSOpts{
 		SeqNo:      capCh.Stoken,
 		RiskTicket: "ticket-ok",
 		ConstID:    "const-ok",
@@ -143,7 +143,7 @@ func TestSendSMSLoginCodeError(t *testing.T) {
 	defer srv.Close()
 
 	c := newSMSTestClient(t, srv.URL)
-	_, _, err := c.SendSMSLoginCode(context.Background(), "13800000000", SMSOpts{})
+	_, _, err := c.SendSMSLoginCode(context.Background(), "13800138000", SMSOpts{})
 	if err == nil || !strings.Contains(err.Error(), "10150") || !strings.Contains(err.Error(), "发送过于频繁") {
 		t.Fatalf("期望包含错误码和提示文案，实际错误: %v", err)
 	}
@@ -158,7 +158,7 @@ func TestLoginBySMSSuccess(t *testing.T) {
 		if _, hasFuncFlag := form["functionFlag"]; hasFuncFlag {
 			t.Fatalf("短信登录请求不应携带 functionFlag")
 		}
-		if form.Get("requestType") != "2" || form.Get("account") != "13800000000" || form.Get("seqNo") != "seq-sms-10147" || form.Get("smsVerifyCode") != "654321" {
+		if form.Get("requestType") != "2" || form.Get("account") != "13800138000" || form.Get("seqNo") != "seq-sms-10147" || form.Get("smsVerifyCode") != "654321" {
 			t.Fatalf("短信校验登录参数错误: %v", form)
 		}
 
@@ -170,7 +170,7 @@ func TestLoginBySMSSuccess(t *testing.T) {
 				"vivotoken": "fake_sms_vivotoken",
 				"sk":        "fake_sms_sk",
 				"uuid":      "fake_sms_uuid",
-				"phonenum":  "13800000000",
+				"phonenum":  "13800138000",
 				"nickname":  "短信昵称",
 				"email":     "sms@example.com",
 			},
@@ -179,12 +179,12 @@ func TestLoginBySMSSuccess(t *testing.T) {
 	defer srv.Close()
 
 	c := newSMSTestClient(t, srv.URL)
-	sess, err := c.LoginBySMS(context.Background(), "13800000000", "seq-sms-10147", "654321")
+	sess, err := c.LoginBySMS(context.Background(), "13800138000", "seq-sms-10147", "654321")
 	if err != nil {
 		t.Fatalf("LoginBySMS 期望成功，实际错误: %v", err)
 	}
 	if sess == nil || sess.OpenID != "fake_sms_openid" || sess.VivoToken != "fake_sms_vivotoken" ||
-		sess.SK != "fake_sms_sk" || sess.UUID != "fake_sms_uuid" || sess.PhoneNum != "13800000000" ||
+		sess.SK != "fake_sms_sk" || sess.UUID != "fake_sms_uuid" || sess.PhoneNum != "13800138000" ||
 		sess.Nickname != "短信昵称" || sess.Email != "sms@example.com" {
 		t.Fatalf("返回 Session 不匹配: %+v", sess)
 	}
