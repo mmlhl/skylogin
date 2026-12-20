@@ -93,6 +93,24 @@ export interface AccountView {
   hostedBy?: string;
   /** 存过账号密码：凭证过期能静默自动重登 */
   hasPassword?: boolean;
+  /** 该渠道支持「小号管理」（目前为九游与 vivo） */
+  canSubAccounts?: boolean;
+  /** vivo 主账号 openid（识别同主号小号用） */
+  masterOpenId?: string;
+  /** vivo 是否已保存纯协议主会话 vivotoken */
+  hasVivoMaster?: boolean;
+  /** 是否持有长效 refresh_token（4399 / 九游） */
+  hasRefreshToken?: boolean;
+  /** 按渠道与登录方式定制的续期策略说明 */
+  renewalStrategy?: string;
+  /** 统一设备库（devices.json）里该账号绑定的设备摘要 */
+  deviceSummary?: {
+    kind: string;
+    model: string;
+    os: string;
+    id: string;
+    sourceFile: string;
+  };
   /** 上次登录用的账号名（邮箱 / 手机号），刷新时预填 */
   loginUser?: string;
 
@@ -254,8 +272,14 @@ export interface LoginEntryView {
   id: string;
   /** 调用接口时用的标识：bilibili / m4399 / vivo / huawei / netease */
   action: string;
+  /** 分类：official | channel | tools */
+  category?: string;
   label: string;
   hint: string;
+  /** 二级菜单顶部渠道详细说明 */
+  summary?: string;
+  /** 渠道能力标签 */
+  badges?: string[];
   initial: string;
   group: boolean;
   /** 只在刷新凭证时出现，不进「添加账号」列表 */

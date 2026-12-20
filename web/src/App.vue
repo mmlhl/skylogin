@@ -130,11 +130,10 @@ async function onPick(entry: { action: string; kind: string; method: string }) {
       showMpayLogin.value = true;
       return;
     case "password": {
-      // 九游：不走官方 DLL，直接用 Go 协议登录（手机号 + 密码），
-      // 前端只负责把后端要的表单渲染出来
-      if (entry.action === "uc_platform") {
-        askKind.value = "uc_platform";
-        askMethod.value = "password";
+      // 渠道纯协议账密（九游 / vivo / 4399）：统一走 Go 协议登录与问答弹窗
+      if (entry.action !== "netease") {
+        askKind.value = entry.action;
+        askMethod.value = entry.method || "password";
         return;
       }
       // 网易账号：改用本工具的无头登录输入框，不再弹官方登录窗。
@@ -144,21 +143,19 @@ async function onPick(entry: { action: string; kind: string; method: string }) {
       return;
     }
     case "sms":
-      // 九游的验证码登录同样走协议直连，复用同一个问答弹窗；
-      // 其余渠道的短信登录还是官方那套独立窗口。
-      if (entry.action === "uc_platform") {
-        askKind.value = "uc_platform";
-        askMethod.value = "sms";
+      // 渠道纯协议验证码登录（九游 / vivo / 4399）：统一复用问答弹窗（手动点发送）
+      if (entry.action !== "netease") {
+        askKind.value = entry.action;
+        askMethod.value = entry.method || "sms";
         return;
       }
       showSMS.value = true;
       return;
     case "qr":
-      // 应用宝（微信 / QQ）：纯 HTTP 扫码，不开窗、不需要浏览器。
-      // 二维码由后端生成后经 /status 送过来，复用协议登录那个对话框。
-      if (entry.action === "myapp") {
-        askKind.value = "myapp";
-        askMethod.value = entry.method || "微信扫码";
+      // 纯 HTTP 扫码渠道（应用宝微信/QQ、4399 微信/QQ）：复用协议登录对话框。
+      if (entry.action !== "huawei") {
+        askKind.value = entry.action;
+        askMethod.value = entry.method || "qr";
         return;
       }
       // 其余二维码类：华为（在 WebView 里扫码）
@@ -292,7 +289,15 @@ onUnmounted(() => {
               :show="!!askKind"
               :kind="askKind"
               :method="askMethod"
-              :title="askKind === 'myapp' ? '登录应用宝账号' : undefined"
+              :title="
+                askKind === 'myapp'
+                  ? '登录应用宝账号'
+                  : askKind === 'vivo'
+                    ? '登录 vivo 账号'
+                    : askKind === 'm4399'
+                      ? '登录 4399 账号'
+                      : '登录九游账号'
+              "
               @update:show="(v: boolean) => !v && (askKind = '')"
             />
             <MpayLoginDialog v-model:show="showMpayLogin" />

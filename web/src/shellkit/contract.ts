@@ -60,6 +60,24 @@ export interface Account {
   hostedBy?: string;
   /** 存过账号密码：凭证过期能静默自动重登（「刷新凭证」不再弹输入框） */
   hasPassword?: boolean;
+  /** 该渠道支持「小号管理」（目前为九游与 vivo） */
+  canSubAccounts?: boolean;
+  /** vivo 主账号 openid */
+  masterOpenId?: string;
+  /** vivo 是否已保存纯协议主会话 */
+  hasVivoMaster?: boolean;
+  /** 是否持有长效 refresh_token */
+  hasRefreshToken?: boolean;
+  /** 按渠道与登录方式定制的续期策略说明 */
+  renewalStrategy?: string;
+  /** 统一设备库（devices.json）设备摘要 */
+  deviceSummary?: {
+    kind: string;
+    model: string;
+    os: string;
+    id: string;
+    sourceFile: string;
+  };
   /** 上次登录用的账号名（邮箱 / 手机号），刷新时预填 */
   loginUser?: string;
   /** 远程身份 id（同一账号的原始行与副本相同） */
@@ -351,6 +369,30 @@ export interface CapturedRect {
   remove(id: string): void;
   /** 创建一条账号的副本（name 为空时后端自动起名，region 为空表示副本先不选区）。 */
   duplicate(id: string, name: string, region?: string): void;
+  /** 拉取同主号下的全部小号列表（九游 / vivo）。 */
+  listSubAccounts?(id: string): Promise<{
+    ok?: boolean;
+    message?: string;
+    channelName?: string;
+    masterLabel?: string;
+    items?: {
+      id: string;
+      nickname: string;
+      added: boolean;
+      existingKey?: string;
+      isCurrent: boolean;
+      isLastLogin?: boolean;
+      frozen?: boolean;
+    }[];
+  }>;
+  /** 添加或切换到同主号下的指定小号。 */
+  addSubAccount?(sourceId: string, subId: string, nickname?: string): Promise<{
+    ok?: boolean;
+    message?: string;
+    key?: string;
+    name?: string;
+    existed?: boolean;
+  }>;
   /** 设置账号的所选渠道（仅网易官方账号；空值 = 先不选）。 */
   setAccountRegion(id: string, region: string): void;
   toggleMask(): void;

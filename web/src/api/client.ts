@@ -558,6 +558,38 @@ export const api = {
       body: JSON.stringify({ id, name, region }),
     }),
 
+  /** 拉取同主号下的全部游戏小号（九游 / vivo） */
+  listSubAccounts: (id: string) =>
+    request<{
+      ok?: boolean;
+      message?: string;
+      channel?: string;
+      channelName?: string;
+      masterLabel?: string;
+      items?: {
+        id: string;
+        nickname: string;
+        added: boolean;
+        existingKey?: string;
+        isCurrent: boolean;
+        isLastLogin?: boolean;
+        frozen?: boolean;
+      }[];
+    }>(`/api/accounts/subaccounts${qs({ id })}`),
+
+  /** 一键添加或切换到同主号下的指定小号 */
+  addSubAccount: (sourceId: string, subId: string, nickname = "") =>
+    request<{
+      ok?: boolean;
+      message?: string;
+      key?: string;
+      name?: string;
+      existed?: boolean;
+    }>("/api/accounts/subaccounts/add", {
+      method: "POST",
+      body: JSON.stringify({ sourceId, subId, nickname }),
+    }),
+
   /** 设置账号的所选渠道（仅网易官方账号；空值 = 先不选） */
   setAccountRegion: (id: string, region: string) =>
     request(`/api/accounts/region${qs({ id, region })}`, { method: "POST" }),

@@ -384,6 +384,82 @@ function confirmDup() {
   demoUi.dupId = "";
 }
 
+/* ---- 小号管理（九游 / vivo 同主号多身份拉取与一键添加/切换） ---- */
+interface SubItemView {
+  id: string;
+  nickname: string;
+  added: boolean;
+  existingKey?: string;
+  isCurrent: boolean;
+  isLastLogin?: boolean;
+  frozen?: boolean;
+}
+const subAccount = computed(() =>
+  store.accounts.find((a) => a.id === demoUi.subAccountsId),
+);
+const subLoading = ref(false);
+const subError = ref("");
+const subBusyId = ref("");
+const subChannelName = ref("");
+const subMasterLabel = ref("");
+const subItems = ref<SubItemView[]>([]);
+
+async function loadSubAccounts() {
+  const id = demoUi.subAccountsId;
+  if (!id || !store.listSubAccounts) return;
+  subLoading.value = true;
+  subError.value = "";
+  try {
+    const r = await store.listSubAccounts(id);
+    if (r.ok === false) {
+      subError.value = r.message || "拉取小号列表失败";
+      subItems.value = [];
+      return;
+    }
+    subChannelName.value = r.channelName || "";
+    subMasterLabel.value = r.masterLabel || "";
+    subItems.value = r.items || [];
+  } catch (e: any) {
+    subError.value = e?.message || "拉取小号列表失败";
+    subItems.value = [];
+  } finally {
+    subLoading.value = false;
+  }
+}
+
+watch(
+  () => demoUi.subAccountsId,
+  (id) => {
+    if (id) {
+      subItems.value = [];
+      subError.value = "";
+      void loadSubAccounts();
+    }
+  },
+);
+
+async function pickSubAccount(item: SubItemView) {
+  const srcId = demoUi.subAccountsId;
+  if (!srcId || !store.addSubAccount || subBusyId.value || item.frozen) return;
+  subBusyId.value = item.id;
+  subError.value = "";
+  try {
+    const r = await store.addSubAccount(srcId, item.id, item.nickname);
+    if (r.ok === false) {
+      subError.value = r.message || "操作失败";
+      return;
+    }
+    if (r.key) {
+      store.select(r.key);
+    }
+    demoUi.subAccountsId = "";
+  } catch (e: any) {
+    subError.value = e?.message || "操作失败";
+  } finally {
+    subBusyId.value = "";
+  }
+}
+
 /* ---- 游戏设置（账号级画质/帧率/显示方式，四种壳共用这一个弹窗） ---- */
 const qAccount = computed(() =>
   store.accounts.find((a) => a.id === demoUi.qualityId),
@@ -854,6 +930,58 @@ function confirmRename() {
         <button class="btn primary" @click="confirmDup">
           {{ dupExisting.length ? "继续创建" : "创建" }}
         </button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 渠道小号管理：九游 / vivo 同主号多身份一键拉取、添加与切换 -->
+  <div v-if="demoUi.subAccountsId" class="mask" @click.self="demoUi.subAccountsId = ''">
+    <div class="modal slim">
+      <div class="mhead">
+        <b>{{ subChannelName ? `${subChannelName}小号管理` : "小号管理" }}</b>
+        <button class="mclose" @click="demoUi.subAccountsId = ''"><X /></button>
+      </div>
+      <p class="mhint">
+        主账号「{{ subMasterLabel || subAccount?.name }}」下的全部游戏小号；已添加的可直接切换，未添加的点击即可独立加入列表。
+      </p>
+      <p v-if="subLoading" class="sub-state">正在拉取小号列表…</p>
+      <p v-else-if="subError" class="sub-err">{{ subError }}</p>
+      <div v-else-if="subItems.length" class="sub-list">
+        <div v-for="item in subItems" :key="item.id" class="sub-row">
+          <div class="sub-info">
+            <span class="sub-name">{{ item.nickname }}</span>
+            <span class="sub-meta">
+              {{ item.id }}
+              <em v-if="item.isCurrent" class="sub-tag cur">当前</em>
+              <em v-else-if="item.added" class="sub-tag">已添加</em>
+              <em v-if="item.isLastLogin" class="sub-tag">最近登录</em>
+              <em v-if="item.frozen" class="sub-tag bad">已冻结</em>
+            </span>
+          </div>
+          <button
+            class="btn sm"
+            :class="{ primary: !item.added && !item.frozen }"
+            :disabled="item.frozen || !!subBusyId"
+            @click="pickSubAccount(item)"
+          >
+            {{
+              subBusyId === item.id
+                ? "处理中…"
+                : item.frozen
+                  ? "已冻结"
+                  : item.isCurrent
+                    ? "当前使用"
+                    : item.added
+                      ? "切换"
+                      : "添加小号"
+            }}
+          </button>
+        </div>
+      </div>
+      <p v-else class="sub-state">未查询到可用小号</p>
+      <div class="mfoot">
+        <button class="btn" :disabled="subLoading" @click="loadSubAccounts">重新拉取</button>
+        <button class="btn" @click="demoUi.subAccountsId = ''">关闭</button>
       </div>
     </div>
   </div>
@@ -1698,5 +1826,74 @@ function confirmRename() {
 .guide-btn svg {
   width: 12px;
   height: 12px;
+}
+.sub-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 300px;
+  overflow-y: auto;
+  margin: 8px 0 12px;
+}
+.sub-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-radius: 8px;
+  background: rgba(255, 255, 255, 0.025);
+}
+.sub-info {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.sub-name {
+  font-size: 13px;
+  font-weight: 500;
+  color: #f4f2ef;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.sub-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 11px;
+  color: #9e9b95;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+.sub-tag {
+  font-style: normal;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.08);
+  color: #c9c6c0;
+  font-family: inherit;
+}
+.sub-tag.cur {
+  background: rgba(216, 180, 124, 0.18);
+  color: #e3c28a;
+}
+.sub-tag.bad {
+  background: rgba(224, 108, 117, 0.18);
+  color: #e06c75;
+}
+.sub-state {
+  margin: 12px 0;
+  font-size: 12.5px;
+  color: #a5a29c;
+  text-align: center;
+}
+.sub-err {
+  margin: 10px 0;
+  font-size: 12px;
+  color: #e06c75;
+  line-height: 1.5;
 }
 </style>

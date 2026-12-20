@@ -124,6 +124,12 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
         hostedBy: a.hostedBy,
         // 存过密码 → 「刷新凭证」可以静默重登；loginUser 用来预填输入框
         hasPassword: a.hasPassword,
+        canSubAccounts: a.canSubAccounts,
+        masterOpenId: a.masterOpenId,
+        hasVivoMaster: a.hasVivoMaster,
+        hasRefreshToken: a.hasRefreshToken,
+        renewalStrategy: a.renewalStrategy,
+        deviceSummary: a.deviceSummary,
         loginUser: a.loginUser,
         regionBlocked: a.regionBlocked,
         playerId: a.playerId,
@@ -536,6 +542,21 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
         }
         toast("已创建副本");
       });
+    },
+
+    listSubAccounts(id: string) {
+      return api.listSubAccounts(id);
+    },
+
+    async addSubAccount(sourceId: string, subId: string, nickname = "") {
+      const r = await api.addSubAccount(sourceId, subId, nickname);
+      if (r.ok === false) {
+        toast(r.message || "操作小号失败");
+      } else {
+        toast(r.existed ? `已切换到「${r.name || subId}」` : `已添加小号「${r.name || subId}」`);
+        void refresh();
+      }
+      return r;
     },
 
     setAccountRegion(id: string, region: string) {

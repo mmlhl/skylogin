@@ -11,6 +11,7 @@ export const demoUi = reactive({
   multiOpen: false,
   renameId: "",
   dupId: "",
+  subAccountsId: "",
   qualityId: "",
   /** 启动组（运行配置）弹层：整屏，左组右成员 */
   groupsOpen: false,
@@ -53,6 +54,9 @@ export const demoUi = reactive({
   openDuplicate(id: string) {
     this.dupId = id;
   },
+  openSubAccounts(id: string) {
+    this.subAccountsId = id;
+  },
   openQuality(id: string) {
     this.qualityId = id;
   },
@@ -61,6 +65,7 @@ export const demoUi = reactive({
     this.multiOpen = false;
     this.renameId = "";
     this.dupId = "";
+    this.subAccountsId = "";
     this.qualityId = "";
   },
 });
