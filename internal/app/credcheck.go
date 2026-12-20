@@ -129,6 +129,12 @@ func checkAllCredentials() {
 
 	now := time.Now()
 	checked, skipped, bad, relogin := 0, 0, 0, 0
+	// 同主号多身份合并去重表：
+	//   - vivoMasterDone：同一 MasterOpenID 本轮只调一次 exchange.do 验证/续期主会话，
+	//     子账号复用主会话结论（各自 openToken 仅约 1h 寿命，留待启动前按需 useSubAccount 换新）。
+	//   - ucMasterBadPwd：同一手机号下任一小号密码失效时，同手机号其余小号本轮不再撞密码防风控。
+	vivoMasterDone := map[string]error{}
+	ucMasterBadPwd := map[string]bool{}
 	for _, a := range list {
 		if shouldSkipCredCheck(a, now) {
 			skipped++
@@ -139,9 +145,15 @@ func checkAllCredentials() {
 			if (a.RefreshToken == "" || a.GameAuthSign == "") && !hasSavedPassword(a) {
 				continue
 			}
+			if a.SavedUser != "" && ucMasterBadPwd[a.SavedUser] && (a.RefreshToken == "" || a.GameAuthSign == "") {
+				continue
+			}
 			checked++
 			if uerr := ensureUCCredential(&a); uerr != nil {
 				bad++
+				if a.SavedUser != "" && looksLikeWrongPassword(uerr.Error()) {
+					ucMasterBadPwd[a.SavedUser] = true
+				}
 				logf("凭证查看：%s 九游保活失败（%v）", displayName(a), uerr)
 			} else {
 				markAccountChecked(accountKey(a), "ok", "")
@@ -149,7 +161,7 @@ func checkAllCredentials() {
 			time.Sleep(credCheckGap)
 			continue
 		case channel.KeyM4399, channel.KeyBili, channel.KeyMyapp:
-			if a.GameAuthSign == "" && a.MyappCred == "" {
+			if a.GameAuthSign == "" && a.MyappCred == "" && !(a.Channel == channel.KeyM4399 && hasSavedPassword(a)) {
 				continue
 			}
 			checked++
@@ -162,6 +174,25 @@ func checkAllCredentials() {
 			time.Sleep(credCheckGap)
 			continue
 		case channel.KeyVivo:
+			if !isVivoProtocolAccount(a) {
+				continue
+			}
+			checked++
+			merr, seen := vivoMasterDone[a.MasterOpenID]
+			if !seen {
+				_, merr = ensureVivoMasterToken(&a, false)
+				vivoMasterDone[a.MasterOpenID] = merr
+				time.Sleep(credCheckGap)
+			}
+			if merr != nil {
+				if !channel.IsNetwork(merr) {
+					bad++
+					markAccountChecked(accountKey(a), "expired", merr.Error())
+					logf("凭证查看：%s vivo 主会话保活失败（%v）", displayName(a), merr)
+				}
+			} else {
+				markAccountChecked(accountKey(a), "ok", "")
+			}
 			continue
 		}
 		if a.Channel != "netease" {

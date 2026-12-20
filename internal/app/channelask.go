@@ -88,12 +88,19 @@ func (s *askSession) Pending() map[string]any {
 	for _, o := range sl.Options {
 		opts = append(opts, map[string]any{"value": o.Value, "label": o.Label})
 	}
-	return map[string]any{
+	out := map[string]any{
 		"kind":    sl.Kind,
 		"title":   sl.Title,
 		"fields":  fields,
 		"options": opts,
 	}
+	if sl.Image != "" {
+		out["image"] = sl.Image
+	}
+	if len(sl.Extra) > 0 {
+		out["extra"] = sl.Extra
+	}
+	return out
 }
 
 // 每个渠道一个问答会话：同渠道的登录是串行的（tracker.begin 会拦重复）。

@@ -34,13 +34,56 @@ func ReloginAccount(accountID string) (map[string]any, error) {
 		if err := autoReloginUC(&acc); err != nil {
 			return nil, err
 		}
-		fresh, _ := findAccount(list, acc.PlayerID)
+		freshList, _ := loadAccounts()
+		fresh, _ := findAccount(freshList, accountKey(acc))
 		if fresh.PlayerID == "" {
 			fresh = acc
 		}
 		setAccountCredState(acc.PlayerID, "ok", "")
 		return map[string]any{
 			"name": displayName(fresh),
+		}, nil
+	}
+	if acc.Channel == channel.KeyVivo {
+		if !isVivoProtocolAccount(acc) {
+			return nil, errNoSavedPassword
+		}
+		resetVivoMasterCache(acc.MasterOpenID)
+		resetReloginThrottle("vivo-master:" + acc.MasterOpenID)
+		if err := ensureVivoProtocolCredential(&acc, true); err != nil {
+			return nil, err
+		}
+		freshList, _ := loadAccounts()
+		fresh, _ := findAccount(freshList, accountKey(acc))
+		if fresh.PlayerID == "" {
+			fresh = acc
+		}
+		setAccountCredState(acc.PlayerID, "ok", "")
+		return map[string]any{
+			"name": displayName(fresh),
+		}, nil
+	}
+	if acc.Channel == channel.KeyM4399 {
+		if hasSavedPassword(acc) {
+			resetReloginThrottle(accountKey(acc))
+			if err := autoReloginM4399(&acc); err != nil {
+				return nil, err
+			}
+			freshList, _ := loadAccounts()
+			fresh, _ := findAccount(freshList, accountKey(acc))
+			if fresh.PlayerID == "" {
+				fresh = acc
+			}
+			setAccountCredState(acc.PlayerID, "ok", "")
+			return map[string]any{
+				"name": displayName(fresh),
+			}, nil
+		}
+		if err := ensureM4399Credential(&acc); err != nil {
+			return nil, errNoSavedPassword
+		}
+		return map[string]any{
+			"name": displayName(acc),
 		}, nil
 	}
 	if acc.Channel != "netease" {

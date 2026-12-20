@@ -154,7 +154,13 @@ func launchAccount(acc Account) (msg string, err error) {
 				logf("vivo账号 %s：网络不可达，暂时无法验证凭证（%v）", displayName(acc), perr)
 				return "", perr
 			}
-			if rerr := refreshVivoCredential(&acc); rerr != nil {
+			var rerr error
+			if isVivoProtocolAccount(acc) {
+				rerr = ensureVivoProtocolCredential(&acc, true)
+			} else {
+				rerr = refreshVivoCredential(&acc)
+			}
+			if rerr != nil {
 				expireChannelCredential(&acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", "请重新登录该账号")
 				return "", rerr
 			}

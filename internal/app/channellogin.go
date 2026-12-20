@@ -11,6 +11,7 @@ package app
 // 占了；登录窗崩了也不能带走主界面。
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -23,8 +24,6 @@ import (
 	"skylogin/internal/device"
 	"skylogin/internal/netsec"
 	"skylogin/internal/profile"
-	"skylogin/internal/secretfile"
-	"skylogin/internal/ucsdk"
 )
 
 // channelSpec 一个渠道网页登录在主进程侧的全部差异点。
@@ -55,21 +54,16 @@ type CapturedLoginResult struct {
 	Finished int64             `json:"finished"`
 }
 
-// m4399DevicePath 4399 设备身份的落盘位置。凭证与它绑定，必须稳定。
-func m4399DevicePath() string { return filepath.Join(dataDir(), "s4399_device.json") }
-
-// loadM4399Device 读 4399 设备身份，没有就生成一份并落盘。
+// loadM4399Device 从统一设备库 devices.json 读 4399 设备身份（首次自动无损迁移 s4399_device.json）。
 func loadM4399Device() channel.M4399Device {
-	if b, err := secretfile.ReadFile(m4399DevicePath()); err == nil {
-		var d channel.M4399Device
-		if json.Unmarshal(b, &d) == nil && d.Udid != "" && d.DeviceIdentifier != "" {
-			return d
+	p, err := device.LoadOrCreateM4399InDir(dataDir())
+	if err == nil && p.Udid != "" && p.DeviceIdentifier != "" {
+		return channel.M4399Device{
+			DeviceIdentifier: p.DeviceIdentifier,
+			Udid:             p.Udid,
 		}
 	}
-	d := channel.NewM4399Device()
-	b, _ := json.Marshal(d)
-	_ = secretfile.WriteFile(m4399DevicePath(), b, 0o600)
-	return d
+	return channel.NewM4399Device()
 }
 
 // sharedProfileDir 共享会话目录（登录态不区分账号的渠道用）。
@@ -360,7 +354,7 @@ func saveChannelAccount(acc Account) error {
 	if err := saveAccount(acc); err != nil {
 		return err
 	}
-	_ = setCurrent(acc.PlayerID)
+	_ = setCurrent(accountKey(acc))
 	clearAuthHint()
 	return nil
 }
@@ -428,6 +422,9 @@ func VerifyChannelCredential(key, uid, secret string) error {
 				return channelSAUTHWithExtra(key, d.OpenID, d.ATK, myappExtraData(d))
 			}
 		}
+	}
+	if key == channel.KeyUC {
+		return channelSAUTH(key, "0", secret)
 	}
 	return channelSAUTH(key, uid, secret)
 }
@@ -552,8 +549,11 @@ func ensureChannelCredential(acc *Account) error {
 	case channel.KeyMyapp:
 		return ensureMyappCredential(acc)
 	case channel.KeyVivo:
-		// openToken 没有独立校验接口；uni_sauth（buildPayload 里）就是验证，
-		// 失败时在那边翻译成"重新登录"提示
+		// 纯协议 vivo 账号：合并校验主会话 vivotoken 并按需换取当前小号 openToken；
+		// 旧版网页登录账号仍交给 buildPayload 失败时走 --hidden 静默刷新。
+		if isVivoProtocolAccount(*acc) {
+			return ensureVivoProtocolCredential(acc, false)
+		}
 		return nil
 	}
 	return nil
@@ -615,8 +615,61 @@ func ensureM4399Credential(acc *Account) error {
 		logf("4399账号 %s：网络不可达，无法验证凭证，保持原状态（%v）", displayName(*acc), lastErr)
 		return nil
 	}
+	// 若保存了 4399 账密，自动走纯 HTTP 静默重登恢复全套新凭证
+	if hasSavedPassword(*acc) {
+		if rerr := autoReloginM4399(acc); rerr == nil {
+			return nil
+		} else if channel.IsNetwork(rerr) {
+			logf("4399账号 %s：网络不可达，无法自动重登，保持原状态（%v）", displayName(*acc), rerr)
+			return nil
+		}
+	}
 	expireChannelCredential(acc, "4399登录已失效", "m4399_expired", "4399登录已过期", "请重新登录该账号")
 	return fmt.Errorf("4399登录已失效，请重新登录该账号")
+}
+
+// m4399ReloginFn 便于单测注入替身；默认走纯 HTTP channel.M4399SilentReloginByPassword。
+var m4399ReloginFn = channel.M4399SilentReloginByPassword
+
+// autoReloginM4399 用保存的 4399 账密走纯 HTTP 无头重登，成功后更新 state/access_token/refresh_token。
+func autoReloginM4399(acc *Account) error {
+	user, pass, err := accountPassword(*acc)
+	if err != nil {
+		return err
+	}
+	if !allowRelogin(accountKey(*acc)) {
+		return fmt.Errorf("4399 刚自动重登过，本轮不再重试")
+	}
+	logf("4399账号 %s：凭证不可用，用保存的账号密码自动重登", displayName(*acc))
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := m4399ReloginFn(ctx, loadM4399Device(), user, pass)
+	if err != nil {
+		if looksLikeWrongPassword(err.Error()) {
+			clearPasswordIfMatches(user, pass)
+			acc.SavedUser = ""
+			acc.SavedPass = ""
+		}
+		logf("4399账号 %s：自动重登失败（%v）", displayName(*acc), err)
+		return err
+	}
+	if sess == nil || sess.State == "" || sess.AccessToken == "" {
+		return fmt.Errorf("4399 自动重登返回凭证不完整")
+	}
+	acc.GameAuthSign = sess.State
+	acc.AccessToken = sess.AccessToken
+	if sess.RefreshToken != "" {
+		acc.RefreshToken = sess.RefreshToken
+	}
+	acc.CredState = "ok"
+	acc.LastError = ""
+	acc.LastCheck = time.Now().Unix()
+	acc.UpdatedAt = time.Now().Unix()
+	if serr := saveAccountKeepCurrent(*acc); serr != nil {
+		return fmt.Errorf("4399 自动重登后保存失败: %w", serr)
+	}
+	logf("4399账号 %s：自动重登成功，已刷新全部凭证", displayName(*acc))
+	return nil
 }
 
 // ucRefreshInterval 是两次续期之间的最小间隔。
@@ -649,7 +702,7 @@ func ensureUCCredential(acc *Account) error {
 		return nil
 	}
 
-	c := ucsdk.New(ucsdk.SkyGame())
+	c := channel.UCClientFor(acc.SavedUser)
 	s, err := c.RefreshLogin(acc.RefreshToken, acc.GameAuthSign)
 	if err != nil {
 		logf("九游账号 %s 续期失败: %v", displayName(*acc), err)
@@ -713,11 +766,10 @@ func autoReloginUC(acc *Account) error {
 	s, err := ucReloginFn(user, pass, acc.PlayerID)
 	if err != nil {
 		if looksLikeWrongPassword(err.Error()) {
-			if cerr := clearSavedPassword(acc.PlayerID); cerr == nil {
-				acc.SavedUser = ""
-				acc.SavedPass = ""
-				logf("九游账号 %s：保存的密码已失效，已清掉，请重新输入一次", displayName(*acc))
-			}
+			clearPasswordIfMatches(user, pass)
+			acc.SavedUser = ""
+			acc.SavedPass = ""
+			logf("九游账号 %s：保存的密码已失效，已清理同手机号下全部缓存密码，请重新输入一次", displayName(*acc))
 		}
 		logf("九游账号 %s：自动重登失败（%v）", displayName(*acc), err)
 		return err

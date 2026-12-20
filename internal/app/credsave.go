@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"skylogin/internal/channel"
 	"skylogin/internal/profile"
 	"skylogin/internal/secretfile"
 )
@@ -104,11 +105,7 @@ func clearSavedPassword(target string) error {
 }
 
 // clearPasswordIfMatches 登录失败后调用：只有当"这次输的密码"和"存下来的密码"
-// 完全一样时，才认定存的那份也错了并清掉它。
-//
-// 区分两种情况很重要：
-//   - 存的密码过期（用户在别处改了密码）→ 清掉，别再自动重试；
-//   - 用户手输错了一次 → 旧的密码可能还是对的，清掉等于白丢一份能自动续期的凭据。
+// 完全一样时，才认定存的那份也错了并清掉它（同主号下全部小号一并清理）。
 func clearPasswordIfMatches(loginUser, password string) {
 	if loginUser == "" || password == "" {
 		return
@@ -123,13 +120,94 @@ func clearPasswordIfMatches(loginUser, password string) {
 			continue
 		}
 		if _, saved, perr := accountPassword(a); perr != nil || saved != password {
-			return
+			continue
 		}
 		if cerr := clearSavedPassword(a.PlayerID); cerr == nil {
 			logf("%s：保存的密码登录失败，已清掉，下次刷新需要重新输入", displayName(a))
 		}
+	}
+}
+
+// protectSecret 用 Windows DPAPI 加密任意短凭据并编成 base64。
+func protectSecret(plain string) (string, error) {
+	if plain == "" {
+		return "", nil
+	}
+	enc, err := secretfile.Protect([]byte(plain))
+	if err != nil {
+		return "", err
+	}
+	return base64.StdEncoding.EncodeToString(enc), nil
+}
+
+// unprotectSecret 解密由 protectSecret 编码的凭据。
+func unprotectSecret(encoded string) (string, error) {
+	if encoded == "" {
+		return "", nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(encoded)
+	if err != nil {
+		return "", err
+	}
+	plain, err := secretfile.Unprotect(raw)
+	if err != nil {
+		return "", err
+	}
+	return string(plain), nil
+}
+
+// saveVivoMasterToken 把 vivo 主号 openid 与加密后的 vivotoken 写入指定账号行，
+// 并顺手同步给同 MasterOpenID 的其他 vivo 小号行。
+func saveVivoMasterToken(target, masterOpenID, vivoToken string) error {
+	if masterOpenID == "" || vivoToken == "" {
+		return fmt.Errorf("vivo 主账号凭证不完整")
+	}
+	enc, err := protectSecret(vivoToken)
+	if err != nil {
+		return fmt.Errorf("加密 vivo 主凭证失败: %w", err)
+	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
+	list, err := loadAccounts()
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	changed := false
+	for i := range list {
+		if list[i].Channel != channel.KeyVivo {
+			continue
+		}
+		if accountKey(list[i]) == target || list[i].PlayerID == target ||
+			(list[i].MasterOpenID != "" && list[i].MasterOpenID == masterOpenID) {
+			list[i].MasterOpenID = masterOpenID
+			list[i].VivoToken = enc
+			list[i].UpdatedAt = now
+			changed = true
+		}
+	}
+	if !changed {
+		return fmt.Errorf("没找到 vivo 账号（%s）", target)
+	}
+	return saveList(list)
+}
+
+// vivoMasterToken 取回账号里保存的 vivo 主号 vivotoken 明文。
+func vivoMasterToken(acc Account) (string, error) {
+	if acc.VivoToken == "" {
+		return "", fmt.Errorf("没有保存 vivo 主会话凭证")
+	}
+	return unprotectSecret(acc.VivoToken)
+}
+
+// syncVivoMasterToken 当某个 vivo 小号通过 exchange.do 刷新了主号 vivotoken 时，
+// 同步写回同 MasterOpenID 的所有 vivo 小号行。
+func syncVivoMasterToken(masterOpenID, vivoToken string) {
+	if masterOpenID == "" || vivoToken == "" {
 		return
 	}
+	_ = saveVivoMasterToken("", masterOpenID, vivoToken)
 }
 
 // looksLikeWrongPassword 判断无头登录失败是不是"账号密码不对"。

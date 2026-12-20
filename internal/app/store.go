@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"skylogin/internal/channel"
+	"skylogin/internal/device"
 	"skylogin/internal/secretfile"
 )
 
@@ -302,6 +303,15 @@ func mergeCredMeta(a, old Account) Account {
 	if a.SavedPass == "" {
 		a.SavedPass = old.SavedPass
 	}
+	if a.MasterOpenID == "" {
+		a.MasterOpenID = old.MasterOpenID
+	}
+	if a.VivoToken == "" {
+		a.VivoToken = old.VivoToken
+	}
+	if a.RefreshToken == "" {
+		a.RefreshToken = old.RefreshToken
+	}
 	if a.A50Token == "" {
 		a.A50Token = old.A50Token
 	}
@@ -587,6 +597,13 @@ func accountView(a Account) map[string]any {
 		// hasPassword = 存过账号密码，凭证过期能自动重登（界面据此把
 		// 「刷新凭证」做成静默重登，而不是又弹一次输入框）。
 		"hasPassword": hasSavedPassword(a),
+		// canSubAccounts = 该渠道支持「切换/添加小号」（目前为九游与 vivo）
+		"canSubAccounts":  a.Channel == channel.KeyUC || a.Channel == channel.KeyVivo,
+		"masterOpenId":    a.MasterOpenID,
+		"hasVivoMaster":   isVivoProtocolAccount(a),
+		"hasRefreshToken": a.RefreshToken != "",
+		"renewalStrategy": renewalStrategyLabel(a, hosted),
+		"deviceSummary":   device.SummarizeChannelDevice(dataDir(), ch, source, a.SavedUser, a.DeviceID, loadConfig().MpayDeviceID),
 		// loginUser = 上次登录用的账号名（邮箱 / 手机号），刷新时预填进输入框。
 		// 用 Username 而不是 SavedUser：后者是加密存的，没必要为了预填解密一次。
 		"loginUser": a.Username,
@@ -627,6 +644,56 @@ func fmtStamp(t int64) string {
 		return ""
 	}
 	return time.Unix(t, 0).Format("2006-01-02 15:04")
+}
+
+// renewalStrategyLabel 返回按渠道与登录方式定制的续期策略说明（用于「更多信息」排障面板）。
+func renewalStrategyLabel(a Account, hosted bool) string {
+	switch a.Channel {
+	case "netease":
+		if hosted {
+			return "寄宿槽位免扫出票（依赖宿主平台会话）"
+		}
+		if hasSavedPassword(a) {
+			return "长期账号级凭证 + 4h 巡检过期自动重登"
+		}
+		if a.TokenSa == -99 || a.TokenSa == -9 {
+			return "长期账号级凭证（不滚动，失效需重新验证）"
+		}
+		if a.TokenSa == 3 {
+			return "会话级凭证，启动前自动滚动续期"
+		}
+		return "会话级凭证，失效后需重新扫码或登录"
+	case channel.KeyVivo:
+		if isVivoProtocolAccount(a) {
+			if hasSavedPassword(a) {
+				return "纯协议：主会话 12h 合并续期 · 小号按需换票 · 存密兜底"
+			}
+			return "纯协议：主会话 12h 合并续期 · 小号按需换票"
+		}
+		if a.Source == "channelscan" {
+			return "渠道扫码整包（约 1h 有效，建议改用纯协议登录）"
+		}
+		return "网页 Cookie 静默换票（建议升级为纯协议登录）"
+	case channel.KeyUC:
+		if hasSavedPassword(a) {
+			return "12h 独立续期 sid + 过期自动重登（同手机号密码熔断）"
+		}
+		return "12h 独立续期 sid（24h 过期，未存密失效需重登）"
+	case channel.KeyM4399:
+		if hasSavedPassword(a) {
+			return "oauth-check → refresh_token 轮换 → 存密纯 HTTP 自动重登"
+		}
+		return "oauth-check → refresh_token 轮换（未存密失效需重登/重扫）"
+	case channel.KeyBili:
+		return "启动前 auto.login 静默验活与续期"
+	case channel.KeyMyapp:
+		return "微信 refresh_token 续期 / QQ 60 天内有效"
+	default:
+		if a.Source == "channelscan" {
+			return "渠道服扫码整包（约 1h 有效，失效需重扫）"
+		}
+		return "华为长效 ST，启动前自动重签 10 分钟票据"
+	}
 }
 
 // tokenSaLabel 把 sa 等级翻成详情页上的说明。
@@ -686,7 +753,9 @@ func setAccountCredState(userID, state, reason string) {
 		if !managedChannel(list[i].Channel) {
 			continue
 		}
-		if list[i].UserID != userID && list[i].PlayerID != userID {
+		// 历史九游账号的 UserID 曾为 "0"，严禁按 "0" 批量匹配以免污染全部九游号
+		matchUser := userID != "0" && list[i].UserID == userID
+		if !matchUser && list[i].PlayerID != userID {
 			continue
 		}
 		list[i].CredState = state

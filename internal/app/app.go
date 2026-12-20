@@ -119,6 +119,12 @@ type Account struct {
 	// 用户不开启"记住登录"时这里为空。
 	SavedUser string `json:"saved_user,omitempty"`
 	SavedPass string `json:"saved_pass,omitempty"` // DPAPI 加密后的 base64
+	// MasterOpenID 与 VivoToken 供 vivo 纯协议登录与多小号共享主会话：
+	//   - MasterOpenID：vivo 主账号 openid（PlayerID 存具体小号的 subOpenId）
+	//   - VivoToken：DPAPI 加密后的主号 vivotoken base64，用于静默换取 openToken、
+	//     调 exchange.do 续期以及拉取同主号下全部小号列表。
+	MasterOpenID string `json:"master_open_id,omitempty"`
+	VivoToken    string `json:"vivo_token,omitempty"`
 
 	// ── 登录环境与时间（为了回答"凭证到底能活多久"）──────────────
 	//
@@ -136,8 +142,12 @@ type Account struct {
 // dataDirFn 便于测试时替换成临时目录。
 var dataDirFn = defaultDataDir
 
-// dataDir 返回本地数据目录（账号、设备指纹、日志都在这里）。
-func dataDir() string { return dataDirFn() }
+// dataDir 返回本地数据目录（账号、设备指纹、日志都在这里），并同步统一设备库目录。
+func dataDir() string {
+	dir := dataDirFn()
+	device.SetDataDir(dir)
+	return dir
+}
 
 func defaultDataDir() string {
 	// 调试开关：SKYLOGIN_DATA_DIR 指定数据目录（TrimSpace 后非空才认）。
@@ -271,6 +281,8 @@ func RunUI(title string) error {
 		Rename:          renameAccount,
 		Delete:          deleteAccount,
 		Duplicate:       duplicateAccount,
+		ListSubAccounts: ListAccountSubAccounts,
+		AddSubAccount:   AddOrSwitchSubAccount,
 		SetRegion:       setAccountRegion,
 		SetTags:         saveAccountTags,
 		SetTagOrder:     saveAccountTagOrder,
@@ -497,6 +509,10 @@ func buildSauth(acc Account, dev *device.ClientProfile) (sauthParts, error) {
 		UID:     acc.PlayerID,
 		Session: acc.GameAuthSign,
 		Token:   acc.GameAuthSign,
+	}
+	// 九游在 uni_sauth 里的 sdkuid 固定为 "0"（acc.PlayerID / acc.UserID 存唯一 accountId 以防多小号撞车）
+	if acc.Channel == channel.KeyUC {
+		p.UID = "0"
 	}
 
 	var pkg *channelPackage

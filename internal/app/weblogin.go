@@ -184,7 +184,11 @@ func findAccountByUserID(userID string) (Account, bool) {
 		if a.RowKey != "" {
 			continue
 		}
-		if managedChannel(a.Channel) && (a.UserID == userID || a.PlayerID == userID) {
+		if userID == "" {
+			return Account{}, false
+		}
+		matchUser := userID != "0" && a.UserID == userID
+		if managedChannel(a.Channel) && (matchUser || a.PlayerID == userID) {
 			return a, true
 		}
 	}

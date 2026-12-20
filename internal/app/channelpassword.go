@@ -15,6 +15,11 @@ import (
 	"skylogin/internal/channel"
 )
 
+func init() {
+	// 把 app 层的 4399 设备持久化加载器注入 channel 层，避免 channel 依赖 app。
+	channel.M4399DeviceLoader = loadM4399Device
+}
+
 // StartChannelMethodLogin 用指定方式登录某个渠道（不开窗）。
 //
 // method 为空时按「账号密码」处理，兼容只认 password 的旧调用。
@@ -96,6 +101,11 @@ func runChannelMethod(key string, tr *loginTracker, m channel.Method) {
 			logf("%s 保存自动重登密码失败: %v", channel.LabelOf(key), serr)
 		}
 	}
+	if cred.Extra["masterOpenId"] != "" && cred.Extra["vivoToken"] != "" {
+		if verr := saveVivoMasterToken(acc.PlayerID, cred.Extra["masterOpenId"], cred.Extra["vivoToken"]); verr != nil {
+			logf("%s 保存主账号会话凭证失败: %v", channel.LabelOf(key), verr)
+		}
+	}
 	tr.set("done", channel.LabelOf(key)+"账号登录成功，已保存", acc.Name, acc.PlayerID)
 	logf("%s账号登录成功并已保存: %s (playerId=%s)", channel.LabelOf(key), acc.Name, acc.PlayerID)
 }
@@ -110,17 +120,22 @@ func finalizeChannelCred(key string, cred channel.Cred) (Account, error) {
 		return finalizeUC(key, cred)
 	case channel.KeyMyapp:
 		return finalizeMyapp(key, cred)
+	case channel.KeyVivo:
+		return finalizeVivoProtocol(key, cred)
+	case channel.KeyM4399:
+		return finalizeM4399Protocol(key, cred)
 	}
 	return Account{}, fmt.Errorf("渠道 %s 还没有接协议登录的落库逻辑", channel.LabelOf(key))
 }
 
-// finalizeUC 九游：accountId 才是账号的唯一标识，sdkuid 固定 "0"。
+// finalizeUC 九游：accountId 是账号唯一标识（PlayerID/UserID 均存 accountId，避免多小号撞 "0"），
+// 发往网易 uni_sauth 时 sdkuid 仍固定传 "0"。
 func finalizeUC(key string, cred channel.Cred) (Account, error) {
 	accountID := cred.Extra["accountId"]
 	if accountID == "" {
 		return Account{}, fmt.Errorf("九游登录材料不完整（缺 accountId）")
 	}
-	if err := channelSAUTH(key, cred.UID, cred.Secret); err != nil {
+	if err := channelSAUTH(key, "0", cred.Secret); err != nil {
 		// 网络不通时保留登录结果：凭证是刚登录拿到的，启动时还会再验一次
 		if channel.IsNetwork(err) {
 			logf("%s凭证在线验证暂时失败（%v），保留本次登录结果", channel.LabelOf(key), err)
@@ -132,19 +147,113 @@ func finalizeUC(key string, cred channel.Cred) (Account, error) {
 	if name == "" {
 		name = accountID
 	}
+	method := "password"
+	if cred.Method == channel.KindSMS {
+		method = "sms"
+	}
 	a50dev, _ := ensureA50DeviceID()
 	return Account{
 		Name:         name,
 		NickName:     name,
-		Username:     name,
+		Username:     maskVivoOrPhone(cred.Extra["savedUser"], name),
 		Channel:      key,
-		UserID:       cred.UID,
+		UserID:       accountID,
 		PlayerID:     accountID,
 		GameAuthSign: cred.Secret,
 		RefreshToken: cred.Extra["refreshToken"],
 		DeviceID:     a50dev,
 		Source:       "ucpassword",
-		LoginMethod:  "password",
+		LoginMethod:  method,
+		CredState:    "ok",
+		LastCheck:    time.Now().Unix(),
+		UpdatedAt:    time.Now().Unix(),
+	}, nil
+}
+
+// finalizeVivoProtocol vivo 纯协议：PlayerID/UserID 存小号 subOpenId，MasterOpenID 存主号 openid。
+func finalizeVivoProtocol(key string, cred channel.Cred) (Account, error) {
+	subOpenID := cred.UID
+	if subOpenID == "" || cred.Secret == "" {
+		return Account{}, fmt.Errorf("vivo 登录材料不完整（缺 subOpenId 或 openToken）")
+	}
+	if err := channelSAUTH(key, subOpenID, cred.Secret); err != nil {
+		if channel.IsNetwork(err) {
+			logf("vivo凭证在线验证暂时失败（%v），保留本次登录结果", err)
+		} else {
+			return Account{}, err
+		}
+	}
+	name := cred.Nickname
+	if name == "" {
+		name = "vivo " + tailOf(subOpenID, 6)
+	}
+	method := "password"
+	if cred.Method == channel.KindSMS {
+		method = "sms"
+	}
+	a50dev, _ := ensureA50DeviceID()
+	return Account{
+		Name:         name,
+		NickName:     name,
+		Username:     maskVivoOrPhone(cred.Extra["savedUser"], name),
+		Channel:      key,
+		UserID:       subOpenID,
+		PlayerID:     subOpenID,
+		MasterOpenID: cred.Extra["masterOpenId"],
+		GameAuthSign: cred.Secret,
+		DeviceID:     a50dev,
+		Source:       "vivoprotocol",
+		LoginMethod:  method,
+		CredState:    "ok",
+		LastCheck:    time.Now().Unix(),
+		UpdatedAt:    time.Now().Unix(),
+	}, nil
+}
+
+// finalizeM4399Protocol 4399 纯协议（账密 / 微信扫码 / QQ 扫码）：
+// GameAuthSign 存 state（uni_sauth 用），AccessToken 存 access_token（confirm_login 用），
+// RefreshToken 存长效 refresh_token。
+func finalizeM4399Protocol(key string, cred channel.Cred) (Account, error) {
+	uid := cred.UID
+	accessToken := cred.Extra["accessToken"]
+	if uid == "" || cred.Secret == "" || accessToken == "" {
+		return Account{}, fmt.Errorf("4399 登录材料不完整（缺 uid / state / access_token）")
+	}
+	if err := channelSAUTH(key, uid, cred.Secret); err != nil {
+		if channel.IsNetwork(err) {
+			logf("4399凭证在线验证暂时失败（%v），保留本次登录结果", err)
+		} else {
+			return Account{}, err
+		}
+	}
+	name := cred.Nickname
+	if name == "" {
+		name = "4399 " + uid
+	}
+	method := "password"
+	source := "m4399protocol"
+	switch cred.Method {
+	case channel.KindQR:
+		method = "qrcode"
+		source = "m4399qr"
+	case channel.KindSMS:
+		method = "sms"
+		source = "m4399sms"
+	}
+	a50dev, _ := ensureA50DeviceID()
+	return Account{
+		Name:         name,
+		NickName:     name,
+		Username:     maskVivoOrPhone(cred.Extra["savedUser"], cred.Extra["username"]),
+		Channel:      key,
+		UserID:       uid,
+		PlayerID:     uid,
+		GameAuthSign: cred.Secret,
+		AccessToken:  accessToken,
+		RefreshToken: cred.Extra["refreshToken"],
+		DeviceID:     a50dev,
+		Source:       source,
+		LoginMethod:  method,
 		CredState:    "ok",
 		LastCheck:    time.Now().Unix(),
 		UpdatedAt:    time.Now().Unix(),

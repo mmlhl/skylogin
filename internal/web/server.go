@@ -105,6 +105,10 @@ type Hooks struct {
 	// Duplicate 创建一条账号的副本（同 PlayerID 的第二条本地记录，键 xxx-2）。
 	// region 是副本自己的渠道（空 = 先不选），可与原行不同。
 	Duplicate func(id, name, region string) (string, error)
+	// ListSubAccounts 拉取同主号下全部游戏小号列表（九游 / vivo）。
+	ListSubAccounts func(accountID string) (map[string]any, error)
+	// AddSubAccount 一键添加或切换到同主号下的指定小号。
+	AddSubAccount func(sourceID, subID, nickname string) (map[string]any, error)
 	// SetRegion 设置某条账号记录的所选渠道（仅网易官方账号）。
 	SetRegion func(id, region string) error
 	// SetTags 保存某条账号记录的标签（副本与原件各存各的，互不影响）。
@@ -786,6 +790,60 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "id": id})
+	})
+
+	// 渠道小号管理：拉取同主号下的全部子身份列表（九游 / vivo）
+	mux.HandleFunc("/api/accounts/subaccounts", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.ListSubAccounts == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "后端未注册小号管理能力"})
+			return
+		}
+		id := r.URL.Query().Get("id")
+		if id == "" && r.Method == http.MethodPost {
+			var body struct {
+				ID string `json:"id"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			id = body.ID
+		}
+		data, err := s.hooks.ListSubAccounts(id)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		out := map[string]any{"ok": true}
+		for k, v := range data {
+			out[k] = v
+		}
+		writeJSON(w, out)
+	})
+
+	// 渠道小号管理：添加或切换到指定子身份
+	mux.HandleFunc("/api/accounts/subaccounts/add", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "只支持 POST"})
+			return
+		}
+		if s.hooks.AddSubAccount == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "后端未注册小号管理能力"})
+			return
+		}
+		var body struct {
+			SourceID string `json:"sourceId"`
+			SubID    string `json:"subId"`
+			Nickname string `json:"nickname"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		res, err := s.hooks.AddSubAccount(body.SourceID, body.SubID, body.Nickname)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		out := map[string]any{"ok": true}
+		for k, v := range res {
+			out[k] = v
+		}
+		writeJSON(w, out)
 	})
 
 	// 设置所选渠道（仅网易官方账号；空值 = 先不选）。

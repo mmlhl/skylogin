@@ -22,15 +22,15 @@ func TestLoadM4399DeviceStable(t *testing.T) {
 	if d1.Udid == "" || d1.DeviceIdentifier == "" {
 		t.Fatalf("首次应生成设备身份: %+v", d1)
 	}
-	if _, err := os.Stat(filepath.Join(root, "s4399_device.json")); err != nil {
-		t.Fatalf("设备身份应落盘: %v", err)
+	if _, err := os.Stat(filepath.Join(root, "devices.json")); err != nil {
+		t.Fatalf("设备身份应落盘至 devices.json: %v", err)
 	}
 	if d2 := loadM4399Device(); d2 != d1 {
 		t.Fatalf("设备身份必须稳定: %+v vs %+v", d1, d2)
 	}
 
 	// 文件损坏时应重新生成而不是崩掉
-	_ = os.WriteFile(filepath.Join(root, "s4399_device.json"), []byte("not json"), 0o600)
+	_ = os.WriteFile(filepath.Join(root, "devices.json"), []byte("not json"), 0o600)
 	if d3 := loadM4399Device(); d3.Udid == "" {
 		t.Fatal("损坏文件后应重新生成设备身份")
 	}
