@@ -1,10 +1,30 @@
 <script setup lang="ts">
 /**
- * 壳 04 · 晨白：浅色主题 + 横幅手风琴。
- * 每个账号一条全宽横幅，展开的那条露出操作，运行 / 过期内联处理。
+ * 壳 04 · 晨白：明快纸质编辑手风琴风格。
+ * 暖白纸面搭配高对比深棕墨色与赤金点缀，展开单行即可纵览渠道详情与全部操作。
  */
 import { ref, watch } from "vue";
-import { Square, Layers, Plus, Eye, EyeOff, Settings, Pencil, Play, RefreshCw, ChevronDown, LayoutDashboard, SlidersHorizontal, ArrowUp, ArrowDown, ExternalLink } from "lucide-vue-next";
+import {
+  Square,
+  Layers,
+  Plus,
+  Eye,
+  EyeOff,
+  Settings,
+  Pencil,
+  Play,
+  RefreshCw,
+  ChevronDown,
+  LayoutDashboard,
+  SlidersHorizontal,
+  ArrowUp,
+  ArrowDown,
+  ExternalLink,
+  CopyPlus,
+  Users,
+  Trash2,
+  AlertCircle,
+} from "lucide-vue-next";
 import { channelLabel, fmtRun, type Account, type LauncherStore } from "../contract";
 import { demoUi } from "../ui";
 import { useAccountBrowser } from "../useAccountBrowser";
@@ -30,12 +50,82 @@ function toggle(a: Account) {
     store.select(a.id);
   }
 }
+
+function loginBadge(a: Account): string {
+  if (a.hasPassword) return "已存密";
+  switch (a.loginMethod) {
+    case "qrcode":
+      return "扫码";
+    case "channelscan":
+      return "游戏内扫码";
+    case "sms":
+      return "短信";
+    case "password":
+      return a.source === "mpaydll" ? "官窗密码" : "账号密码";
+  }
+  switch (a.source) {
+    case "weblogin":
+      return "网页登录";
+    case "channel":
+      return "纯协议";
+    case "mpaydll":
+      return "官窗密码";
+  }
+  return "";
+}
+
+function loginDetail(a: Account): string {
+  if (a.hasPassword) return "账号密码（已存密，过期可静默重登）";
+  switch (a.loginMethod) {
+    case "qrcode":
+      return "手机扫码登录";
+    case "channelscan":
+      return "渠道服游戏内扫码";
+    case "sms":
+      return "手机验证码登录";
+    case "password":
+      return a.source === "mpaydll" ? "账号密码（官方登录窗）" : "账号密码";
+  }
+  switch (a.source) {
+    case "weblogin":
+      return "渠道网页登录";
+    case "channel":
+      return "渠道纯协议登录";
+    case "mpaydll":
+      return "账号密码（官方登录窗）";
+  }
+  return "未记录";
+}
+
+function regionDetail(a: Account): string {
+  if (a.hosted) return "寄宿槽位（继承宿主区服与凭证）";
+  if (a.regionLabel) return a.regionLabel;
+  return a.channel === "netease" ? "未指定区服（启动时询问）" : "渠道默认区服";
+}
+
+function credDetail(a: Account): string {
+  if (a.cred === "expired") {
+    return a.hasPassword ? "凭证已过期（支持静默重登）" : "凭证已过期，需重新刷新";
+  }
+  const base = a.hasPassword ? "正常 · 已存密自动重登" : "正常 · 启动时自动刷新";
+  return a.tokenSaLabel ? `${base}（${a.tokenSaLabel}）` : base;
+}
+
+function formatCheckTime(ts?: number): string {
+  if (!ts) return "";
+  const d = new Date(ts * 1000);
+  const p = (n: number) => String(n).padStart(2, "0");
+  return `${d.getMonth() + 1}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
 </script>
 
 <template>
   <div class="win">
     <div class="toolbar">
-      <h2>账号</h2>
+      <div class="title-wrap">
+        <h2>账号</h2>
+        <span class="count mono">{{ store.accounts.length }}</span>
+      </div>
       <div class="tools">
         <button class="btn groups-entry" @click="demoUi.openGroups()"><Layers />启动组</button>
         <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
@@ -52,12 +142,33 @@ function toggle(a: Account) {
     <AccountBrowserBar class="browserbar" :browser="browser" :store="store" />
 
     <div class="deck">
-      <p v-if="!browser.visibleCount.value" class="empty">{{ store.accounts.length ? '没有匹配的账号，试试其他搜索条件' : '还没有账号，添加一个开始吧' }}</p>
+      <p v-if="!browser.visibleCount.value" class="empty">
+        {{ store.accounts.length ? "没有匹配的账号，试试其他搜索条件" : "还没有账号，添加一个开始吧" }}
+      </p>
       <section v-for="sec in browser.sections.value" :key="sec.key" class="account-section">
         <AccountSectionHeader v-if="browser.view.value !== 'flat'" :browser="browser" :section="sec" />
         <div v-if="!browser.isCollapsed(sec)" class="section-banners">
-          <div v-for="(a, index) in sec.rows" :key="a.id" class="banner" :class="{ open: openId === a.id, current: a.current, picked: store.selectedIds.includes(a.id), run: a.running, bad: a.cred === 'expired' }">
-            <div class="brow" tabindex="0" :aria-label="'展开账号：' + browser.displayName(a)" :aria-expanded="openId === a.id" @keydown.enter.self.prevent="toggle(a)" @keydown.space.self.prevent="toggle(a)" @click="toggle(a)">
+          <div
+            v-for="(a, index) in sec.rows"
+            :key="a.id"
+            class="banner"
+            :class="{
+              open: openId === a.id,
+              current: a.current,
+              picked: store.selectedIds.includes(a.id),
+              run: a.running,
+              bad: a.cred === 'expired',
+            }"
+          >
+            <div
+              class="brow"
+              tabindex="0"
+              :aria-label="'展开账号：' + browser.displayName(a)"
+              :aria-expanded="openId === a.id"
+              @keydown.enter.self.prevent="toggle(a)"
+              @keydown.space.self.prevent="toggle(a)"
+              @click="toggle(a)"
+            >
               <input
                 type="checkbox"
                 class="sel"
@@ -66,37 +177,88 @@ function toggle(a: Account) {
                 @click.stop
                 @change="store.toggleSelect(a.id)"
               />
-              <span class="bava">{{ browser.displayName(a).slice(0, 1) }}</span>
+              <span class="bava" :class="{ current: a.current, run: a.running, bad: a.cred === 'expired' }">
+                {{ browser.displayName(a).slice(0, 1) }}
+              </span>
               <div class="btxt">
-                <b :title="browser.displayName(a)">{{ browser.displayName(a) }}</b>
-                <i :title="browser.displayId(a)">{{ channelLabel(a.channel) }} · <span class="mono">{{ browser.displayId(a) }}</span></i>
-                <div v-if="openId !== a.id" class="collapsed-tags" @click.stop><AccountTags :store="store" :account="a" /></div>
+                <div class="btitle-row">
+                  <b :title="browser.displayName(a)">{{ browser.displayName(a) }}</b>
+                  <span v-if="a.current" class="ed-tag cur">当前</span>
+                  <span v-if="a.copyKey" class="ed-tag copy">副本</span>
+                  <span v-if="loginBadge(a)" class="ed-tag">{{ loginBadge(a) }}</span>
+                </div>
+                <i :title="browser.displayId(a)">
+                  {{ channelLabel(a.channel) }} · <span class="mono">{{ browser.displayId(a) }}</span>
+                  <template v-if="a.level"> · 等级 {{ a.level }}</template>
+                </i>
+                <div v-if="openId !== a.id && a.tags.length" class="collapsed-tags" @click.stop>
+                  <AccountTags :store="store" :account="a" />
+                </div>
               </div>
-              <span class="account-order">
-                <button class="ico" title="上移账号" :disabled="browser.busy.value || !sec.draggable || index === 0" @click.stop="browser.moveAccount(sec, a.id, -1)"><ArrowUp /></button>
-                <button class="ico" title="下移账号" :disabled="browser.busy.value || !sec.draggable || index === sec.rows.length - 1" @click.stop="browser.moveAccount(sec, a.id, 1)"><ArrowDown /></button>
+              <span v-if="sec.draggable" class="account-order">
+                <button class="ico" title="上移账号" :disabled="browser.busy.value || index === 0" @click.stop="browser.moveAccount(sec, a.id, -1)"><ArrowUp /></button>
+                <button class="ico" title="下移账号" :disabled="browser.busy.value || index === sec.rows.length - 1" @click.stop="browser.moveAccount(sec, a.id, 1)"><ArrowDown /></button>
               </span>
               <span v-if="a.running" class="bpill live"><em class="dot ok live" />运行中 · {{ fmtRun(a.runSeconds) }}</span>
               <span v-else-if="a.cred === 'expired'" class="bpill exp"><em class="dot bad" />凭证过期</span>
               <span v-else class="bpill ok"><em class="dot ok" />就绪</span>
-              <button v-if="a.running" class="btn sm" @click.stop="store.stop(a.id)"><Square />停止</button>
+              <button v-if="a.running" class="btn sm stop-inline" @click.stop="store.stop(a.id)"><Square />停止</button>
               <button v-else-if="a.cred === 'expired'" class="btn sm danger" @click.stop="store.refreshCred(a.id)"><RefreshCw />刷新凭证</button>
-              <ChevronDown v-else-if="openId !== a.id" class="bchev" />
+              <ChevronDown class="bchev" :class="{ open: openId === a.id }" />
             </div>
+
             <div v-if="openId === a.id" class="bbody">
               <div class="body-tags" @click.stop><AccountTags :store="store" :account="a" editable /></div>
-              <p class="bmeta">
-                <template v-if="a.level">等级 {{ a.level }} · </template>
-                {{ a.cred === "expired" ? "登录凭证已过期" : "已登录，凭证会在启动时自动刷新" }}
-              </p>
+
+              <div v-if="a.lastError || a.regionBlocked" class="balert" role="alert">
+                <AlertCircle />
+                <span>{{ a.lastError || a.regionBlocked }}</span>
+              </div>
+
+              <div class="bgrid">
+                <div class="bcell">
+                  <span class="blabel">渠道与区服</span>
+                  <b class="bval">{{ channelLabel(a.channel) }} · {{ regionDetail(a) }}</b>
+                </div>
+                <div class="bcell">
+                  <span class="blabel">登录方式</span>
+                  <b class="bval">{{ loginDetail(a) }}</b>
+                </div>
+                <div class="bcell">
+                  <span class="blabel">凭证与自动续期</span>
+                  <b class="bval" :class="{ bad: a.cred === 'expired' }">{{ credDetail(a) }}</b>
+                </div>
+                <div class="bcell">
+                  <span class="blabel">最近登录</span>
+                  <b class="bval mono">{{ a.lastLogin || "暂无记录" }}</b>
+                </div>
+                <div v-if="a.created" class="bcell">
+                  <span class="blabel">添加时间</span>
+                  <b class="bval mono">{{ a.created }}</b>
+                </div>
+                <div v-if="a.level || formatCheckTime(a.lastCheck)" class="bcell">
+                  <span class="blabel">{{ a.level && formatCheckTime(a.lastCheck) ? "等级 / 上次验证" : a.level ? "光翼等级" : "上次验证" }}</span>
+                  <b class="bval mono">
+                    <template v-if="a.level">等级 {{ a.level }}</template>
+                    <template v-if="a.level && formatCheckTime(a.lastCheck)"> · </template>
+                    <template v-if="formatCheckTime(a.lastCheck)">{{ formatCheckTime(a.lastCheck) }}</template>
+                  </b>
+                </div>
+              </div>
+
               <div class="bacts">
                 <button v-if="a.running" class="btn primary stop" @click="store.stop(a.id)"><Square />停止运行</button>
-                <button v-else class="btn primary" :disabled="!!store.launchingId" @click="store.launch(a.id)"><Play />{{ store.launchingId === a.id ? "启动中…" : "启动光遇" }}</button>
+                <button v-else class="btn primary" :disabled="!!store.launchingId" @click="store.launch(a.id)">
+                  <Play />{{ store.launchingId === a.id ? "启动中…" : "启动光遇" }}
+                </button>
                 <button class="btn" @click="store.refreshCred(a.id)"><RefreshCw />刷新凭证</button>
+                <button v-if="a.canSubAccounts" class="btn" @click="demoUi.openSubAccounts(a.id)"><Users />小号管理</button>
+                <button class="btn" @click="demoUi.openDuplicate(a.id)"><CopyPlus />创建副本</button>
                 <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
-                <button class="ico" title="游戏设置（画质 / 帧率）" @click="demoUi.openQuality(a.id)"><SlidersHorizontal /></button>
-                <button class="ico" title="修改别名" @click="demoUi.openRename(a.id)"><Pencil /></button>
-                <button class="ico" title="发送桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(a.id)"><ExternalLink /></button>
+                <button class="btn" @click="demoUi.openQuality(a.id)"><SlidersHorizontal />游戏设置</button>
+                <button class="btn" @click="demoUi.openRename(a.id)"><Pencil />改名</button>
+                <button class="btn" title="发送桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(a.id)"><ExternalLink />桌面快捷方式</button>
+                <button class="btn danger delbtn" title="删除此账号记录" @click="store.remove(a.id)"><Trash2 />删除</button>
               </div>
             </div>
           </div>
@@ -109,20 +271,22 @@ function toggle(a: Account) {
 
 <style scoped>
 .win {
-  --bg: #f5f3ee;
-  --s1: #ffffff;
-  --s2: #efece4;
-  --tx: #26211a;
-  --dim: #6e6759;
-  --faint: #8b8574;
-  --line: rgba(38, 31, 20, 0.11);
-  --line2: rgba(38, 31, 20, 0.18);
-  --acc: #a3762b;
+  --bg: #f6f3ec;
+  --s1: #fffdf8;
+  --s2: #efeae0;
+  --s3: #e7e0d2;
+  --tx: #231d15;
+  --dim: #5a5245;
+  --faint: #756c5d;
+  --line: rgba(35, 29, 21, 0.12);
+  --line2: rgba(35, 29, 21, 0.22);
+  --acc: #966519;
+  --acc-text: #7b5010;
   --on: #ffffff;
-  --ok: #3e8e63;
-  --okbg: rgba(62, 142, 99, 0.1);
-  --bad: #bb5a45;
-  --badbg: rgba(187, 90, 69, 0.09);
+  --ok: #29784e;
+  --okbg: rgba(41, 120, 78, 0.11);
+  --bad: #b5422d;
+  --badbg: rgba(181, 66, 45, 0.1);
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -136,11 +300,29 @@ function toggle(a: Account) {
   flex: none;
   padding: 18px 36px 14px;
 }
+.title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
 .toolbar h2 {
   margin: 0;
   font-size: 19px;
   font-weight: 600;
   letter-spacing: -0.015em;
+  color: var(--tx);
+}
+.count {
+  display: inline-grid;
+  place-items: center;
+  min-width: 22px;
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 6px;
+  background: var(--s2);
+  border: 1px solid var(--line);
+  font-size: 11px;
+  color: var(--dim);
 }
 .tools {
   margin-left: auto;
@@ -153,6 +335,41 @@ function toggle(a: Account) {
   height: 18px;
   margin: 0 4px;
   background: var(--line2);
+}
+
+/* 提高浅色纸面上的按钮与标签对比度 */
+.win :deep(.btn) {
+  color: var(--dim);
+  border-color: var(--line2);
+  background: rgba(255, 255, 255, 0.55);
+}
+.win :deep(.btn:hover) {
+  background: var(--s2);
+  color: var(--tx);
+  border-color: rgba(35, 29, 21, 0.3);
+}
+.win :deep(.btn.soft) {
+  background: rgba(150, 101, 25, 0.13);
+  border-color: rgba(150, 101, 25, 0.25);
+  color: var(--acc-text);
+  font-weight: 600;
+}
+.win :deep(.btn.soft:hover) {
+  background: rgba(150, 101, 25, 0.2);
+}
+.win :deep(.btn.primary) {
+  background: var(--acc);
+  border-color: transparent;
+  color: var(--on);
+}
+.win :deep(.btn.danger) {
+  color: var(--bad);
+  border-color: color-mix(in srgb, var(--bad) 36%, transparent);
+  background: var(--badbg);
+}
+.win :deep(.btn.danger:hover) {
+  background: color-mix(in srgb, var(--bad) 16%, transparent);
+  color: var(--bad);
 }
 
 .win .browserbar {
@@ -177,15 +394,15 @@ function toggle(a: Account) {
   gap: 2px;
 }
 .account-order button:disabled {
-  opacity: 0.35;
+  opacity: 0.3;
   cursor: not-allowed;
 }
 .collapsed-tags {
   min-width: 0;
-  margin-top: 5px;
+  margin-top: 3px;
 }
 .body-tags {
-  margin-top: 12px;
+  margin-top: 10px;
 }
 .deck {
   flex: 1;
@@ -194,8 +411,9 @@ function toggle(a: Account) {
   display: flex;
   flex-direction: column;
   gap: 10px;
-  padding: 4px 36px 24px;
+  padding: 4px 36px 28px;
 }
+
 .banner {
   min-width: 0;
   flex: none;
@@ -203,18 +421,32 @@ function toggle(a: Account) {
   border-radius: 14px;
   background: var(--s1);
   cursor: pointer;
-  transition: box-shadow 0.15s ease-out;
+  transition: border-color 0.16s ease-out, box-shadow 0.16s ease-out, background-color 0.16s ease-out;
+}
+.banner:hover {
+  border-color: var(--line2);
 }
 .banner.open {
   cursor: default;
-  box-shadow: 0 12px 32px -20px rgba(70, 55, 25, 0.35);
+  border-color: rgba(150, 101, 25, 0.3);
+  box-shadow: 0 14px 34px -22px rgba(45, 34, 18, 0.34);
+}
+.banner.current {
+  box-shadow: inset 3px 0 0 var(--acc);
+}
+.banner.open.current {
+  box-shadow: inset 3px 0 0 var(--acc), 0 14px 34px -22px rgba(45, 34, 18, 0.34);
 }
 .banner.run {
-  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 42%, transparent);
 }
 .banner.bad {
-  border-color: color-mix(in srgb, var(--bad) 30%, transparent);
+  border-color: color-mix(in srgb, var(--bad) 38%, transparent);
 }
+.banner.picked {
+  background: color-mix(in srgb, var(--acc) 5%, var(--s1));
+}
+
 .brow {
   display: flex;
   align-items: center;
@@ -233,34 +465,85 @@ function toggle(a: Account) {
 }
 .banner:hover .sel,
 .sel:checked,
-.banner.open .sel {
+.banner.open .sel,
+.banner:focus-within .sel {
   opacity: 1;
 }
+
 .bava {
   display: grid;
   place-items: center;
   flex: none;
   width: 36px;
   height: 36px;
-  border-radius: 11px;
+  border-radius: 10px;
+  border: 1px solid var(--line);
   background: var(--s2);
   font-size: 13px;
+  font-weight: 600;
   color: var(--dim);
 }
+.bava.current {
+  background: rgba(150, 101, 25, 0.13);
+  border-color: rgba(150, 101, 25, 0.28);
+  color: var(--acc-text);
+}
+.bava.run {
+  background: var(--okbg);
+  border-color: color-mix(in srgb, var(--ok) 36%, transparent);
+  color: var(--ok);
+}
+.bava.bad {
+  background: var(--badbg);
+  border-color: color-mix(in srgb, var(--bad) 34%, transparent);
+  color: var(--bad);
+}
+
 .btxt {
   flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 2px;
 }
-.btxt b {
+.btitle-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+.btitle-row b {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   font-size: 14.5px;
   font-weight: 600;
   letter-spacing: -0.01em;
+  color: var(--tx);
+}
+.ed-tag {
+  display: inline-flex;
+  align-items: center;
+  height: 18px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: 1px solid var(--line);
+  background: var(--s2);
+  font-size: 10.5px;
+  font-weight: 500;
+  color: var(--dim);
+  white-space: nowrap;
+}
+.ed-tag.cur {
+  background: var(--acc);
+  border-color: transparent;
+  color: var(--on);
+}
+.ed-tag.copy {
+  background: rgba(150, 101, 25, 0.12);
+  border-color: rgba(150, 101, 25, 0.26);
+  color: var(--acc-text);
 }
 .btxt i {
   font-style: normal;
@@ -270,83 +553,165 @@ function toggle(a: Account) {
   overflow: hidden;
   text-overflow: ellipsis;
 }
+
 .bpill {
   flex: none;
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  height: 22px;
-  padding: 0 9px;
+  height: 23px;
+  padding: 0 10px;
   border-radius: 999px;
   border: 1px solid var(--line);
   font-size: 11.5px;
+  font-weight: 500;
   color: var(--dim);
   white-space: nowrap;
 }
-.bpill.ok {
-  color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
-  background: var(--okbg);
-}
+.bpill.ok,
 .bpill.live {
   color: var(--ok);
-  border-color: color-mix(in srgb, var(--ok) 32%, transparent);
+  border-color: color-mix(in srgb, var(--ok) 38%, transparent);
   background: var(--okbg);
 }
 .bpill.exp {
   color: var(--bad);
-  border-color: color-mix(in srgb, var(--bad) 32%, transparent);
+  border-color: color-mix(in srgb, var(--bad) 38%, transparent);
   background: var(--badbg);
+}
+.stop-inline {
+  color: var(--tx) !important;
 }
 .bchev {
   flex: none;
   width: 16px;
   height: 16px;
   color: var(--faint);
+  transition: transform 0.18s ease-out;
 }
+.bchev.open {
+  transform: rotate(180deg);
+  color: var(--acc-text);
+}
+
 .bbody {
-  padding: 2px 16px 16px;
+  padding: 4px 16px 16px;
   border-top: 1px solid var(--line);
+  background: linear-gradient(180deg, rgba(239, 234, 224, 0.35) 0%, transparent 40px);
 }
-.bmeta {
-  margin: 12px 0 0;
+
+.balert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 9px 12px;
+  border-radius: 9px;
+  border: 1px solid color-mix(in srgb, var(--bad) 34%, transparent);
+  background: var(--badbg);
+  color: var(--bad);
   font-size: 12.5px;
-  color: var(--dim);
+  font-weight: 500;
+  line-height: 1.45;
 }
+.balert svg {
+  width: 15px;
+  height: 15px;
+  flex: none;
+  margin-top: 2px;
+}
+
+.bgrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px 16px;
+  margin-top: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: rgba(239, 234, 224, 0.45);
+}
+.bcell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.blabel {
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--faint);
+}
+.bval {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--tx);
+  overflow-wrap: anywhere;
+}
+.bval.bad {
+  color: var(--bad);
+}
+
 .bacts {
   flex-wrap: wrap;
   display: flex;
   align-items: center;
-  gap: 10px;
-  margin-top: 12px;
+  gap: 8px;
+  margin-top: 14px;
 }
 .btn.primary.stop {
-  background: color-mix(in srgb, var(--tx) 85%, transparent);
+  background: var(--tx);
+  color: var(--on);
 }
+.delbtn {
+  margin-left: auto;
+}
+
 .addcard {
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  height: 52px;
+  height: 50px;
   flex: none;
   border: 1px dashed var(--line2);
   border-radius: 14px;
-  background: transparent;
+  background: rgba(255, 255, 255, 0.4);
   font-family: inherit;
   font-size: 13px;
-  color: var(--faint);
+  font-weight: 500;
+  color: var(--dim);
   cursor: pointer;
+  transition: color 0.15s ease-out, border-color 0.15s ease-out, background-color 0.15s ease-out;
 }
 .addcard svg {
   width: 15px;
   height: 15px;
 }
 .addcard:hover {
-  color: var(--acc);
-  border-color: color-mix(in srgb, var(--acc) 40%, transparent);
+  color: var(--acc-text);
+  border-color: rgba(150, 101, 25, 0.45);
+  background: rgba(150, 101, 25, 0.06);
 }
+.btn.primary:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+.brow:focus-visible,
+.banner button:focus-visible {
+  outline: 2px solid var(--acc);
+  outline-offset: 2px;
+  border-radius: 8px;
+}
+
 @media (max-width: 720px) {
+  .toolbar,
+  .win .browserbar,
+  .deck {
+    padding-left: 16px;
+    padding-right: 16px;
+  }
   .brow {
     flex-wrap: wrap;
     gap: 8px;
@@ -357,10 +722,11 @@ function toggle(a: Account) {
   .account-order {
     margin-left: auto;
   }
+  .bgrid {
+    grid-template-columns: 1fr;
+  }
+  .delbtn {
+    margin-left: 0;
+  }
 }
-.btn.primary:disabled { opacity: 0.65; cursor: wait; }
-.banner.current { box-shadow:inset 3px 0 0 var(--acc); }
-.banner.picked { background:color-mix(in srgb,var(--acc) 5%,var(--s1)); }
-.brow:focus-visible,.banner button:focus-visible { outline:2px solid var(--acc); outline-offset:2px; border-radius:8px; }
-.banner:focus-within .sel { opacity:1; }
 </style>

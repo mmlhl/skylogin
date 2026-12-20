@@ -392,31 +392,45 @@ const hostName = computed(() => {
 // 正在排查过期问题的用户不用每次重新点开）
 const detailOpen = ref(false);
 
-// 详情面板里的标签（都是"人话"，原文值只在 Go 日志和 accounts.json 里）。
-// 登录方式按来源细分：同样是扫码，手机扫和游戏内让渠道客户端扫不是一回事。
-function loginLabel(a?: { loginMethod?: string; source?: string }): string {
-  switch (a?.loginMethod) {
-    case "qrcode":
-      return "扫码（手机）";
-    case "password":
-      // 网易账号密码现在走本工具自己的输入框（无头登录），不再弹官方窗。
-      // 但历史上用官方窗登录的号还在（source=mpaydll），那种号的密码没存下来、
-      // 以后不能自动重登，所以详情里仍然分开标，免得用户以为它也能自动续期。
-      return a?.source === "mpaydll" ? "账号密码（官方窗）" : "账号密码";
-    case "sms":
-      return "手机验证码";
-    case "channelscan":
-      return "渠道服游戏内扫码";
+// 详情面板里的登录方式文案：按渠道 + 登录方式 + 来源精确细分，方便区分与排障。
+function loginLabel(a?: Account): string {
+  if (!a) return "—";
+  if (a.loginMethod === "channelscan" || a.source === "channelscan") return "渠道服游戏内扫码";
+  switch (a.channel) {
+    case "vivo":
+      if (a.source === "vivoprotocol") {
+        return a.loginMethod === "sms" ? "vivo 手机验证码（纯协议）" : "vivo 账号密码（纯协议）";
+      }
+      return "vivo 网页登录（Cookie）";
+    case "uc_platform":
+      return a.loginMethod === "sms" ? "九游手机验证码（纯协议）" : "九游账号密码（纯协议）";
+    case "m4399":
+      if (a.source === "m4399qr" || a.loginMethod === "qrcode") return "4399 微信/QQ 扫码（纯 HTTP）";
+      if (a.source === "m4399sms" || a.loginMethod === "sms") return "4399 手机验证码（纯协议）";
+      if (a.source === "m4399protocol" || a.loginMethod === "password") return "4399 账号密码（纯协议）";
+      return "4399 网页登录";
+    case "myapp":
+      return "应用宝微信/QQ 扫码（纯 HTTP）";
+    case "bilibili":
+      return "B站网页登录";
+    case "huawei":
+      return "华为网页扫码（ST）";
+    case "netease":
+      if (a.loginMethod === "password") {
+        return a.source === "mpaydll" ? "网易账号密码（官方窗）" : "网易账号密码（无头）";
+      }
+      if (a.loginMethod === "sms") return "网易手机验证码";
+      if (a.loginMethod === "qrcode" || a.source === "scan") return "网易手机扫码";
+      return "网易登录";
   }
-  switch (a?.source) {
-    case "weblogin":
-      return "渠道网页登录";
-    case "channel":
-      return "渠道登录";
-    case "mpaydll":
-      return "账号密码（官方窗）";
-  }
-  return "—";
+  return a.loginMethod || a.source || "—";
+}
+
+function maskShort(s?: string): string {
+  if (!s) return "—";
+  if (!store.maskAll) return s;
+  if (s.length <= 6) return "***";
+  return `${s.slice(0, 3)}***${s.slice(-3)}`;
 }
 
 // mpay 一栏只显示版本，路径放在 title 里（太长，而且用户基本不看）
@@ -626,29 +640,84 @@ const lastCheckText = computed(() => {
       </button>
 
       <template v-if="detailOpen">
+        <!-- 1. 凭证与自动续期（通用 + 策略说明） -->
+        <p class="dseclabel tight">凭证与续期</p>
         <div class="dinfo">
-          <div><span>等级</span><b>{{ cur.level || "—" }}</b></div>
           <div><span>登录方式</span><b>{{ loginLabel(cur) }}</b></div>
           <div>
-            <span>凭证</span>
+            <span>凭证状态</span>
             <b class="credline">
-              {{ expired ? "已过期" : "正常，启动时自动刷新" }}
+              {{ expired ? "已过期" : "正常可用" }}
               <button v-if="expired" class="btn sm danger" @click="store.refreshCred(cur.id)">刷新凭证</button>
             </b>
           </div>
-          <div v-if="cur.tokenSaLabel"><span>凭证等级</span><b>{{ cur.tokenSaLabel }}</b></div>
-          <div v-if="cur.tokenAt"><span>签发时间</span><b class="mono">{{ cur.tokenAt }}</b></div>
+          <div>
+            <span>自动重登</span>
+            <b>{{ cur.hasPassword ? "已存密（DPAPI 加密）" : cur.hosted ? "由寄宿槽位免扫出票" : "未存密码（过期需手动）" }}</b>
+          </div>
+          <div><span>运行状态</span><b>{{ runningSelf ? "已运行 " + fmtRun(cur.runSeconds) : "空闲" }}</b></div>
           <div v-if="lastCheckText"><span>上次验证</span><b class="mono">{{ lastCheckText }}</b></div>
-          <div><span>状态</span><b>{{ runningSelf ? "已运行 " + fmtRun(cur.runSeconds) : "空闲" }}</b></div>
+          <div v-if="cur.level"><span>渠道等级</span><b>{{ cur.level }}</b></div>
+          <div v-if="cur.renewalStrategy" class="fullrow">
+            <span>续期机制</span>
+            <b>{{ cur.renewalStrategy }}</b>
+          </div>
         </div>
 
-        <!-- 登录环境：排查"这个号的凭证为什么更容易过期"时看这一段 -->
-        <p class="dseclabel tight">登录环境</p>
+        <!-- 2. 按渠道定制的身份与排障字段 -->
+        <p class="dseclabel tight">{{ channelLabel(cur.channel) }} · 身份明细</p>
         <div class="dinfo second">
-          <div><span>平台身份</span><b class="mono">{{ cur.gameId || "—" }}</b></div>
-          <div><span>mpay</span><b class="mono" :title="cur.mpayPath || '这个渠道不走官方登录窗'">{{ mpayLabel }}</b></div>
+          <!-- 网易官服 -->
+          <template v-if="cur.channel === 'netease'">
+            <div v-if="cur.loginUser"><span>登录账号</span><b class="mono">{{ maskShort(cur.loginUser) }}</b></div>
+            <div v-if="cur.tokenSaLabel"><span>凭证等级</span><b>{{ cur.tokenSaLabel }}</b></div>
+            <div v-if="cur.tokenAt"><span>签发时间</span><b class="mono">{{ cur.tokenAt }}</b></div>
+            <div><span>平台身份</span><b class="mono">{{ cur.gameId || "ma75" }}</b></div>
+            <div><span>mpay</span><b class="mono" :title="cur.mpayPath || '未走官方登录窗'">{{ mpayLabel }}</b></div>
+            <div v-if="cur.copyKey"><span>副本键</span><b class="mono">{{ cur.copyKey }}</b></div>
+          </template>
+
+          <!-- vivo 渠道 -->
+          <template v-else-if="cur.channel === 'vivo'">
+            <div><span>小号 subOpenId</span><b class="mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}</b></div>
+            <div><span>主号 openId</span><b class="mono">{{ maskShort(cur.masterOpenId) }}</b></div>
+            <div><span>主会话状态</span><b>{{ cur.hasVivoMaster ? "已绑定纯协议 vivotoken" : "未绑定（旧版网页/扫码）" }}</b></div>
+            <div v-if="cur.loginUser"><span>登录账号</span><b class="mono">{{ maskShort(cur.loginUser) }}</b></div>
+          </template>
+
+          <!-- 九游渠道 -->
+          <template v-else-if="cur.channel === 'uc_platform'">
+            <div><span>子号 accountId</span><b class="mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}</b></div>
+            <div v-if="cur.loginUser"><span>绑定手机号</span><b class="mono">{{ maskShort(cur.loginUser) }}</b></div>
+            <div><span>续期凭证</span><b>{{ cur.hasRefreshToken ? "持有 refreshToken（12h 续期）" : "无 refreshToken" }}</b></div>
+          </template>
+
+          <!-- 4399 渠道 -->
+          <template v-else-if="cur.channel === 'm4399'">
+            <div><span>4399 UID</span><b class="mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}</b></div>
+            <div v-if="cur.loginUser"><span>登录账号</span><b class="mono">{{ maskShort(cur.loginUser) }}</b></div>
+            <div><span>续期凭证</span><b>{{ cur.hasRefreshToken ? "持有长效 refresh_token" : "仅 state 兜底" }}</b></div>
+          </template>
+
+          <!-- 华为 / B站 / 应用宝 -->
+          <template v-else>
+            <div><span>渠道 ID</span><b class="mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}</b></div>
+            <div><span>凭证来源</span><b class="mono">{{ cur.source || "channel" }}</b></div>
+            <div v-if="cur.copyKey"><span>副本键</span><b class="mono">{{ cur.copyKey }}</b></div>
+          </template>
         </div>
-        <p v-if="cur.lastError" class="derr">{{ cur.lastError }}</p>
+
+        <!-- 3. 统一设备库（devices.json）绑定摘要 -->
+        <template v-if="cur.deviceSummary">
+          <p class="dseclabel tight">绑定设备画像（{{ cur.deviceSummary.sourceFile || "devices.json" }}）</p>
+          <div class="dinfo second">
+            <div><span>画像类型</span><b>{{ cur.deviceSummary.kind || "—" }}</b></div>
+            <div><span>机型 / 系统</span><b class="mono">{{ cur.deviceSummary.model || "—" }}{{ cur.deviceSummary.os ? ` · ${cur.deviceSummary.os}` : "" }}</b></div>
+            <div class="fullrow"><span>设备标识</span><b class="mono">{{ maskShort(cur.deviceSummary.id) }}</b></div>
+          </div>
+        </template>
+
+        <p v-if="cur.lastError" class="derr">最近错误：{{ cur.lastError }}</p>
       </template>
 
       <!-- 游戏区：只有网易官方账号能选。选了之后启动时按这个区声明平台，
@@ -689,6 +758,14 @@ const lastCheckText = computed(() => {
         <button v-if="runningSelf" class="btn" @click="store.stop(cur.id)"><Square />停止运行</button>
         <button v-else class="btn primary" :disabled="!!store.launchingId" @click="store.launch(cur.id)"><Play />{{ store.launchingId === cur.id ? "启动中…" : "启动光遇" }}</button>
         <button class="btn" @click="store.refreshCred(cur.id)"><RefreshCw />刷新凭证</button>
+        <button
+          v-if="cur.canSubAccounts"
+          class="btn"
+          title="查看同一主账号下的大小号，一键添加或切换"
+          @click="demoUi.openSubAccounts(cur.id)"
+        >
+          <CopyPlus />小号管理
+        </button>
         <button class="btn" title="创建这条账号的副本（可以在另一个区玩，互不影响）" @click="demoUi.openDuplicate(cur.id)"><CopyPlus />创建副本</button>
         <button class="btn" title="发送该账号到桌面快捷方式（管理员启动）" @click="store.createAccountShortcut?.(cur.id)"><ExternalLink />桌面快捷方式</button>
         <button class="btn" @click="demoUi.openMulti()"><Layers />多开</button>
@@ -1177,6 +1254,12 @@ const lastCheckText = computed(() => {
   font-weight: 400;
   font-size: 13px;
   color: var(--tx);
+  text-align: right;
+  word-break: break-word;
+}
+.dinfo > div.fullrow b {
+  max-width: 72%;
+  line-height: 1.45;
 }
 .credline {
   display: inline-flex;
