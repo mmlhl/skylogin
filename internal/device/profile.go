@@ -50,7 +50,11 @@ func (p *AndroidProfile) Udid16() string {
 }
 
 // LoadOrCreateClient 读取已有指纹；没有或损坏就生成一份并存盘。
+// 若路径文件名为 sdk_device.json，则透明路由到同目录的统一仓库 devices.json。
 func LoadOrCreateClient(path string) (*ClientProfile, error) {
+	if filepath.Base(path) == legacyClientFile {
+		return LoadOrCreateClientInDir(filepath.Dir(path))
+	}
 	if raw, err := secretfile.ReadFile(path); err == nil {
 		var p ClientProfile
 		if json.Unmarshal(raw, &p) == nil && p.Udid != "" {
@@ -60,7 +64,16 @@ func LoadOrCreateClient(path string) (*ClientProfile, error) {
 			return &p, nil
 		}
 	}
-	p := &ClientProfile{
+	p := newClientProfile()
+	if err := writeJSON(path, p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// newClientProfile 生成默认 SAUTH 客户端设备指纹。
+func newClientProfile() *ClientProfile {
+	return &ClientProfile{
 		DeviceModel: "M2102K1AC",
 		OSName:      "android",
 		OSVer:       "12",
@@ -71,14 +84,17 @@ func LoadOrCreateClient(path string) (*ClientProfile, error) {
 		IsEmulator:  0,
 		IsRoot:      0,
 	}
-	if err := writeJSON(path, p); err != nil {
-		return nil, err
-	}
-	return p, nil
 }
 
-// LoadOrCreateAndroid 同上，给华为渠道用。
+// LoadOrCreateAndroid 同上，给华为/通用安卓渠道用。
+// 若路径文件名为 huawei_device.json 或 android.json，则透明路由到同目录的 devices.json。
 func LoadOrCreateAndroid(path string) (*AndroidProfile, error) {
+	switch filepath.Base(path) {
+	case legacyHuaweiFile:
+		return LoadOrCreateHuaweiInDir(filepath.Dir(path))
+	case legacyAndroidFile:
+		return LoadOrCreateAndroidInDir(filepath.Dir(path))
+	}
 	if raw, err := secretfile.ReadFile(path); err == nil {
 		var p AndroidProfile
 		if json.Unmarshal(raw, &p) == nil && p.DeviceUUID != "" {
@@ -88,12 +104,21 @@ func LoadOrCreateAndroid(path string) (*AndroidProfile, error) {
 			return &p, nil
 		}
 	}
+	p := newHuaweiAndroidProfile()
+	if err := writeJSON(path, p); err != nil {
+		return nil, err
+	}
+	return p, nil
+}
+
+// newHuaweiAndroidProfile 从共享机型库挑一台华为/荣耀机型并生成指纹。
+func newHuaweiAndroidProfile() *AndroidProfile {
 	// 机型从共享的手机库里挑一台华为系：品牌、型号、系统版本必须对得上。
 	// 以前这里是写死 brand + "SM-G9910"（三星型号），自相矛盾。
 	hw := phone.RandomFrom(func(d phone.Device) bool {
 		return d.Vendor == "HUAWEI" || d.Vendor == "HONOR"
 	})
-	p := &AndroidProfile{
+	return &AndroidProfile{
 		DeviceID:       randomHex(32),
 		DeviceUUID:     newUUID(),
 		Brand:          hw.Vendor,
@@ -103,10 +128,6 @@ func LoadOrCreateAndroid(path string) (*AndroidProfile, error) {
 		PhoneType:      hw.Model,
 		DeviceIDType:   4,
 	}
-	if err := writeJSON(path, p); err != nil {
-		return nil, err
-	}
-	return p, nil
 }
 
 // writeJSON 存盘（目录不存在就建）。

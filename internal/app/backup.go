@@ -34,8 +34,9 @@ var backupDataDirOverride string
 
 var exportTmpSeq atomic.Uint64
 
-// backupDeviceFiles 是需要跨设备迁移的 5 份设备指纹文件（均使用 secretfile 存储）。
+// backupDeviceFiles 是需要跨设备迁移的设备指纹文件（含统一 devices.json 与旧版 5 份文件）。
 var backupDeviceFiles = []string{
+	"devices.json",
 	"sdk_device.json",
 	"huawei_device.json",
 	"android.json",
@@ -45,6 +46,7 @@ var backupDeviceFiles = []string{
 
 // allowedBackupDeviceFiles 用于导入时校验 devices/ 下的文件名白名单，避免写入无关文件。
 var allowedBackupDeviceFiles = map[string]bool{
+	"devices.json":       true,
 	"sdk_device.json":    true,
 	"huawei_device.json": true,
 	"android.json":       true,

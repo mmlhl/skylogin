@@ -27,6 +27,8 @@
 /android.json
 /s4399_device.json
 /phone_devices.json
+/devices.json
+/legacy_devices_backup/
 /protocol.json
 /current.txt
 /last_scan.json

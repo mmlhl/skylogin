@@ -14,6 +14,7 @@ import (
 	"sync"
 	"syscall"
 
+	"skylogin/internal/device"
 	"skylogin/internal/fever"
 	"skylogin/internal/protocol"
 	"skylogin/internal/release"
@@ -435,6 +436,7 @@ func cleanupData(o cleanupOptions) ([]string, error) {
 			"groups.json",
 			"current.txt",
 			"last_scan.json",
+			"devices.json",
 			"sdk_device.json",
 			"huawei_device.json",
 			"android.json",
@@ -446,6 +448,12 @@ func cleanupData(o cleanupOptions) ([]string, error) {
 		} {
 			if err := os.Remove(filepath.Join(dir, f)); err == nil {
 				done = append(done, f)
+			}
+		}
+		legacyBak := filepath.Join(dir, device.LegacyBackupDir)
+		if _, err := os.Stat(legacyBak); err == nil {
+			if err := os.RemoveAll(legacyBak); err == nil {
+				done = append(done, device.LegacyBackupDir)
 			}
 		}
 		if err := os.Remove(configPath()); err == nil {
