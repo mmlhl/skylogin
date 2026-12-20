@@ -87,18 +87,28 @@ func init() {
 	Register(&provider{
 		key:   KeyM4399,
 		label: LabelOf(KeyM4399),
-		methods: []Method{webMethod{
-			label: "4399账号",
-			hint:  "在弹出的窗口里登录 4399 账号",
-		}},
+		methods: []Method{
+			m4399Password{},
+			m4399SMS{},
+			m4399WeChatQR{},
+			m4399QQQR{},
+			webMethod{
+				label: "网页登录（备用）",
+				hint:  "在弹出的窗口里登录 4399 账号",
+			},
+		},
 	})
 	Register(&provider{
 		key:   KeyVivo,
 		label: LabelOf(KeyVivo),
-		methods: []Method{webMethod{
-			label: "vivo账号",
-			hint:  "在弹出的窗口里登录 vivo 账号",
-		}},
+		methods: []Method{
+			vivoPassword{},
+			vivoSMS{},
+			webMethod{
+				label: "网页登录（备用）",
+				hint:  "在弹出的窗口里登录 vivo 账号",
+			},
+		},
 	})
 	Register(&provider{
 		key:   KeyUC,

@@ -66,13 +66,15 @@ type Option struct {
 
 // Slice 是一次"请用户输入"的请求。
 //
-// 有了它，短信登录的三步（手机号 → 验证码 → 选账号）不需要每种方式各写一套窗口：
-// 后端发一个 Slice，前端按 Kind 渲染表单或列表，结果回填给 Login。
+// 有了它，短信登录、验证码与滑块风控不需要每种方式各写一套窗口：
+// 后端发一个 Slice，前端按 Kind 渲染表单、选项、图形验证码或滑块，结果回填给 Login。
 type Slice struct {
-	Kind    string // form | choice | confirm
+	Kind    string         // form | choice | confirm | captcha_slider
 	Title   string
 	Fields  []Field
 	Options []Option
+	Image   string         // 可选：图形验证码 data URL（如 data:image/png;base64,...）
+	Extra   map[string]any // 可选：扩展参数（如 vivo 顶象滑块的 sdkUrl / sdkParams）
 }
 
 // Progress 是登录过程中的回报通道：进度文案、二维码、需要用户输入。

@@ -96,6 +96,56 @@ func UCReloginByPassword(mobile, password, accountID string) (*ucsdk.Session, er
 	return s, err
 }
 
+// UCClientFor 取该账号绑定的设备，造一个客户端（供 app 层 12h 续期复用同一设备画像）。
+func UCClientFor(mobile string) *ucsdk.Client {
+	return ucClientFor(mobile)
+}
+
+// UCListSubAccounts 用已保存的手机号和密码向九游拉取同主号下的全部子账号列表。
+//
+// 返回值：
+//   - accounts：该手机号下的全部游戏子账号（单号时也封装为长度 1 的列表）
+//   - ticket：若服务端返回 214 多账号选择，附带 serviceTicket 供立即切号登录使用
+//   - single：若该号仅有一个游戏账号并直接登录成功，附带本次拿到的会话
+func UCListSubAccounts(mobile, password string) (accounts []ucsdk.Account, ticket string, single *ucsdk.Session, err error) {
+	c := ucClientFor(mobile)
+	s, list, lerr := c.LoginByPassword(mobile, password, "86", "", "")
+	if errors.Is(lerr, ucsdk.ErrNeedAccountChoice) {
+		if s != nil {
+			ticket = s.ServiceTicket
+		}
+		return list, ticket, nil, nil
+	}
+	if lerr != nil {
+		return nil, "", nil, lerr
+	}
+	if s == nil {
+		return nil, "", nil, fmt.Errorf("九游登录未返回会话信息")
+	}
+	acc := s.Account
+	if acc.AccountID == "" {
+		acc.AccountID = s.AccountID
+	}
+	return []ucsdk.Account{acc}, "", s, nil
+}
+
+// UCLoginSubAccount 用手机号、密码（及可选的 serviceTicket）登录指定的九游子账号。
+func UCLoginSubAccount(mobile, password, ticket, accountID string) (*ucsdk.Session, error) {
+	c := ucClientFor(mobile)
+	s, _, err := c.LoginByPassword(mobile, password, "86", ticket, accountID)
+	if errors.Is(err, ucsdk.ErrNeedAccountChoice) {
+		if accountID == "" {
+			return nil, err
+		}
+		tk := ""
+		if s != nil {
+			tk = s.ServiceTicket
+		}
+		s, _, err = c.LoginByPassword(mobile, password, "86", tk, accountID)
+	}
+	return s, err
+}
+
 // ucSMS 九游手机号 + 短信验证码登录。
 //
 // 与密码方式共用同一套收尾（选账号、组 Cred），区别只在拿凭证的两步：
@@ -109,59 +159,87 @@ func (ucSMS) Hint() string  { return "发一条短信验证码登录，不用开
 func (ucSMS) Available(context.Context) (bool, string) { return true, "" }
 
 func (ucSMS) Login(ctx context.Context, p Progress) (Cred, error) {
-	ans, err := p.Ask(ctx, Slice{
-		Kind:  "form",
-		Title: "九游验证码登录",
-		Fields: []Field{
-			{Name: "mobile", Label: "手机号", Type: "tel", Placeholder: "11 位手机号", MaxLen: 11},
-		},
-	})
-	if err != nil {
-		return Cred{}, err
-	}
-	mobile := strings.TrimSpace(ans["mobile"])
-	if mobile == "" {
-		return Cred{}, fmt.Errorf("手机号不能为空")
-	}
+	sent := false
+	sendNonce := 0
+	sentMobile := ""
+	var c *ucsdk.Client
 
-	c := ucClientFor(mobile)
-
-	p.Phase("waiting", "正在发送验证码…")
-	if err := c.SendSmsCode(mobile, "86"); err != nil {
-		return Cred{}, fmt.Errorf("发送验证码失败：%w", err)
-	}
-
-	ans, err = p.Ask(ctx, Slice{
-		Kind:  "form",
-		Title: "输入手机收到的验证码",
-		Fields: []Field{
-			{Name: "code", Label: "验证码", Type: "text", Placeholder: "短信里的数字", MaxLen: 8},
-		},
-	})
-	if err != nil {
-		return Cred{}, err
-	}
-	code := strings.TrimSpace(ans["code"])
-	if code == "" {
-		return Cred{}, fmt.Errorf("验证码不能为空")
-	}
-
-	p.Phase("waiting", "正在校验验证码…")
-	s, accounts, err := c.LoginBySms(mobile, "86", code, "", "")
-
-	if errors.Is(err, ucsdk.ErrNeedAccountChoice) {
-		ticket := ""
-		if s != nil {
-			ticket = s.ServiceTicket
+	p.Phase("waiting", "请输入手机号后点击「发送验证码」")
+	for {
+		ans, err := p.Ask(ctx, Slice{
+			Kind:  "form",
+			Title: "九游手机验证码登录",
+			Fields: []Field{
+				{Name: "mobile", Label: "手机号", Type: "tel", Placeholder: "11 位手机号", MaxLen: 11},
+				{Name: "code", Label: "短信验证码", Type: "code", Placeholder: "先点右侧「发送验证码」，再输入收到的数字", MaxLen: 8},
+			},
+			Extra: map[string]any{
+				"canSendCode": true,
+				"codeSent":    sent,
+				"sendNonce":   sendNonce,
+				"submitLabel": "验证码登录",
+			},
+		})
+		if err != nil {
+			return Cred{}, err
 		}
-		accountID, aerr := ucChooseAccount(ctx, p, accounts)
-		if aerr != nil {
-			return Cred{}, aerr
+
+		mobile := strings.TrimSpace(ans["mobile"])
+		if ans["_action"] == "send_code" {
+			if mobile == "" {
+				p.Phase("waiting", "请先输入 11 位手机号再点击发送验证码")
+				continue
+			}
+			c = ucClientFor(mobile)
+			p.Phase("waiting", "正在发送九游登录验证码…")
+			if serr := c.SendSmsCode(mobile, "86"); serr != nil {
+				p.Phase("waiting", "发送验证码失败："+serr.Error())
+				continue
+			}
+			sentMobile = mobile
+			sent = true
+			sendNonce++
+			p.Phase("waiting", fmt.Sprintf("验证码已发送至 %s，请查收后输入", maskPhone(mobile)))
+			continue
 		}
-		p.Phase("waiting", "正在登录所选账号…")
-		s, _, err = c.LoginBySms(mobile, "86", code, ticket, accountID)
+
+		code := strings.TrimSpace(ans["code"])
+		if mobile == "" || code == "" {
+			p.Phase("waiting", "请填写手机号与收到的短信验证码")
+			continue
+		}
+		if !sent || mobile != sentMobile {
+			p.Phase("waiting", "请先点击「发送验证码」获取该手机号对应的短信")
+			continue
+		}
+		if c == nil {
+			c = ucClientFor(mobile)
+		}
+		p.Phase("waiting", "正在校验验证码…")
+		s, accounts, lerr := c.LoginBySms(mobile, "86", code, "", "")
+		if errors.Is(lerr, ucsdk.ErrNeedAccountChoice) {
+			ticket := ""
+			if s != nil {
+				ticket = s.ServiceTicket
+			}
+			accountID, aerr := ucChooseAccount(ctx, p, accounts)
+			if aerr != nil {
+				return Cred{}, aerr
+			}
+			p.Phase("waiting", "正在登录所选账号…")
+			s, _, lerr = c.LoginBySms(mobile, "86", code, ticket, accountID)
+		}
+		if lerr != nil {
+			p.Phase("waiting", "验证码登录失败（"+lerr.Error()+"），请检查后重试")
+			continue
+		}
+		cred, cerr := ucCredFrom(s, nil, KindSMS, mobile)
+		if cerr != nil {
+			return Cred{}, cerr
+		}
+		cred.Extra["savedUser"] = mobile
+		return cred, nil
 	}
-	return ucCredFrom(s, err, KindSMS, mobile)
 }
 
 // ucClientFor 取该账号绑定的设备，造一个客户端。
