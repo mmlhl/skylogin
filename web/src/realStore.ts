@@ -632,18 +632,32 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
     bulkRemove() {
       const picked = st.accounts.filter((a) => st.selectedIds.includes(a.id));
       if (!picked.length) return;
-      const names = picked.map((a) => a.name);
-      void Promise.all(picked.map((a) => api.deleteAccount(a.id))).then(
-        (rs) => {
-          const fail = rs.filter((r) => r.ok === false).length;
-          if (!fail) st.selectedIds = [];
-          toast(
-            fail
-              ? `删除了 ${rs.length - fail} 个，${fail} 个失败`
-              : `已删除 ${names.length} 个账号`,
-          );
-        },
-      );
+      void (async () => {
+        const succeeded: string[] = [];
+        let fail = 0;
+        // 按顺序逐个删除，避免并发写 accounts.json 引发竞态，同时精确剔除已删除项。
+        for (const a of picked) {
+          try {
+            const r = await api.deleteAccount(a.id);
+            if (r.ok === false) {
+              fail++;
+            } else {
+              succeeded.push(a.id);
+            }
+          } catch {
+            fail++;
+          }
+        }
+        if (succeeded.length) {
+          const doneSet = new Set(succeeded);
+          st.selectedIds = st.selectedIds.filter((id) => !doneSet.has(id));
+        }
+        toast(
+          fail
+            ? `删除了 ${succeeded.length} 个，${fail} 个失败`
+            : `已删除 ${succeeded.length} 个账号`,
+        );
+      })();
     },
 
     multiLaunch(ids, layout, size, display, ovMode, ovFps, free) {

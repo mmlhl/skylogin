@@ -22,6 +22,9 @@ import (
 // （空 = 先不选），可与原行不同。返回新记录的键
 // （"PlayerID-2" 这样的副本键）。
 func duplicateAccount(id, name, region string) (string, error) {
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
 	list, err := loadAccounts()
 	if err != nil {
 		return "", errors.New("还没有账号")

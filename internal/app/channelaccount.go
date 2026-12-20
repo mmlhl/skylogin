@@ -157,6 +157,9 @@ func savePackageChannelAccount(res mpayhost.Result, ch scanChannel, dev *device.
 // 还要兼容老数据：早期版本没给扫码行加 RowKey，那种行（同 PlayerID、有整包、
 // 没有 RowKey）就地升级成本行，不要另起一条。
 func saveScannedRow(acc Account, playerID, rawChannel string) error {
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
 	list, _ := loadAccounts()
 	for i := range list {
 		same := list[i].CopyKey == "" &&

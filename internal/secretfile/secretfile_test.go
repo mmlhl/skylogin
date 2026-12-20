@@ -2,8 +2,10 @@ package secretfile
 
 import (
 	"bytes"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 )
 
@@ -56,5 +58,36 @@ func TestReadWriteUpgrade(t *testing.T) {
 	raw, _ := os.ReadFile(p)
 	if bytes.Contains(raw, []byte("账号A")) {
 		t.Fatal("盘上文件仍含明文")
+	}
+}
+
+func TestWriteFileConcurrent(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "concurrent.json")
+
+	const workers = 8
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			payload := []byte(fmt.Sprintf(`{"worker":%d}`, idx))
+			if err := WriteFile(p, payload, 0o600); err != nil {
+				errCh <- fmt.Errorf("worker %d: %w", idx, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+	got, err := ReadFile(p)
+	if err != nil {
+		t.Fatalf("ReadFile: %v", err)
+	}
+	if !bytes.HasPrefix(got, []byte(`{"worker":`)) {
+		t.Fatalf("读回内容异常: %q", got)
 	}
 }

@@ -174,6 +174,9 @@ func saveAccountKeepCurrent(a Account) error {
 // 凭证是按 PlayerID（远程身份）共享的：登录拿到新 token 后，同 PlayerID
 // 的副本也一起更新——副本才不会拿着旧 token 报"凭证失效"。
 func saveAccountWithOptions(a Account, makeCurrent bool) error {
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
 	list, _ := loadAccounts()
 	replaced := false
 	if a.CopyKey != "" {
@@ -364,42 +367,57 @@ func (a *Account) fillMeta() {
 
 // deleteAccount 删除指定账号（id 可以是副本键，也可以是原始行的 PlayerID）。
 func deleteAccount(id string) error {
-	list, err := loadAccounts()
-	if err != nil {
-		return errors.New("还没有账号")
-	}
-	key := resolveAccountKey(list, id)
-	out := make([]Account, 0, len(list))
-	// 删之前先记下这个号的 UserID：槽位账本要按它解除寄宿关系。
 	var removedUserIDs []string
-	for _, a := range list {
-		if accountKey(a) != key {
-			out = append(out, a)
-			continue
+	var err error
+
+	// 读-改-写串行化：批量删除或与其他写操作并发时，避免同时覆盖 accounts.json
+	// 引发 Windows os.Rename 共享冲突（表现为成功一个失败一个）或丢更新。
+	func() {
+		accountsMu.Lock()
+		defer accountsMu.Unlock()
+
+		var list []Account
+		list, err = loadAccounts()
+		if err != nil {
+			err = errors.New("还没有账号")
+			return
 		}
-		if a.UserID != "" {
-			removedUserIDs = append(removedUserIDs, a.UserID)
+		key := resolveAccountKey(list, id)
+		out := make([]Account, 0, len(list))
+		// 删之前先记下这个号的 UserID：槽位账本要按它解除寄宿关系。
+		for _, a := range list {
+			if accountKey(a) != key {
+				out = append(out, a)
+				continue
+			}
+			if a.UserID != "" {
+				removedUserIDs = append(removedUserIDs, a.UserID)
+			}
 		}
-	}
-	if len(out) == len(list) {
-		return errors.New("没有找到该账号")
-	}
-	if err := saveList(out); err != nil {
+		if len(out) == len(list) {
+			err = errors.New("没有找到该账号")
+			return
+		}
+		if err = saveList(out); err != nil {
+			return
+		}
+		if cur, _ := currentID(); cur == key || cur == id {
+			_ = os.Remove(currentPath())
+			if len(out) > 0 {
+				_ = setCurrent(accountKey(out[0]))
+			}
+		}
+	}()
+	if err != nil {
 		return err
 	}
-	// 解除它作为宿主/被寄宿的关系，并让寄宿池缓存失效。
+	// 解除它作为宿主/被寄宿的关系，并让寄宿池缓存失效（放在释放 accountsMu 之后，避免锁嵌套）。
 	// 服务端不会因为我们删了本地记录就清槽，但至少下次选宿主时会重新读真实状态。
 	for _, uid := range removedUserIDs {
 		if n := releaseSlotBindings(uid); n > 0 {
 			logf("删除账号：已解除 %d 条寄宿关系", n)
 		}
 		invalidateHostSlot(uid)
-	}
-	if cur, _ := currentID(); cur == key || cur == id {
-		_ = os.Remove(currentPath())
-		if len(out) > 0 {
-			_ = setCurrent(accountKey(out[0]))
-		}
 	}
 	return nil
 }
@@ -413,6 +431,9 @@ func renameAccount(playerID, name string) error {
 	if len([]rune(name)) > 24 {
 		return errors.New("别名最多 24 个字")
 	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
 	list, err := loadAccounts()
 	if err != nil {
 		return errors.New("还没有账号")
@@ -817,12 +838,8 @@ func markAccountChecked(key, state, reason string) {
 	}
 }
 
-// accountsMu 保护账号文件的"读-改-写"序列。
-//
-// 边界：它只串行化 setAccountCredState 之间（最常见的是后台凭证查看
-// 撞上多开预检）。saveAccount / saveList 的其他调用点（登录落盘等）
-// 没有走这把锁——那些路径写的是整行凭证，语义不同，一起锁会把登录流程
-// 和凭证查看绑死。真要统一得改成读写分离的文件层，那是另一件事。
+// accountsMu 保护账号文件的"读-改-写"序列（保存、删除、改名、副本、排序、标签、凭证状态等），
+// 防止并发写入同一份 accounts.json 时丢更新或触发 Windows 原子改名共享冲突。
 var accountsMu sync.Mutex
 
 // saveGameSettings 保存某一行账号的"游戏设置"：画质 / 帧率 / 显示方式 / 自动进入。

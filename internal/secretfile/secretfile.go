@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"time"
 )
 
 // magic 加密文件的标识行。带换行，肉眼一眼能看出"这不是明文 JSON"。
@@ -38,11 +39,17 @@ func WriteFile(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, out, perm); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	// Windows 上当目标文件恰好被并发读取或安全软件瞬时扫描打开时，
+	// os.Rename 可能返回短暂的权限/共享冲突，做有限次短退避重试以提升稳定性。
+	var renameErr error
+	for attempt := 0; attempt < 6; attempt++ {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		time.Sleep(time.Duration(attempt+1) * 15 * time.Millisecond)
 	}
-	return nil
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 // tmpSeq 给临时文件名发号，避免并发写同一路径时互相踩。

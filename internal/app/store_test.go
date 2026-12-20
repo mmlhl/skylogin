@@ -3,7 +3,9 @@ package app
 import (
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
+	"sync"
 	"testing"
 )
 
@@ -582,5 +584,59 @@ func TestLegacyRowIDConversion(t *testing.T) {
 	}
 	if list2[1].CopyKey != "abc-2" || list2[0].CopyKey != "" {
 		t.Fatalf("二次读取不幂等: %+v", list2)
+	}
+}
+
+// 回归：并发批量删除多个账号时不能触发 accounts.json 写入竞争（成功一个失败一个或丢更新）。
+func TestDeleteAccountConcurrent(t *testing.T) {
+	root := t.TempDir()
+	dataDirFn = func() string { return root }
+	defer func() { dataDirFn = defaultDataDir }()
+
+	const total = 6
+	const delCount = 4
+	initList := make([]Account, 0, total)
+	for i := 0; i < total; i++ {
+		id := fmt.Sprintf("acc-%d", i)
+		initList = append(initList, Account{
+			Channel:  "vivo",
+			PlayerID: id,
+			UserID:   id,
+			Name:     fmt.Sprintf("账号%d", i),
+		})
+	}
+	if err := saveList(initList); err != nil {
+		t.Fatalf("saveList: %v", err)
+	}
+	if err := setCurrent("acc-0"); err != nil {
+		t.Fatalf("setCurrent: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	errs := make([]error, delCount)
+	for i := 0; i < delCount; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = deleteAccount(fmt.Sprintf("acc-%d", idx))
+		}(i)
+	}
+	wg.Wait()
+
+	for i, err := range errs {
+		if err != nil {
+			t.Fatalf("并发删除 acc-%d 失败: %v", i, err)
+		}
+	}
+
+	remain, err := loadAccounts()
+	if err != nil {
+		t.Fatalf("loadAccounts: %v", err)
+	}
+	if len(remain) != total-delCount {
+		t.Fatalf("剩余账号数=%d，期望=%d，实际=%+v", len(remain), total-delCount, remain)
+	}
+	if remain[0].PlayerID != "acc-4" || remain[1].PlayerID != "acc-5" {
+		t.Fatalf("剩余账号不符预期: %+v", remain)
 	}
 }
