@@ -369,8 +369,9 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 }
 
 func dialAddrs(ctx context.Context, d *net.Dialer, network, port string, addrs []string) (net.Conn, error) {
+	ordered := preferIPv4(addrs)
 	var lastErr error
-	for _, ip := range addrs {
+	for _, ip := range ordered {
 		if ctx.Err() != nil {
 			if lastErr == nil {
 				lastErr = ctx.Err()
@@ -384,6 +385,27 @@ func dialAddrs(ctx context.Context, d *net.Dialer, network, port string, addrs [
 		lastErr = derr
 	}
 	return nil, lastErr
+}
+
+// preferIPv4 将 IPv4 地址排在 IPv6 之前（保持各自原有顺序），
+// 避免在代理 Fake-IP 或双栈路由异常网络下优先拨入黑洞 IPv6 导致响应头超时。
+func preferIPv4(addrs []string) []string {
+	if len(addrs) <= 1 {
+		return addrs
+	}
+	v4 := make([]string, 0, len(addrs))
+	other := make([]string, 0, len(addrs))
+	for _, a := range addrs {
+		if ip := net.ParseIP(a); ip != nil && ip.To4() != nil {
+			v4 = append(v4, a)
+		} else {
+			other = append(other, a)
+		}
+	}
+	if len(v4) == 0 || len(other) == 0 {
+		return addrs
+	}
+	return append(v4, other...)
 }
 
 // NewClient 返回一个带 DNS 兜底的 http.Client。

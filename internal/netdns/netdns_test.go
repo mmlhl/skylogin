@@ -348,3 +348,17 @@ func TestDialContextInvalidatesStaleCacheAndReResolves(t *testing.T) {
 		t.Fatalf("重新解析后缓存应当更新为 127.0.0.1，实际为: %v (ok=%v)", addrs, ok)
 	}
 }
+
+func TestPreferIPv4(t *testing.T) {
+	in := []string{"2001:2::4d", "198.18.0.92", "2408:8000::1", "114.114.114.114"}
+	got := preferIPv4(in)
+	want := []string{"198.18.0.92", "114.114.114.114", "2001:2::4d", "2408:8000::1"}
+	if len(got) != len(want) {
+		t.Fatalf("长度不符: got=%v want=%v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("preferIPv4 排序异常: got=%v want=%v", got, want)
+		}
+	}
+}
