@@ -10,7 +10,7 @@
  *   4. qr（纯 HTTP 二维码扫码，支持 PNG/JPEG 与 data URL）
  */
 import { computed, nextTick, onUnmounted, ref, watch } from "vue";
-import { AlertCircle, ChevronRight, Info, QrCode, Send, ShieldCheck, X } from "lucide-vue-next";
+import { AlertCircle, Check, ChevronRight, Info, QrCode, RefreshCw, Send, ShieldCheck, X } from "lucide-vue-next";
 import { api } from "../api/client";
 
 interface AskField {
@@ -19,10 +19,13 @@ interface AskField {
   type: string;
   placeholder: string;
   maxLen: number;
+  default?: string;
 }
 interface AskOption {
   value: string;
   label: string;
+  hint?: string;
+  disabled?: boolean;
 }
 interface Ask {
   kind: string;
@@ -42,10 +45,18 @@ const ask = ref<Ask | null>(null);
 const qr = ref("");
 const values = ref<Record<string, string>>({});
 const busy = ref(false);
+const failed = ref(false);
 const sendCooldown = ref(0);
 const lastSendNonce = ref(0);
+const lastAttempt = ref(-1);
+const selectedChoices = ref<string[]>([]);
 const sliderEl = ref<HTMLElement | null>(null);
 const sliderLoading = ref(false);
+const sliderFailed = ref(false);
+const sendingCode = ref(false);
+const captchaImgBroken = ref(false);
+
+const scriptPromises = new Map<string, Promise<void>>();
 
 let timer: number | undefined;
 let cooldownTimer: number | undefined;
@@ -61,7 +72,49 @@ const submitLabel = computed(() => {
   return "登录";
 });
 
+const enabledChoiceValues = computed(() =>
+  (ask.value?.options || []).filter((o) => !o.disabled).map((o) => o.value)
+);
+const allChoicesSelected = computed(
+  () =>
+    enabledChoiceValues.value.length > 0 &&
+    enabledChoiceValues.value.every((v) => selectedChoices.value.includes(v))
+);
+
+function syncMultiChoices(next: Ask) {
+  const enabled = (next.options || []).filter((o) => !o.disabled).map((o) => o.value);
+  const def = Array.isArray(next.extra?.defaultSelected)
+    ? (next.extra!.defaultSelected as string[]).filter((v) => enabled.includes(v))
+    : enabled;
+  selectedChoices.value = [...new Set(def)];
+}
+
+function toggleChoice(val: string, disabled?: boolean) {
+  if (disabled || busy.value) return;
+  const idx = selectedChoices.value.indexOf(val);
+  if (idx >= 0) {
+    selectedChoices.value = selectedChoices.value.filter((v) => v !== val);
+  } else {
+    selectedChoices.value = [...selectedChoices.value, val];
+  }
+}
+
+function toggleSelectAllChoices() {
+  if (busy.value) return;
+  if (allChoicesSelected.value) {
+    selectedChoices.value = [];
+  } else {
+    selectedChoices.value = [...enabledChoiceValues.value];
+  }
+}
+
+async function submitMultiChoice() {
+  if (!ask.value || busy.value || selectedChoices.value.length === 0) return;
+  values.value = { values: JSON.stringify(selectedChoices.value) };
+  await submit();
+}
 const canSendCode = computed(() => !!ask.value?.extra?.canSendCode);
+const canRefreshCaptcha = computed(() => !!ask.value?.extra?.canRefreshCaptcha);
 
 const headerTitle = computed(() => ask.value?.title || props.title || "渠道账号登录");
 
@@ -107,21 +160,24 @@ function startCooldown(sec = 60) {
   }, 1000);
 }
 
-/** 动态加载顶象滑块 JS SDK（仅 vivo 触发 10300/10303 时按需执行） */
+/** 动态加载外部滑块脚本（失败后自动清理节点以便重试，避免重复注入竞态） */
 function loadScript(src: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const existed = document.querySelector(`script[src="${src}"]`) as HTMLScriptElement | null;
-    if (existed) {
-      resolve();
-      return;
-    }
+  const existingPromise = scriptPromises.get(src);
+  if (existingPromise) return existingPromise;
+  const p = new Promise<void>((resolve, reject) => {
     const el = document.createElement("script");
     el.src = src;
     el.async = true;
     el.onload = () => resolve();
-    el.onerror = () => reject(new Error("加载安全滑块脚本失败"));
+    el.onerror = () => {
+      el.remove();
+      scriptPromises.delete(src);
+      reject(new Error("加载安全滑块脚本失败，请检查网络连接"));
+    };
     document.head.appendChild(el);
   });
+  scriptPromises.set(src, p);
+  return p;
 }
 
 async function mountSlider(extra: Record<string, any>) {
@@ -129,46 +185,121 @@ async function mountSlider(extra: Record<string, any>) {
   const host = sliderEl.value;
   if (!host) return;
   host.innerHTML = "";
+  error.value = "";
+  sliderFailed.value = false;
+
   const sdkParams = (extra.sdkParams || {}) as Record<string, any>;
-  const jsUrl = sdkParams.jsSdkUrl || extra.sdkUrl;
-  if (!jsUrl) {
+  const wrapperUrl = typeof extra.sdkUrl === "string" ? extra.sdkUrl.trim() : "";
+  const directJsUrl = typeof sdkParams.jsSdkUrl === "string" ? sdkParams.jsSdkUrl.trim() : "";
+  if (!wrapperUrl && !directJsUrl) {
+    sliderFailed.value = true;
     error.value = "未收到滑块验证地址";
     return;
   }
+
   sliderLoading.value = true;
+  const onSuccess = (token: string, fallbackConstID = "") => {
+    const constID = (window as any)._dx?.constID || fallbackConstID || "";
+    values.value = { ticket: token || "", constID };
+    void submit();
+  };
+  const onLoadFail = (reason: string) => {
+    sliderLoading.value = false;
+    sliderFailed.value = true;
+    error.value = reason || "滑块图片加载失败，请点击下方重新加载";
+  };
+
   try {
-    await loadScript(jsUrl);
+    // 优先使用 vivo 官方 dingxiang-sdk.js（window.VivoCaptcha）并以 style:"embed" 渲染，
+    // 完整透传 sdkParams（含 isSaaS:false），避免 style:"inline" 在弹窗内丢失拼图背景图。
+    if (wrapperUrl && sdkParams.appId) {
+      try {
+        await loadScript(wrapperUrl);
+        const VivoCaptcha = (window as any).VivoCaptcha;
+        if (typeof VivoCaptcha === "function") {
+          const vc = new VivoCaptcha(Object.assign({}, sdkParams), {
+            element: host,
+            style: "embed",
+            width: 320,
+            verifySuccess(token: string) {
+              const cid = typeof vc?.constId === "function" ? vc.constId() : "";
+              onSuccess(token, cid);
+            },
+            ready() {
+              sliderLoading.value = false;
+            },
+            bgRendered() {
+              sliderLoading.value = false;
+            },
+            loadSdkFail() {
+              onLoadFail("滑块组件脚本加载失败，请点击重试");
+            },
+            loadFail() {
+              onLoadFail("滑块背景图片加载失败，请点击重试");
+            },
+          });
+          vc.show();
+          return;
+        }
+      } catch {
+        // 官方封装加载失败时降级直连 index.js
+      }
+    }
+
+    const fallbackUrl = directJsUrl || wrapperUrl;
+    await loadScript(fallbackUrl);
     const dx = (window as any)._dx;
     if (!dx || typeof dx.Captcha !== "function") {
-      error.value = "滑块组件初始化失败，请稍后重试";
+      onLoadFail("滑块组件初始化失败，请稍后重试");
       return;
     }
-    dx.Captcha(host, {
-      appId: sdkParams.appId,
-      apiServer: sdkParams.apiServer,
-      constIDServer: sdkParams.constIDServer,
-      constID_js: sdkParams.constID_js,
-      ua_js: sdkParams.ua_js,
-      style: "inline",
-      width: 340,
+    const inst = dx.Captcha(host, {
+      ...sdkParams,
+      style: "embed",
+      width: 320,
       success(token: string) {
-        const constID = (window as any)._dx?.constID || "";
-        values.value = { ticket: token || "", constID };
-        void submit();
+        onSuccess(token);
+      },
+      fail() {
+        // 滑块拼合偏差由组件内部提示重试，无需关闭弹窗
       },
     });
+    if (inst && typeof inst.on === "function") {
+      inst.on("ready", () => {
+        sliderLoading.value = false;
+      });
+      inst.on("bgRendered", () => {
+        sliderLoading.value = false;
+      });
+      inst.on("loadFail", () => {
+        onLoadFail("滑块背景图片加载失败，请点击重试");
+      });
+    } else {
+      sliderLoading.value = false;
+    }
   } catch (e: any) {
-    error.value = e?.message || "加载滑块失败";
-  } finally {
-    sliderLoading.value = false;
+    onLoadFail(e?.message || "加载滑块失败");
   }
 }
 
-/** 同步表单字段默认值，同时保留用户在发送验证码前后已输入的内容 */
+function reloadSlider() {
+  if (ask.value?.kind === "captcha_slider" && ask.value.extra) {
+    void mountSlider(ask.value.extra);
+  }
+}
+
+/** 同步表单字段默认值（优先使用后端下发的 f.default 回填账号/手机号） */
 function syncFormValues(fields: AskField[] | undefined) {
   const nextVals: Record<string, string> = {};
   for (const f of fields || []) {
-    nextVals[f.name] = values.value[f.name] ?? "";
+    const isOneTime = f.type === "password" || f.type === "code";
+    if (typeof f.default === "string" && f.default !== "") {
+      nextVals[f.name] = f.default;
+    } else if (!isOneTime && values.value[f.name] !== undefined) {
+      nextVals[f.name] = values.value[f.name];
+    } else {
+      nextVals[f.name] = "";
+    }
   }
   values.value = nextVals;
 }
@@ -181,29 +312,42 @@ async function poll() {
     qr.value = st.qr || "";
 
     if (st.ask) {
+      sendingCode.value = false;
+      failed.value = false;
       const next = st.ask as Ask;
       const nextNonce = Number(next.extra?.sendNonce || 0);
       if (nextNonce > lastSendNonce.value) {
         lastSendNonce.value = nextNonce;
         if (sendCooldown.value < 58) startCooldown(60);
       }
+      const nextAttempt = Number(next.extra?.attempt ?? -1);
+      const nextErr = typeof next.extra?.error === "string" ? next.extra.error : "";
       const changed =
         !ask.value ||
         ask.value.title !== next.title ||
         ask.value.kind !== next.kind ||
-        ask.value.image !== next.image;
+        ask.value.image !== next.image ||
+        nextAttempt !== lastAttempt.value;
       if (changed) {
+        lastAttempt.value = nextAttempt;
+        captchaImgBroken.value = false;
         ask.value = next;
+        error.value = nextErr;
         syncFormValues(next.fields);
-        if (next.kind === "captcha_slider" && next.extra) {
+        if (next.kind === "multi_choice") {
+          syncMultiChoices(next);
+        } else if (next.kind === "captcha_slider" && next.extra) {
           void mountSlider(next.extra);
         }
       } else {
         ask.value = next;
+        if (nextErr) {
+          error.value = nextErr;
+        }
         // 若字段列表扩展了新字段，补齐而不清空已有输入
         for (const f of next.fields || []) {
           if (values.value[f.name] === undefined) {
-            values.value[f.name] = "";
+            values.value[f.name] = f.default || "";
           }
         }
       }
@@ -219,6 +363,7 @@ async function poll() {
     } else if (st.phase === "failed") {
       clearTimer();
       clearCooldown();
+      failed.value = true;
       error.value = st.message || "登录失败";
     }
   } catch (e: any) {
@@ -227,19 +372,38 @@ async function poll() {
 }
 
 async function start() {
+  clearTimer();
   message.value = "正在准备…";
   error.value = "";
   ask.value = null;
   values.value = {};
+  selectedChoices.value = [];
+  failed.value = false;
   qr.value = "";
   lastSendNonce.value = 0;
+  lastAttempt.value = -1;
+  sendingCode.value = false;
+  captchaImgBroken.value = false;
+  sliderFailed.value = false;
   clearCooldown();
   try {
     await api.startProtocolLogin(props.kind, props.method || "password");
     void poll();
     timer = window.setInterval(poll, 1200);
   } catch (e: any) {
+    failed.value = true;
     error.value = e?.message || "启动登录失败";
+  }
+}
+
+async function retry() {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await api.cancelChannelLogin(props.kind).catch(() => {});
+    await start();
+  } finally {
+    busy.value = false;
   }
 }
 
@@ -251,6 +415,7 @@ async function submit() {
     await api.answerChannelAsk(props.kind, { ...values.value });
     ask.value = null;
     message.value = "正在提交…";
+    void poll();
   } catch (e: any) {
     error.value = e?.message || "提交失败";
   } finally {
@@ -258,17 +423,36 @@ async function submit() {
   }
 }
 
-/** 手动点击发送验证码（绝不自动发送；同时附带用户已输入的手机号等表单字段） */
+/** 手动点击发送验证码（绝不自动发送；仅等后端真正发码递增 sendNonce 后再启动 60s 冷却） */
 async function triggerSendCode() {
-  if (!ask.value || busy.value || sendCooldown.value > 0) return;
+  if (!ask.value || busy.value || sendingCode.value || sendCooldown.value > 0) return;
   busy.value = true;
+  sendingCode.value = true;
   error.value = "";
   try {
     await api.answerChannelAsk(props.kind, { ...values.value, _action: "send_code" });
-    message.value = "正在发送验证码…";
-    startCooldown(60);
+    message.value = "正在请求发送验证码…";
+    void poll();
   } catch (e: any) {
+    sendingCode.value = false;
     error.value = e?.message || "发送验证码失败";
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** 点击图片/按钮刷新图形验证码（4399 等支持换一张的场景） */
+async function refreshCaptcha() {
+  if (!ask.value || busy.value || !canRefreshCaptcha.value) return;
+  busy.value = true;
+  error.value = "";
+  captchaImgBroken.value = false;
+  try {
+    await api.answerChannelAsk(props.kind, { ...values.value, _action: "refresh_captcha" });
+    message.value = "正在刷新图形验证码…";
+    void poll();
+  } catch (e: any) {
+    error.value = e?.message || "刷新图形验证码失败";
   } finally {
     busy.value = false;
   }
@@ -332,10 +516,36 @@ onUnmounted(() => {
           @submit.prevent="submit"
         >
           <div v-if="ask.image" class="captcha-card">
-            <div class="captcha-plate">
-              <img :src="ask.image" alt="图形验证码" class="captcha-img" />
+            <div
+              class="captcha-plate"
+              :class="{ clickable: canRefreshCaptcha }"
+              :title="canRefreshCaptcha ? '点击图片换一张' : undefined"
+              @click="canRefreshCaptcha && refreshCaptcha()"
+            >
+              <img
+                v-if="!captchaImgBroken"
+                :src="ask.image"
+                alt="图形验证码"
+                class="captcha-img"
+                @error="captchaImgBroken = true"
+              />
+              <span v-else class="captcha-broken">图片加载失败</span>
             </div>
-            <span class="captcha-tip">请输入图中显示的验证码</span>
+            <div class="captcha-meta">
+              <span class="captcha-tip">
+                {{ captchaImgBroken ? "验证码图片未能正常显示，请刷新重试" : "请输入图中显示的验证码" }}
+              </span>
+              <button
+                v-if="canRefreshCaptcha"
+                type="button"
+                class="captcha-refresh"
+                :disabled="busy"
+                @click="refreshCaptcha"
+              >
+                <RefreshCw :size="12" />
+                <span>换一张</span>
+              </button>
+            </div>
           </div>
 
           <label v-for="f in ask.fields" :key="f.name" class="field-row">
@@ -352,17 +562,19 @@ onUnmounted(() => {
               <button
                 type="button"
                 class="send-btn"
-                :disabled="busy || sendCooldown > 0"
+                :disabled="busy || sendingCode || sendCooldown > 0"
                 @click="triggerSendCode"
               >
-                <Send v-if="sendCooldown <= 0" :size="13" />
+                <Send v-if="sendCooldown <= 0 && !sendingCode" :size="13" />
                 <span>
                   {{
-                    sendCooldown > 0
-                      ? `${sendCooldown}s 后重发`
-                      : ask.extra?.codeSent
-                        ? "重新发送"
-                        : "发送验证码"
+                    sendingCode
+                      ? "发送中…"
+                      : sendCooldown > 0
+                        ? `${sendCooldown}s 后重发`
+                        : ask.extra?.codeSent
+                          ? "重新发送"
+                          : "发送验证码"
                   }}
                 </span>
               </button>
@@ -379,7 +591,44 @@ onUnmounted(() => {
           </label>
         </form>
 
-        <!-- 选项：选游戏账号/小号 -->
+        <!-- 多选：登录完成后一次性勾选要导入的多个小号 -->
+        <div v-else-if="ask && ask.kind === 'multi_choice'" class="multi-choices">
+          <div class="mc-bar">
+            <span class="mc-count">
+              已选 <b>{{ selectedChoices.length }}</b> / {{ enabledChoiceValues.length }} 个可用小号
+            </span>
+            <button
+              type="button"
+              class="captcha-refresh"
+              :disabled="busy || enabledChoiceValues.length === 0"
+              @click="toggleSelectAllChoices"
+            >
+              {{ allChoicesSelected ? "取消全选" : "全选" }}
+            </button>
+          </div>
+          <div class="choices">
+            <button
+              v-for="o in ask.options"
+              :key="o.value"
+              type="button"
+              class="choice-card multi-item"
+              :class="{
+                checked: selectedChoices.includes(o.value),
+                disabled: !!o.disabled,
+              }"
+              :disabled="busy || !!o.disabled"
+              @click="toggleChoice(o.value, o.disabled)"
+            >
+              <span class="mc-box" :class="{ on: selectedChoices.includes(o.value) }">
+                <Check v-if="selectedChoices.includes(o.value)" :size="12" />
+              </span>
+              <span class="choice-label">{{ o.label }}</span>
+              <span v-if="o.hint" class="mc-hint" :class="{ frozen: o.disabled }">{{ o.hint }}</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- 选项：选游戏账号/小号（单选） -->
         <div v-else-if="ask && ask.kind === 'choice'" class="choices">
           <button
             v-for="o in ask.options"
@@ -394,13 +643,22 @@ onUnmounted(() => {
           </button>
         </div>
 
-        <!-- 滑块风控（vivo 10300/10303 兜底） -->
+        <!-- 滑块风控（vivo 10110/10300/10303 兜底） -->
         <div v-else-if="ask && ask.kind === 'captcha_slider'" class="slider-frame">
           <div class="slider-head">
             <ShieldCheck :size="14" class="slider-ico" />
             <span>{{ sliderLoading ? "正在加载安全滑块…" : "请向右拖动滑块完成安全验证" }}</span>
           </div>
           <div ref="sliderEl" class="slider-mount" />
+          <button
+            v-if="sliderFailed"
+            type="button"
+            class="captcha-refresh"
+            @click="reloadSlider"
+          >
+            <RefreshCw :size="12" />
+            <span>重新加载滑块</span>
+          </button>
         </div>
 
         <!-- 扫码：二维码由后端生成后经 /status 送过来 -->
@@ -416,6 +674,11 @@ onUnmounted(() => {
             <span class="live-dot" />
             <span>等待扫码确认…</span>
           </div>
+        </div>
+
+        <!-- 失败终态：弹窗内一键重试，无需关闭重新点添加账号 -->
+        <div v-else-if="failed" class="waiting">
+          <span class="wait-text">本次登录未能完成，可直接点击下方「重新尝试」</span>
         </div>
 
         <!-- 等待后端 -->
@@ -435,7 +698,7 @@ onUnmounted(() => {
       </div>
 
       <footer class="mfoot">
-        <button type="button" class="ghost-btn" @click="close">取消</button>
+        <button type="button" class="ghost-btn" @click="close">{{ failed ? "关闭" : "取消" }}</button>
         <button
           v-if="ask && ask.kind === 'form'"
           type="submit"
@@ -444,6 +707,29 @@ onUnmounted(() => {
           :disabled="busy"
         >
           {{ busy ? "处理中…" : submitLabel }}
+        </button>
+        <button
+          v-else-if="ask && ask.kind === 'multi_choice'"
+          type="button"
+          class="primary-btn"
+          :disabled="busy || selectedChoices.length === 0"
+          @click="submitMultiChoice"
+        >
+          {{
+            busy
+              ? "正在添加…"
+              : `${submitLabel}（已选 ${selectedChoices.length} 个）`
+          }}
+        </button>
+        <button
+          v-else-if="failed"
+          type="button"
+          class="primary-btn"
+          :disabled="busy"
+          @click="retry"
+        >
+          <RefreshCw :size="13" />
+          <span>{{ busy ? "重试中…" : "重新尝试" }}</span>
         </button>
       </footer>
     </div>
@@ -619,10 +905,16 @@ onUnmounted(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 120px;
+  min-height: 44px;
   padding: 6px 12px;
   border-radius: 10px;
   background: #ffffff;
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.25);
+}
+
+.captcha-plate.clickable {
+  cursor: pointer;
 }
 
 .captcha-img {
@@ -632,9 +924,47 @@ onUnmounted(() => {
   object-fit: contain;
 }
 
+.captcha-broken {
+  font-size: 12px;
+  color: #b91c1c;
+}
+
+.captcha-meta {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
 .captcha-tip {
   font-size: 11.5px;
   color: var(--dim);
+}
+
+.captcha-refresh {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid rgba(216, 180, 124, 0.4);
+  background: rgba(216, 180, 124, 0.08);
+  color: var(--acc-text);
+  font-family: inherit;
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: background-color 0.15s ease-out, border-color 0.15s ease-out;
+}
+
+.captcha-refresh:hover:not(:disabled) {
+  background: rgba(216, 180, 124, 0.16);
+  border-color: var(--acc);
+}
+
+.captcha-refresh:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .field-row {
@@ -712,6 +1042,73 @@ onUnmounted(() => {
 .send-btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
+}
+
+/* 多选小号列表 */
+.multi-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.mc-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 0 2px;
+}
+
+.mc-count {
+  font-size: 12px;
+  color: var(--dim);
+}
+
+.mc-count b {
+  color: var(--acc-text);
+  font-weight: 600;
+}
+
+.choice-card.multi-item.checked {
+  border-color: rgba(216, 180, 124, 0.58);
+  background: rgba(216, 180, 124, 0.11);
+}
+
+.choice-card.multi-item.disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.mc-box {
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--line2);
+  background: rgba(12, 12, 16, 0.8);
+  display: grid;
+  place-items: center;
+  color: #17110a;
+  transition: background-color 0.14s ease-out, border-color 0.14s ease-out;
+}
+
+.mc-box.on {
+  border-color: var(--acc);
+  background: var(--acc);
+}
+
+.mc-hint {
+  flex: none;
+  padding: 2px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--acc-text);
+  background: rgba(216, 180, 124, 0.14);
+}
+
+.mc-hint.frozen {
+  color: #f39ca3;
+  background: rgba(224, 108, 117, 0.14);
 }
 
 /* 选项卡片（对齐 SettingsPanel .shell-card） */
@@ -796,11 +1193,13 @@ onUnmounted(() => {
 }
 
 .slider-mount {
-  width: 100%;
-  min-height: 180px;
+  width: 320px;
+  max-width: 100%;
+  min-height: 215px;
   display: flex;
   justify-content: center;
-  align-items: center;
+  align-items: flex-start;
+  color: #333;
 }
 
 /* 二维码扫码区 */
