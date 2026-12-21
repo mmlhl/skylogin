@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -87,27 +88,55 @@ func runChannelMethod(key string, tr *loginTracker, m channel.Method) {
 		return
 	}
 
-	acc, err := finalizeChannelCred(key, cred)
-	if err != nil {
-		tr.set("failed", err.Error(), "", "")
+	creds := cred.Batch
+	if len(creds) == 0 {
+		creds = []channel.Cred{cred}
+	}
+
+	var saved []Account
+	var firstErr error
+	for _, item := range creds {
+		acc, ferr := finalizeChannelCred(key, item)
+		if ferr != nil {
+			if firstErr == nil {
+				firstErr = ferr
+			}
+			logf("%s 批量导入校验账号失败: %v", channel.LabelOf(key), ferr)
+			continue
+		}
+		if serr := saveChannelAccount(acc); serr != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("保存账号失败: %w", serr)
+			}
+			logf("%s 批量保存账号失败: %v", channel.LabelOf(key), serr)
+			continue
+		}
+		if item.Extra["savedUser"] != "" && item.Extra["savedPass"] != "" {
+			if perr := saveAccountPassword(acc.PlayerID, item.Extra["savedUser"], item.Extra["savedPass"]); perr != nil {
+				logf("%s 保存自动重登密码失败: %v", channel.LabelOf(key), perr)
+			}
+		}
+		if item.Extra["masterOpenId"] != "" && item.Extra["vivoToken"] != "" {
+			if verr := saveVivoMasterToken(acc.PlayerID, item.Extra["masterOpenId"], item.Extra["vivoToken"]); verr != nil {
+				logf("%s 保存主账号会话凭证失败: %v", channel.LabelOf(key), verr)
+			}
+		}
+		saved = append(saved, acc)
+		logf("%s账号登录成功并已保存: %s (playerId=%s)", channel.LabelOf(key), acc.Name, acc.PlayerID)
+	}
+	if len(saved) == 0 {
+		if firstErr == nil {
+			firstErr = fmt.Errorf("未能保存任何%s账号", channel.LabelOf(key))
+		}
+		tr.set("failed", firstErr.Error(), "", "")
 		return
 	}
-	if err := saveChannelAccount(acc); err != nil {
-		tr.set("failed", "保存账号失败: "+err.Error(), "", "")
-		return
+	lastAcc := saved[len(saved)-1]
+	doneMsg := channel.LabelOf(key) + "账号登录成功，已保存"
+	if len(saved) > 1 {
+		doneMsg = fmt.Sprintf("已成功添加 %d 个%s账号", len(saved), channel.LabelOf(key))
 	}
-	if cred.Extra["savedUser"] != "" && cred.Extra["savedPass"] != "" {
-		if serr := saveAccountPassword(acc.PlayerID, cred.Extra["savedUser"], cred.Extra["savedPass"]); serr != nil {
-			logf("%s 保存自动重登密码失败: %v", channel.LabelOf(key), serr)
-		}
-	}
-	if cred.Extra["masterOpenId"] != "" && cred.Extra["vivoToken"] != "" {
-		if verr := saveVivoMasterToken(acc.PlayerID, cred.Extra["masterOpenId"], cred.Extra["vivoToken"]); verr != nil {
-			logf("%s 保存主账号会话凭证失败: %v", channel.LabelOf(key), verr)
-		}
-	}
-	tr.set("done", channel.LabelOf(key)+"账号登录成功，已保存", acc.Name, acc.PlayerID)
-	logf("%s账号登录成功并已保存: %s (playerId=%s)", channel.LabelOf(key), acc.Name, acc.PlayerID)
+	tr.set("done", doneMsg, lastAcc.Name, lastAcc.PlayerID)
 }
 
 // finalizeChannelCred 把渠道给的 Cred 组装成可以落库的 Account。
@@ -191,11 +220,15 @@ func finalizeVivoProtocol(key string, cred channel.Cred) (Account, error) {
 	if cred.Method == channel.KindSMS {
 		method = "sms"
 	}
+	username := strings.TrimSpace(cred.Extra["masterLabel"])
+	if username == "" {
+		username = maskVivoOrPhone(cred.Extra["savedUser"], name)
+	}
 	a50dev, _ := ensureA50DeviceID()
 	return Account{
 		Name:         name,
 		NickName:     name,
-		Username:     maskVivoOrPhone(cred.Extra["savedUser"], name),
+		Username:     username,
 		Channel:      key,
 		UserID:       subOpenID,
 		PlayerID:     subOpenID,

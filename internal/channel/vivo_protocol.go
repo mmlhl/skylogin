@@ -11,6 +11,7 @@ package channel
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -30,118 +31,108 @@ func (vivoPassword) Hint() string  { return "直连 vivo 协议登录，支持�
 func (vivoPassword) Available(context.Context) (bool, string) { return true, "" }
 
 func (vivoPassword) Login(ctx context.Context, p Progress) (Cred, error) {
-	ans, err := p.Ask(ctx, Slice{
-		Kind:  "form",
-		Title: "vivo 账号登录",
-		Fields: []Field{
-			{Name: "account", Label: "手机号 / vivo 账号", Type: "tel", Placeholder: "手机号、邮箱或 vivo 账号", MaxLen: 64},
-			{Name: "password", Label: "密码", Type: "password", Placeholder: "vivo 账号密码"},
-		},
-		Extra: map[string]any{
+	lastAccount := ""
+	formErr := ""
+	attempt := 0
+	var (
+		account  string
+		password string
+		c        *vivosdk.Client
+		sess     *vivosdk.Session
+	)
+
+	for {
+		extra := map[string]any{
 			"submitLabel": "登录",
-		},
-	})
-	if err != nil {
-		return Cred{}, err
-	}
-	account := strings.TrimSpace(ans["account"])
-	password := ans["password"]
-	if account == "" || password == "" {
-		return Cred{}, fmt.Errorf("账号与密码都不能为空")
-	}
-
-	p.Phase("waiting", "正在登录 vivo 账号…")
-	c := VivoClientFor(account)
-	sess, verifyCh, captchaCh, err := c.LoginByPassword(ctx, account, password, vivosdk.LoginOpts{})
-
-	// 分支 A：若风控返回滑块挑战（10300/10303），请前端弹窗完成顶象滑块后重提
-	if errors.Is(err, vivosdk.ErrNeedCaptcha) && captchaCh != nil {
-		p.Phase("waiting", "需要完成安全滑块验证…")
-		capAns, cerr := p.Ask(ctx, Slice{
-			Kind:  "captcha_slider",
-			Title: "请完成 vivo 安全滑块验证",
-			Extra: map[string]any{
-				"sdkUrl":    captchaCh.SDKURL,
-				"sdkParams": captchaCh.SDKParams,
+			"attempt":     attempt,
+		}
+		if formErr != "" {
+			extra["error"] = formErr
+		}
+		ans, err := p.Ask(ctx, Slice{
+			Kind:  "form",
+			Title: "vivo 账号登录",
+			Fields: []Field{
+				{Name: "account", Label: "手机号 / vivo 账号", Type: "tel", Placeholder: "手机号、邮箱或 vivo 账号", MaxLen: 64, Default: lastAccount},
+				{Name: "password", Label: "密码", Type: "password", Placeholder: "vivo 账号密码"},
 			},
+			Extra: extra,
 		})
-		if cerr != nil {
-			return Cred{}, cerr
+		if err != nil {
+			return Cred{}, err
 		}
-		ticket := strings.TrimSpace(capAns["ticket"])
-		constID := strings.TrimSpace(capAns["constID"])
-		if ticket == "" {
-			return Cred{}, fmt.Errorf("未获取到滑块验证结果")
+		attempt++
+		account = strings.TrimSpace(ans["account"])
+		password = ans["password"]
+		lastAccount = account
+		formErr = ""
+		if account == "" || password == "" {
+			formErr = "账号与密码都不能为空"
+			p.Phase("waiting", "请输入完整的账号与密码")
+			continue
 		}
-		p.Phase("waiting", "正在提交滑块验证结果…")
-		sess, verifyCh, _, err = c.LoginByPassword(ctx, account, password, vivosdk.LoginOpts{
-			SliderVersionType: "2",
-			Stoken:            captchaCh.Stoken,
-			Ticket:            ticket,
-			ConstID:           constID,
-		})
-	}
 
-	// 分支 B：新设备 / 账号保护二次验证（561/10301/10302）
-	// 铁律：严禁自动发送验证码，必须先弹出提示并由用户手动点击「发送验证码」按钮！
-	if errors.Is(err, vivosdk.ErrNeedVerify) && verifyCh != nil {
-		sess, err = vivoRunVerifyLoop(ctx, p, c, *verifyCh)
-	}
-	if err != nil {
-		return Cred{}, err
-	}
-	if sess == nil || sess.OpenID == "" || sess.VivoToken == "" {
-		return Cred{}, fmt.Errorf("vivo 登录成功但未返回有效会话凭证")
-	}
+		p.Phase("waiting", "正在登录 vivo 账号…")
+		c = VivoClientFor(account)
+		var verifyCh *vivosdk.VerifyChallenge
+		var captchaCh *vivosdk.CaptchaChallenge
+		sess, verifyCh, captchaCh, err = c.LoginByPassword(ctx, account, password, vivosdk.LoginOpts{})
 
-	// 拉取同主号下的游戏小号列表
-	p.Phase("waiting", "正在读取 vivo 游戏小号列表…")
-	subs, serr := c.GetSubAccounts(ctx, sess.OpenID, sess.VivoToken)
-	if serr != nil {
-		return Cred{}, fmt.Errorf("拉取 vivo 小号列表失败：%w", serr)
-	}
-	if len(subs) == 0 {
-		return Cred{}, fmt.Errorf("该 vivo 账号下未找到光遇游戏小号，请先在手机游戏内进服创建一次角色")
-	}
-
-	chosen := subs[0]
-	if len(subs) > 1 {
-		picked, perr := vivoChooseSubAccount(ctx, p, subs)
-		if perr != nil {
-			return Cred{}, perr
+		// 分支 A：若风控返回滑块挑战（10300/10303），请前端弹窗完成顶象滑块后重提
+		if errors.Is(err, vivosdk.ErrNeedCaptcha) && captchaCh != nil {
+			p.Phase("waiting", "需要完成安全滑块验证…")
+			capAns, cerr := p.Ask(ctx, Slice{
+				Kind:  "captcha_slider",
+				Title: "请完成 vivo 安全滑块验证",
+				Extra: map[string]any{
+					"sdkUrl":    captchaCh.SDKURL,
+					"sdkParams": captchaCh.SDKParams,
+				},
+			})
+			if cerr != nil {
+				return Cred{}, cerr
+			}
+			ticket := strings.TrimSpace(capAns["ticket"])
+			constID := strings.TrimSpace(capAns["constID"])
+			if ticket == "" {
+				formErr = "未获取到滑块验证结果，请重试"
+				p.Phase("waiting", "滑块未完成，请重新登录")
+				continue
+			}
+			p.Phase("waiting", "正在提交滑块验证结果…")
+			sess, verifyCh, _, err = c.LoginByPassword(ctx, account, password, vivosdk.LoginOpts{
+				SliderVersionType: "2",
+				Stoken:            captchaCh.Stoken,
+				Ticket:            ticket,
+				ConstID:           constID,
+			})
 		}
-		chosen = picked
-	}
-	if chosen.FrozenFlag {
-		return Cred{}, fmt.Errorf("所选 vivo 小号（%s）已被冻结", chosen.Nickname)
-	}
 
-	p.Phase("waiting", "正在为所选小号换取登录票据…")
-	openToken, uerr := c.UseSubAccount(ctx, sess.OpenID, sess.VivoToken, chosen.SubOpenID)
-	if uerr != nil {
-		if chosen.OpenToken != "" {
-			openToken = chosen.OpenToken
-		} else {
-			return Cred{}, fmt.Errorf("换取 vivo 小号凭证失败：%w", uerr)
+		// 分支 B：新设备 / 账号保护二次验证（561/10301/10302）
+		// 铁律：严禁自动发送验证码，必须先弹出提示并由用户手动点击「发送验证码」按钮！
+		if errors.Is(err, vivosdk.ErrNeedVerify) && verifyCh != nil {
+			sess, err = vivoRunVerifyLoop(ctx, p, c, *verifyCh)
+			if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+				return Cred{}, err
+			}
 		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return Cred{}, ctx.Err()
+			}
+			formErr = err.Error()
+			p.Phase("waiting", "登录未通过，请修改账号或密码后重试")
+			continue
+		}
+		if sess == nil || sess.OpenID == "" || sess.VivoToken == "" {
+			formErr = "vivo 登录成功但未返回有效会话凭证，请重试"
+			p.Phase("waiting", "请重新尝试登录")
+			continue
+		}
+		break
 	}
 
-	nick := strings.TrimSpace(chosen.Nickname)
-	if nick == "" {
-		nick = "vivo " + maskPhone(account)
-	}
-	return Cred{
-		UID:      chosen.SubOpenID,
-		Secret:   openToken,
-		Nickname: nick,
-		Method:   KindPassword,
-		Extra: map[string]string{
-			"masterOpenId": sess.OpenID,
-			"vivoToken":    sess.VivoToken,
-			"savedUser":    account,
-			"savedPass":    password,
-		},
-	}, nil
+	return vivoFinalizeSubs(ctx, p, c, sess, account, password, KindPassword)
 }
 
 // vivoSMS vivo 纯协议手机验证码登录方式（POST joint.vivo.com.cn/login/verCodeLogin）。
@@ -159,41 +150,54 @@ func (vivoSMS) Available(context.Context) (bool, string) { return true, "" }
 func (vivoSMS) Login(ctx context.Context, p Progress) (Cred, error) {
 	sent := false
 	sendNonce := 0
+	attempt := 0
 	seqNo := ""
 	sentPhone := ""
+	lastPhone := ""
+	formErr := ""
 	var c *vivosdk.Client
 
 	p.Phase("waiting", "请输入手机号后点击「发送验证码」")
 	var sess *vivosdk.Session
 	for {
+		extra := map[string]any{
+			"canSendCode": true,
+			"codeSent":    sent,
+			"sendNonce":   sendNonce,
+			"attempt":     attempt,
+			"submitLabel": "验证码登录",
+		}
+		if formErr != "" {
+			extra["error"] = formErr
+		}
 		ans, err := p.Ask(ctx, Slice{
 			Kind:  "form",
 			Title: "vivo 手机验证码登录",
 			Fields: []Field{
-				{Name: "phone", Label: "手机号", Type: "tel", Placeholder: "11 位手机号", MaxLen: 11},
+				{Name: "phone", Label: "手机号", Type: "tel", Placeholder: "11 位手机号", MaxLen: 11, Default: lastPhone},
 				{Name: "code", Label: "短信验证码", Type: "code", Placeholder: "先点右侧「发送验证码」，再输入收到的数字", MaxLen: 8},
 			},
-			Extra: map[string]any{
-				"canSendCode": true,
-				"codeSent":    sent,
-				"sendNonce":   sendNonce,
-				"submitLabel": "验证码登录",
-			},
+			Extra: extra,
 		})
 		if err != nil {
 			return Cred{}, err
 		}
 
+		attempt++
 		phone := strings.TrimSpace(ans["phone"])
+		if phone != "" {
+			lastPhone = phone
+		}
+		formErr = ""
 		if ans["_action"] == "send_code" {
 			if phone == "" {
-				p.Phase("waiting", "请先输入 11 位手机号再点击发送验证码")
+				formErr = "请先输入 11 位手机号再点击发送验证码"
 				continue
 			}
 			c = VivoClientFor(phone)
 			p.Phase("waiting", "正在发送 vivo 登录验证码…")
 			newSeq, capCh, serr := c.SendSMSLoginCode(ctx, phone, vivosdk.SMSOpts{})
-			if errors.Is(serr, vivosdk.ErrNeedCaptcha) && capCh != nil {
+			for retry := 0; retry < 3 && errors.Is(serr, vivosdk.ErrNeedCaptcha) && capCh != nil; retry++ {
 				p.Phase("waiting", "发送验证码需要完成安全滑块…")
 				capAns, cerr := p.Ask(ctx, Slice{
 					Kind:  "captcha_slider",
@@ -207,14 +211,15 @@ func (vivoSMS) Login(ctx context.Context, p Progress) (Cred, error) {
 					return Cred{}, cerr
 				}
 				p.Phase("waiting", "滑块验证完成，正在发送验证码…")
-				newSeq, _, serr = c.SendSMSLoginCode(ctx, phone, vivosdk.SMSOpts{
+				newSeq, capCh, serr = c.SendSMSLoginCode(ctx, phone, vivosdk.SMSOpts{
 					SeqNo:      newSeq,
 					RiskTicket: strings.TrimSpace(capAns["ticket"]),
 					ConstID:    strings.TrimSpace(capAns["constID"]),
 				})
 			}
 			if serr != nil {
-				p.Phase("waiting", "发送验证码失败："+serr.Error())
+				formErr = "发送验证码失败：" + serr.Error()
+				p.Phase("waiting", "发送未完成，请直接重试")
 				continue
 			}
 			seqNo = newSeq
@@ -227,11 +232,11 @@ func (vivoSMS) Login(ctx context.Context, p Progress) (Cred, error) {
 
 		code := strings.TrimSpace(ans["code"])
 		if phone == "" || code == "" {
-			p.Phase("waiting", "请填写手机号与收到的短信验证码")
+			formErr = "请填写手机号与收到的短信验证码"
 			continue
 		}
 		if seqNo == "" || phone != sentPhone {
-			p.Phase("waiting", "请先点击「发送验证码」获取该手机号对应的短信")
+			formErr = "请先点击「发送验证码」获取该手机号对应的短信"
 			continue
 		}
 		if c == nil {
@@ -240,7 +245,8 @@ func (vivoSMS) Login(ctx context.Context, p Progress) (Cred, error) {
 		p.Phase("waiting", "正在校验 vivo 短信验证码…")
 		s, lerr := c.LoginBySMS(ctx, phone, seqNo, code)
 		if lerr != nil {
-			p.Phase("waiting", "验证码登录失败（"+lerr.Error()+"），请检查后重试")
+			formErr = "验证码登录失败：" + lerr.Error()
+			p.Phase("waiting", "请检查验证码后重试")
 			continue
 		}
 		sess = s
@@ -251,51 +257,7 @@ func (vivoSMS) Login(ctx context.Context, p Progress) (Cred, error) {
 		return Cred{}, fmt.Errorf("vivo 短信登录成功但未返回有效主会话")
 	}
 
-	p.Phase("waiting", "正在读取 vivo 游戏小号列表…")
-	subs, serr := c.GetSubAccounts(ctx, sess.OpenID, sess.VivoToken)
-	if serr != nil {
-		return Cred{}, fmt.Errorf("拉取 vivo 小号列表失败：%w", serr)
-	}
-	if len(subs) == 0 {
-		return Cred{}, fmt.Errorf("该 vivo 账号下未找到光遇游戏小号，请先在手机游戏内进服创建一次角色")
-	}
-	chosen := subs[0]
-	if len(subs) > 1 {
-		picked, perr := vivoChooseSubAccount(ctx, p, subs)
-		if perr != nil {
-			return Cred{}, perr
-		}
-		chosen = picked
-	}
-	if chosen.FrozenFlag {
-		return Cred{}, fmt.Errorf("所选 vivo 小号（%s）已被冻结", chosen.Nickname)
-	}
-
-	p.Phase("waiting", "正在为所选小号换取登录票据…")
-	openToken, uerr := c.UseSubAccount(ctx, sess.OpenID, sess.VivoToken, chosen.SubOpenID)
-	if uerr != nil {
-		if chosen.OpenToken != "" {
-			openToken = chosen.OpenToken
-		} else {
-			return Cred{}, fmt.Errorf("换取 vivo 小号凭证失败：%w", uerr)
-		}
-	}
-
-	nick := strings.TrimSpace(chosen.Nickname)
-	if nick == "" {
-		nick = "vivo " + maskPhone(sentPhone)
-	}
-	return Cred{
-		UID:      chosen.SubOpenID,
-		Secret:   openToken,
-		Nickname: nick,
-		Method:   KindSMS,
-		Extra: map[string]string{
-			"masterOpenId": sess.OpenID,
-			"vivoToken":    sess.VivoToken,
-			"savedUser":    sentPhone,
-		},
-	}, nil
+	return vivoFinalizeSubs(ctx, p, c, sess, sentPhone, "", KindSMS)
 }
 
 // vivoRunVerifyLoop 处理新设备短信/邮箱验证交互循环：
@@ -363,37 +325,239 @@ func vivoRunVerifyLoop(ctx context.Context, p Progress, c *vivosdk.Client, ch vi
 	}
 }
 
-// vivoChooseSubAccount 弹窗让用户从多个 vivo 小号中选一个。
-func vivoChooseSubAccount(ctx context.Context, p Progress, subs []vivosdk.SubAccount) (vivosdk.SubAccount, error) {
+// FormatSubAccountName 将主号标识与子账号昵称组合为易辨识的展示名（如 "199****3859 · 默认账号"），
+// 防止不同主号下都叫「默认账号」导致分不清归属；最长保留 24 个字符。
+func FormatSubAccountName(masterLabel, subNick string) string {
+	m := strings.TrimSpace(masterLabel)
+	s := strings.TrimSpace(subNick)
+	var out string
+	switch {
+	case m != "" && s != "":
+		if strings.Contains(s, m) {
+			out = s
+		} else {
+			out = m + " · " + s
+		}
+	case s != "":
+		out = s
+	default:
+		out = m
+	}
+	runes := []rune(out)
+	if len(runes) > 24 {
+		return string(runes[:24])
+	}
+	return out
+}
+
+// vivoMasterLabel 提取 vivo 主账号展示名：优先使用游戏中心真实昵称，否则回退为脱敏手机号/账号名。
+func vivoMasterLabel(sess *vivosdk.Session, fallbackUser string) string {
+	if sess != nil {
+		if nick := strings.TrimSpace(sess.Nickname); nick != "" {
+			if looksLikePhone(nick) {
+				return maskPhone(nick)
+			}
+			return nick
+		}
+		if phone := strings.TrimSpace(sess.PhoneNum); phone != "" {
+			if looksLikePhone(phone) {
+				return maskPhone(phone)
+			}
+			return phone
+		}
+	}
+	u := strings.TrimSpace(fallbackUser)
+	if u == "" {
+		return ""
+	}
+	if looksLikePhone(u) {
+		return maskPhone(u)
+	}
+	return maskVivoTarget(u)
+}
+
+func looksLikePhone(s string) bool {
+	if len(s) != 11 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return s[0] == '1'
+}
+
+// parseMultiPickValues 解析多选弹窗返回的 JSON 数组选中值列表。
+func parseMultiPickValues(ans map[string]string) []string {
+	if raw := strings.TrimSpace(ans["values"]); raw != "" {
+		var list []string
+		if json.Unmarshal([]byte(raw), &list) == nil {
+			out := make([]string, 0, len(list))
+			for _, v := range list {
+				if s := strings.TrimSpace(v); s != "" {
+					out = append(out, s)
+				}
+			}
+			return out
+		}
+	}
+	if v := strings.TrimSpace(ans["value"]); v != "" {
+		return []string{v}
+	}
+	return nil
+}
+
+// vivoFinalizeSubs 统一收尾 vivo 账密/短信登录：拉取游戏中心昵称与小号列表，多小号时允许直接多选批量导入。
+func vivoFinalizeSubs(ctx context.Context, p Progress, c *vivosdk.Client, sess *vivosdk.Session, savedUser, savedPass string, method Kind) (Cred, error) {
+	if sess != nil {
+		if gameNick, err := c.GetGameUserNickname(ctx, sess.OpenID, sess.VivoToken); err == nil && strings.TrimSpace(gameNick) != "" {
+			sess.Nickname = strings.TrimSpace(gameNick)
+		}
+	}
+
+	p.Phase("waiting", "正在读取 vivo 游戏小号列表…")
+	subs, serr := c.GetSubAccounts(ctx, sess.OpenID, sess.VivoToken)
+	if serr != nil {
+		return Cred{}, fmt.Errorf("拉取 vivo 小号列表失败：%w", serr)
+	}
+	if len(subs) == 0 {
+		return Cred{}, fmt.Errorf("该 vivo 账号下未找到光遇游戏小号，请先在手机游戏内进服创建一次角色")
+	}
+
+	masterLabel := vivoMasterLabel(sess, savedUser)
+	selected := subs
+	if len(subs) > 1 {
+		picked, perr := vivoChooseSubAccounts(ctx, p, subs, masterLabel)
+		if perr != nil {
+			return Cred{}, perr
+		}
+		selected = picked
+	}
+
+	batch := make([]Cred, 0, len(selected))
+	var firstErr error
+	for idx, chosen := range selected {
+		if chosen.FrozenFlag {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("所选 vivo 小号（%s）已被冻结", chosen.Nickname)
+			}
+			continue
+		}
+		p.Phase("waiting", fmt.Sprintf("正在为所选小号换取登录票据（%d/%d）…", idx+1, len(selected)))
+		openToken, uerr := c.UseSubAccount(ctx, sess.OpenID, sess.VivoToken, chosen.SubOpenID)
+		if uerr != nil {
+			if chosen.OpenToken != "" {
+				openToken = chosen.OpenToken
+			} else {
+				if firstErr == nil {
+					firstErr = fmt.Errorf("换取 vivo 小号凭证失败：%w", uerr)
+				}
+				continue
+			}
+		}
+		subNick := strings.TrimSpace(chosen.Nickname)
+		if subNick == "" {
+			subNick = chosen.SubOpenID
+		}
+		displayNick := FormatSubAccountName(masterLabel, subNick)
+		if displayNick == "" {
+			displayNick = "vivo " + maskPhone(savedUser)
+		}
+		extra := map[string]string{
+			"masterOpenId": sess.OpenID,
+			"vivoToken":    sess.VivoToken,
+			"savedUser":    savedUser,
+			"masterLabel":  masterLabel,
+		}
+		if savedPass != "" {
+			extra["savedPass"] = savedPass
+		}
+		batch = append(batch, Cred{
+			UID:      chosen.SubOpenID,
+			Secret:   openToken,
+			Nickname: displayNick,
+			Method:   method,
+			Extra:    extra,
+		})
+	}
+	if len(batch) == 0 {
+		if firstErr != nil {
+			return Cred{}, firstErr
+		}
+		return Cred{}, fmt.Errorf("未能获取任何可用 vivo 小号凭证")
+	}
+	if len(batch) == 1 {
+		return batch[0], nil
+	}
+	out := batch[0]
+	out.Batch = batch
+	return out, nil
+}
+
+// vivoChooseSubAccounts 弹窗让用户从多个 vivo 小号中多选要添加的小号（默认勾选全部未冻结小号）。
+func vivoChooseSubAccounts(ctx context.Context, p Progress, subs []vivosdk.SubAccount, masterLabel string) ([]vivosdk.SubAccount, error) {
 	opts := make([]Option, 0, len(subs))
+	defaultSelected := make([]string, 0, len(subs))
 	byID := make(map[string]vivosdk.SubAccount, len(subs))
 	for _, s := range subs {
 		label := strings.TrimSpace(s.Nickname)
 		if label == "" {
 			label = s.SubOpenID
 		}
+		var hints []string
 		if s.IsLastLogin {
-			label += "（最近登录）"
+			hints = append(hints, "最近登录")
 		}
 		if s.FrozenFlag {
-			label += "（已冻结）"
+			hints = append(hints, "已冻结")
 		}
-		opts = append(opts, Option{Value: s.SubOpenID, Label: label})
+		opts = append(opts, Option{
+			Value:    s.SubOpenID,
+			Label:    label,
+			Hint:     strings.Join(hints, " · "),
+			Disabled: s.FrozenFlag,
+		})
+		if !s.FrozenFlag {
+			defaultSelected = append(defaultSelected, s.SubOpenID)
+		}
 		byID[s.SubOpenID] = s
 	}
-	pick, err := p.Ask(ctx, Slice{
-		Kind:    "choice",
-		Title:   "这个 vivo 账号下有多个游戏小号，选一个",
-		Options: opts,
-	})
-	if err != nil {
-		return vivosdk.SubAccount{}, err
+	title := "选择要添加的 vivo 小号（可多选）"
+	if masterLabel != "" {
+		title = fmt.Sprintf("选择要添加的小号（主号 %s）", masterLabel)
 	}
-	sub, ok := byID[pick["value"]]
-	if !ok {
-		return vivosdk.SubAccount{}, fmt.Errorf("没有选择 vivo 小号")
+	for {
+		pick, err := p.Ask(ctx, Slice{
+			Kind:    "multi_choice",
+			Title:   title,
+			Options: opts,
+			Extra: map[string]any{
+				"defaultSelected": defaultSelected,
+				"submitLabel":     "确认添加",
+			},
+		})
+		if err != nil {
+			return nil, err
+		}
+		ids := parseMultiPickValues(pick)
+		selected := make([]vivosdk.SubAccount, 0, len(ids))
+		seen := make(map[string]bool, len(ids))
+		for _, id := range ids {
+			if seen[id] {
+				continue
+			}
+			if sub, ok := byID[id]; ok && !sub.FrozenFlag {
+				seen[id] = true
+				selected = append(selected, sub)
+			}
+		}
+		if len(selected) == 0 {
+			p.Phase("waiting", "请至少勾选一个可用的 vivo 小号")
+			continue
+		}
+		return selected, nil
 	}
-	return sub, nil
 }
 
 // VivoClientFor 按主账号标识（手机号或 masterOpenID）构造绑定持久设备的 vivo 客户端。

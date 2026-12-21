@@ -45,65 +45,87 @@ func (m4399Password) Hint() string  { return "直连 4399 协议登录，保存�
 func (m4399Password) Available(context.Context) (bool, string) { return true, "" }
 
 func (m4399Password) Login(ctx context.Context, p Progress) (Cred, error) {
-	ans, err := p.Ask(ctx, Slice{
-		Kind:  "form",
-		Title: "4399 账号登录",
-		Fields: []Field{
-			{Name: "username", Label: "4399 账号 / 手机号", Type: "text", Placeholder: "用户名或绑定手机号", MaxLen: 64},
-			{Name: "password", Label: "密码", Type: "password", Placeholder: "4399 账号密码"},
-		},
-		Extra: map[string]any{
+	lastUser := ""
+	formErr := ""
+	attempt := 0
+
+	for {
+		extra := map[string]any{
 			"submitLabel": "登录",
-		},
-	})
-	if err != nil {
-		return Cred{}, err
-	}
-	username := strings.TrimSpace(ans["username"])
-	password := ans["password"]
-	if username == "" || password == "" {
-		return Cred{}, fmt.Errorf("账号与密码都不能为空")
-	}
-
-	p.Phase("waiting", "正在登录 4399 账号…")
-	c := m4399sdk.New()
-	dev := m4399SDKDevice()
-	sess, capCh, err := c.LoginByPassword(ctx, dev, username, password)
-
-	// 若触发图形验证码，向前端展示验证码图片并循环提交
-	for errors.Is(err, m4399sdk.ErrNeedCaptcha) && capCh != nil {
-		p.Phase("waiting", "请输入图形验证码…")
-		capAns, cerr := p.Ask(ctx, Slice{
-			Kind:  "form",
-			Title: "4399 图形验证码",
-			Image: capCh.ImageBase64,
-			Fields: []Field{
-				{Name: "captcha", Label: "图形验证码", Type: "code", Placeholder: "请输入图中的字符", MaxLen: 12},
-			},
-			Extra: map[string]any{
-				"submitLabel": "提交验证",
-			},
-		})
-		if cerr != nil {
-			return Cred{}, cerr
+			"attempt":     attempt,
 		}
-		code := strings.TrimSpace(capAns["captcha"])
-		if code == "" {
+		if formErr != "" {
+			extra["error"] = formErr
+		}
+		ans, err := p.Ask(ctx, Slice{
+			Kind:  "form",
+			Title: "4399 账号登录",
+			Fields: []Field{
+				{Name: "username", Label: "4399 账号 / 手机号", Type: "text", Placeholder: "用户名或绑定手机号", MaxLen: 64, Default: lastUser},
+				{Name: "password", Label: "密码", Type: "password", Placeholder: "4399 账号密码"},
+			},
+			Extra: extra,
+		})
+		if err != nil {
+			return Cred{}, err
+		}
+		attempt++
+		username := strings.TrimSpace(ans["username"])
+		password := ans["password"]
+		lastUser = username
+		formErr = ""
+		if username == "" || password == "" {
+			formErr = "账号与密码都不能为空"
 			continue
 		}
-		p.Phase("waiting", "正在校验图形验证码…")
-		sess, capCh, err = c.SubmitCaptcha(ctx, capCh, username, password, code)
+
+		p.Phase("waiting", "正在登录 4399 账号…")
+		c := m4399sdk.New()
+		dev := m4399SDKDevice()
+		sess, capCh, err := c.LoginByPassword(ctx, dev, username, password)
+
+		// 若触发图形验证码，向前端展示验证码图片并循环提交
+		for errors.Is(err, m4399sdk.ErrNeedCaptcha) && capCh != nil {
+			p.Phase("waiting", "请输入图形验证码…")
+			capAns, cerr := p.Ask(ctx, Slice{
+				Kind:  "form",
+				Title: "4399 图形验证码",
+				Image: capCh.ImageBase64,
+				Fields: []Field{
+					{Name: "captcha", Label: "图形验证码", Type: "code", Placeholder: "请输入图中的字符", MaxLen: 12},
+				},
+				Extra: map[string]any{
+					"submitLabel": "提交验证",
+				},
+			})
+			if cerr != nil {
+				return Cred{}, cerr
+			}
+			code := strings.TrimSpace(capAns["captcha"])
+			if code == "" {
+				continue
+			}
+			p.Phase("waiting", "正在校验图形验证码…")
+			sess, capCh, err = c.SubmitCaptcha(ctx, capCh, username, password, code)
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return Cred{}, ctx.Err()
+			}
+			formErr = err.Error()
+			p.Phase("waiting", "登录未通过，请检查账号或密码后重试")
+			continue
+		}
+		cred, cerr := m4399CredFrom(sess, KindPassword)
+		if cerr != nil {
+			formErr = cerr.Error()
+			p.Phase("waiting", "请重新尝试登录")
+			continue
+		}
+		cred.Extra["savedUser"] = username
+		cred.Extra["savedPass"] = password
+		return cred, nil
 	}
-	if err != nil {
-		return Cred{}, err
-	}
-	cred, cerr := m4399CredFrom(sess, KindPassword)
-	if cerr != nil {
-		return Cred{}, cerr
-	}
-	cred.Extra["savedUser"] = username
-	cred.Extra["savedPass"] = password
-	return cred, nil
 }
 
 // m4399SMS 4399 纯协议手机验证码登录（sendPhoneLoginCode.do → getPhoneLoginUsers.do → phoneLoginAndAuthorize.do）。
@@ -128,38 +150,51 @@ func (m4399SMS) Login(ctx context.Context, p Progress) (Cred, error) {
 
 	sent := false
 	sendNonce := 0
+	attempt := 0
 	sentPhone := ""
+	lastPhone := ""
+	formErr := ""
 	p.Phase("waiting", "请输入手机号后点击「发送验证码」")
 
 	for {
+		extra := map[string]any{
+			"canSendCode": true,
+			"codeSent":    sent,
+			"sendNonce":   sendNonce,
+			"attempt":     attempt,
+			"submitLabel": "验证码登录",
+		}
+		if formErr != "" {
+			extra["error"] = formErr
+		}
 		ans, aerr := p.Ask(ctx, Slice{
 			Kind:  "form",
 			Title: "4399 手机验证码登录",
 			Fields: []Field{
-				{Name: "phone", Label: "手机号", Type: "tel", Placeholder: "11 位绑定手机号", MaxLen: 11},
+				{Name: "phone", Label: "手机号", Type: "tel", Placeholder: "11 位绑定手机号", MaxLen: 11, Default: lastPhone},
 				{Name: "code", Label: "短信验证码", Type: "code", Placeholder: "先点右侧「发送验证码」，再输入收到的数字", MaxLen: 8},
 			},
-			Extra: map[string]any{
-				"canSendCode": true,
-				"codeSent":    sent,
-				"sendNonce":   sendNonce,
-				"submitLabel": "验证码登录",
-			},
+			Extra: extra,
 		})
 		if aerr != nil {
 			return Cred{}, aerr
 		}
 
+		attempt++
 		phone := strings.TrimSpace(ans["phone"])
+		if phone != "" {
+			lastPhone = phone
+		}
+		formErr = ""
 		if ans["_action"] == "send_code" {
 			if phone == "" {
-				p.Phase("waiting", "请先输入 11 位手机号再点击发送验证码")
+				formErr = "请先输入 11 位手机号再点击发送验证码"
 				continue
 			}
 			p.Phase("waiting", "正在发送 4399 登录验证码…")
 			capCh, serr := c.SendPhoneCode(ctx, flow, phone, "", "")
 			for errors.Is(serr, m4399sdk.ErrNeedCaptcha) && capCh != nil {
-				p.Phase("waiting", "发送短信需要输入图形验证码…")
+				p.Phase("waiting", "发送短信需要输入图形验证码（看不清可点击图片换一张）…")
 				capAns, cerr := p.Ask(ctx, Slice{
 					Kind:  "form",
 					Title: "4399 图形验证码（用于发送短信）",
@@ -168,21 +203,36 @@ func (m4399SMS) Login(ctx context.Context, p Progress) (Cred, error) {
 						{Name: "captcha", Label: "图形验证码", Type: "code", Placeholder: "请输入图中的 4 位字符", MaxLen: 12},
 					},
 					Extra: map[string]any{
-						"submitLabel": "验证并发送短信",
+						"submitLabel":       "验证并发送短信",
+						"canRefreshCaptcha": true,
 					},
 				})
 				if cerr != nil {
 					return Cred{}, cerr
 				}
+				if capAns["_action"] == "refresh_captcha" {
+					p.Phase("waiting", "正在刷新 4399 图形验证码…")
+					if refreshed, rerr := c.RefreshPhoneCaptcha(ctx, flow, capCh.CaptchaID); rerr == nil && refreshed != nil {
+						capCh = refreshed
+					} else if rerr != nil {
+						p.Phase("waiting", "刷新图形验证码失败："+rerr.Error())
+					}
+					continue
+				}
 				capCode := strings.TrimSpace(capAns["captcha"])
 				if capCode == "" {
+					p.Phase("waiting", "请输入图中显示的验证码")
 					continue
 				}
 				p.Phase("waiting", "正在校验图形码并发送短信…")
 				capCh, serr = c.SendPhoneCode(ctx, flow, phone, capCh.CaptchaID, capCode)
+				if errors.Is(serr, m4399sdk.ErrNeedCaptcha) && capCh != nil {
+					p.Phase("waiting", "图形验证码有误，已自动刷新，请重新输入")
+				}
 			}
 			if serr != nil {
-				p.Phase("waiting", "发送验证码失败："+serr.Error())
+				formErr = "发送验证码失败：" + serr.Error()
+				p.Phase("waiting", "发送未完成，请检查后重试")
 				continue
 			}
 			sentPhone = phone
@@ -194,11 +244,11 @@ func (m4399SMS) Login(ctx context.Context, p Progress) (Cred, error) {
 
 		code := strings.TrimSpace(ans["code"])
 		if phone == "" || code == "" {
-			p.Phase("waiting", "请填写手机号与收到的短信验证码")
+			formErr = "请填写手机号与收到的短信验证码"
 			continue
 		}
 		if !sent || phone != sentPhone {
-			p.Phase("waiting", "请先点击「发送验证码」获取该手机号对应的短信")
+			formErr = "请先点击「发送验证码」获取该手机号对应的短信"
 			continue
 		}
 
@@ -206,7 +256,8 @@ func (m4399SMS) Login(ctx context.Context, p Progress) (Cred, error) {
 		username := ""
 		users, uerr := c.GetPhoneUsers(ctx, flow, phone, code)
 		if uerr != nil {
-			p.Phase("waiting", "查询绑定账号失败（"+uerr.Error()+"），请检查验证码")
+			formErr = "查询绑定账号失败：" + uerr.Error()
+			p.Phase("waiting", "请检查验证码后重试")
 			continue
 		}
 		if len(users) > 1 {
@@ -236,7 +287,8 @@ func (m4399SMS) Login(ctx context.Context, p Progress) (Cred, error) {
 		p.Phase("waiting", "正在完成 4399 短信登录授权…")
 		sess, lerr := c.LoginByPhone(ctx, flow, phone, code, username)
 		if lerr != nil {
-			p.Phase("waiting", "短信登录失败（"+lerr.Error()+"），请检查验证码或重试")
+			formErr = "短信登录失败：" + lerr.Error()
+			p.Phase("waiting", "请检查验证码后重试")
 			continue
 		}
 		cred, cerr := m4399CredFrom(sess, KindSMS)

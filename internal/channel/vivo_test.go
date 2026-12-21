@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"skylogin/internal/vivosdk"
 )
 
 // 注入脚本：刷新指定小号时脚本里必须带 target；包名必须是光遇 vivo 包；
@@ -77,5 +79,49 @@ func TestDumpScripts(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, key+".js"), []byte(script), 0o600); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+func TestFormatSubAccountName(t *testing.T) {
+	cases := []struct {
+		master string
+		sub    string
+		want   string
+	}{
+		{"138****8000", "默认账号", "138****8000 · 默认账号"},
+		{"vivo玩家", "小号1", "vivo玩家 · 小号1"},
+		{"138****8000", "138****8000", "138****8000"},
+		{"", "默认账号", "默认账号"},
+		{"138****8000", "", "138****8000"},
+	}
+	for _, tc := range cases {
+		if got := FormatSubAccountName(tc.master, tc.sub); got != tc.want {
+			t.Fatalf("FormatSubAccountName(%q, %q) = %q, want %q", tc.master, tc.sub, got, tc.want)
+		}
+	}
+	// 超过 24 字符应安全截断
+	long := FormatSubAccountName("很长很长的主账号名称一二三四", "很长很长的子账号昵称五六七八九十")
+	if len([]rune(long)) > 24 {
+		t.Fatalf("超长组合名未截断至 24 字以内: len=%d (%q)", len([]rune(long)), long)
+	}
+}
+
+func TestParseMultiPickValues(t *testing.T) {
+	got := parseMultiPickValues(map[string]string{"values": `["sub1","sub2"]`})
+	if len(got) != 2 || got[0] != "sub1" || got[1] != "sub2" {
+		t.Fatalf("JSON 数组解析失败: %v", got)
+	}
+	got2 := parseMultiPickValues(map[string]string{"value": "subOnly"})
+	if len(got2) != 1 || got2[0] != "subOnly" {
+		t.Fatalf("单选兼容解析失败: %v", got2)
+	}
+}
+
+func TestVivoMasterLabel(t *testing.T) {
+	if got := vivoMasterLabel(&vivosdk.Session{Nickname: "vivo玩家A", PhoneNum: "13800138000"}, "13800138000"); got != "vivo玩家A" {
+		t.Fatalf("期望取真实昵称 vivo玩家A，实际=%q", got)
+	}
+	if got := vivoMasterLabel(&vivosdk.Session{PhoneNum: "13800138000"}, "13800138000"); got != "138****8000" {
+		t.Fatalf("期望降级脱敏手机号 138****8000，实际=%q", got)
 	}
 }

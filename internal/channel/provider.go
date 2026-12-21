@@ -47,6 +47,8 @@ type Cred struct {
 	Extra    map[string]string // refreshToken / accountId / serviceTicket 这类附带材料
 	Nickname string
 	Method   Kind
+	// Batch 用于一次登录多选多个小号时批量返回凭证（为空表示单账号登录）。
+	Batch []Cred
 }
 
 // Field 是 Ask 里的一个输入项。
@@ -56,20 +58,23 @@ type Field struct {
 	Type        string // text | password | tel | code
 	Placeholder string
 	MaxLen      int
+	Default     string // 可选：预填值（如滑块/图码后回填手机号，或账密重试回填账号）
 }
 
-// Option 是 Ask 里的一个选项（选账号、选服务器）。
+// Option 是 Ask 里的一个选项（选账号、选服务器、多选小号）。
 type Option struct {
-	Value string
-	Label string
+	Value    string
+	Label    string
+	Hint     string // 可选副标签（如「上次登录」「已冻结」）
+	Disabled bool   // 可选禁用态（如已冻结小号不可勾选）
 }
 
 // Slice 是一次"请用户输入"的请求。
 //
 // 有了它，短信登录、验证码与滑块风控不需要每种方式各写一套窗口：
-// 后端发一个 Slice，前端按 Kind 渲染表单、选项、图形验证码或滑块，结果回填给 Login。
+// 后端发一个 Slice，前端按 Kind 渲染表单、选项、多选小号、图形验证码或滑块，结果回填给 Login。
 type Slice struct {
-	Kind    string         // form | choice | confirm | captcha_slider
+	Kind    string         // form | choice | multi_choice | confirm | captcha_slider
 	Title   string
 	Fields  []Field
 	Options []Option

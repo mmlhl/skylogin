@@ -215,9 +215,17 @@ func addVivoSubAccount(src Account, subID, nickname string) (map[string]any, err
 		return nil, err
 	}
 
-	name := strings.TrimSpace(nickname)
+	subNick := strings.TrimSpace(nickname)
+	if subNick == "" {
+		subNick = "vivo " + tailOf(subID, 6)
+	}
+	masterLabel := strings.TrimSpace(src.Username)
+	if masterLabel == "" {
+		masterLabel = maskVivoOrPhone(src.SavedUser, "")
+	}
+	name := channel.FormatSubAccountName(masterLabel, subNick)
 	if name == "" {
-		name = "vivo " + tailOf(subID, 6)
+		name = subNick
 	}
 	a50dev, _ := ensureA50DeviceID()
 	acc := Account{
@@ -283,12 +291,16 @@ func addUCSubAccount(src Account, subID, nickname string) (map[string]any, error
 		return nil, err
 	}
 
-	name := strings.TrimSpace(nickname)
-	if name == "" {
-		name = strings.TrimSpace(sess.Account.Remark)
+	subNick := strings.TrimSpace(nickname)
+	if subNick == "" {
+		subNick = strings.TrimSpace(sess.Account.Remark)
 	}
+	if subNick == "" {
+		subNick = subID
+	}
+	name := channel.FormatSubAccountName(maskVivoOrPhone(mobile, src.Username), subNick)
 	if name == "" {
-		name = subID
+		name = subNick
 	}
 	a50dev, _ := ensureA50DeviceID()
 	acc := Account{

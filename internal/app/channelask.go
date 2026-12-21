@@ -7,8 +7,9 @@ package app
 // 这里用一个带 channel 的会话把两边接起来，Method 那边看到的就是一个同步阻塞的 Ask。
 
 import (
-	"encoding/base64"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"sync"
 
@@ -44,7 +45,10 @@ func (s *askSession) Ask(ctx context.Context, sl channel.Slice) (map[string]stri
 	case ans := <-ch:
 		return ans, nil
 	case <-ctx.Done():
-		// 超时或用户取消：一定要走这条，否则 goroutine 永远挂着
+		// 区分用户主动取消与真实超时，避免关闭对话框后被上层误记为失败。
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return nil, context.Canceled
+		}
 		return nil, fmt.Errorf("等待输入超时")
 	}
 }
@@ -76,17 +80,28 @@ func (s *askSession) Pending() map[string]any {
 
 	fields := make([]map[string]any, 0, len(sl.Fields))
 	for _, f := range sl.Fields {
-		fields = append(fields, map[string]any{
+		item := map[string]any{
 			"name":        f.Name,
 			"label":       f.Label,
 			"type":        f.Type,
 			"placeholder": f.Placeholder,
 			"maxLen":      f.MaxLen,
-		})
+		}
+		if f.Default != "" {
+			item["default"] = f.Default
+		}
+		fields = append(fields, item)
 	}
 	opts := make([]map[string]any, 0, len(sl.Options))
 	for _, o := range sl.Options {
-		opts = append(opts, map[string]any{"value": o.Value, "label": o.Label})
+		item := map[string]any{"value": o.Value, "label": o.Label}
+		if o.Hint != "" {
+			item["hint"] = o.Hint
+		}
+		if o.Disabled {
+			item["disabled"] = true
+		}
+		opts = append(opts, item)
 	}
 	out := map[string]any{
 		"kind":    sl.Kind,
