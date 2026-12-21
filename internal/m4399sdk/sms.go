@@ -9,7 +9,9 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"strconv"
 	"strings"
+	"time"
 
 	"skylogin/internal/netdns"
 )
@@ -108,7 +110,7 @@ func (c *Client) SendPhoneCode(ctx context.Context, flow *SMSFlow, phone, captch
 		if capID == "" {
 			return nil, errors.New("4399 短信发送触发图形验证码，但未返回 captchaId")
 		}
-		imgBase64, err := c.fetchPhoneCaptchaImage(ctx, cl, flow.LoginURL, capID)
+		imgBase64, err := c.fetchPhoneCaptchaImage(ctx, cl, flow.LoginURL, capID, false)
 		if err != nil {
 			return nil, err
 		}
@@ -123,17 +125,61 @@ func (c *Client) SendPhoneCode(ctx context.Context, flow *SMSFlow, phone, captch
 		if txt == "" {
 			return nil, errors.New("发送 4399 短信验证码失败：服务端返回空响应")
 		}
+		// 4399 官方 oauthValidation.js：输错图形验证码时服务端返回“验证码错误”，
+		// 原 captchaId 仍有效，需附带防缓存参数刷新图片后重新提交。
+		if strings.Contains(txt, "验证码错误") && strings.TrimSpace(captchaID) != "" {
+			capID := strings.TrimSpace(captchaID)
+			imgBase64, err := c.fetchPhoneCaptchaImage(ctx, cl, flow.LoginURL, capID, true)
+			if err == nil {
+				return &CaptchaChallenge{
+					CaptchaID:   capID,
+					ImageBase64: imgBase64,
+					LoginURL:    flow.LoginURL,
+					Fields:      cloneStringMap(flow.Fields),
+					jar:         flow.jar,
+				}, ErrNeedCaptcha
+			}
+		}
 		return nil, fmt.Errorf("发送 4399 短信验证码失败: %s", txt)
 	}
 }
 
-func (c *Client) fetchPhoneCaptchaImage(ctx context.Context, cl *http.Client, referer, captchaID string) (string, error) {
-	imgURL := c.ptLoginBase() + "/ptlogin/captcha.do?captchaId=" + url.QueryEscape(captchaID)
+// RefreshPhoneCaptcha 刷新指定 captchaId 对应的 4399 短信发送图形验证码（点击“换一张”用）。
+func (c *Client) RefreshPhoneCaptcha(ctx context.Context, flow *SMSFlow, captchaID string) (*CaptchaChallenge, error) {
+	if flow == nil || flow.jar == nil {
+		return nil, errors.New("短信登录会话无效")
+	}
+	capID := strings.TrimSpace(captchaID)
+	if capID == "" {
+		return nil, errors.New("图形验证码标识为空")
+	}
+	cl := c.httpClient(defaultTimeout, flow.jar, true)
+	imgBase64, err := c.fetchPhoneCaptchaImage(ctx, cl, flow.LoginURL, capID, true)
+	if err != nil {
+		return nil, err
+	}
+	return &CaptchaChallenge{
+		CaptchaID:   capID,
+		ImageBase64: imgBase64,
+		LoginURL:    flow.LoginURL,
+		Fields:      cloneStringMap(flow.Fields),
+		jar:         flow.jar,
+	}, nil
+}
+
+func (c *Client) fetchPhoneCaptchaImage(ctx context.Context, cl *http.Client, referer, captchaID string, bustCache bool) (string, error) {
+	q := url.Values{}
+	q.Set("captchaId", captchaID)
+	if bustCache {
+		q.Set("xx", strconv.FormatInt(time.Now().UnixMilli(), 10))
+	}
+	imgURL := c.ptLoginBase() + "/ptlogin/captcha.do?" + q.Encode()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, imgURL, nil)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("User-Agent", browserUserAgent)
+	req.Header.Set("Accept", "image/avif,image/webp,image/apng,image/*,*/*;q=0.8")
 	if referer != "" {
 		req.Header.Set("Referer", referer)
 	}
@@ -157,7 +203,10 @@ func (c *Client) fetchPhoneCaptchaImage(ctx context.Context, cl *http.Client, re
 		return "", errors.New("4399 图形验证码内容为空")
 	}
 
-	mimeType := detectImageMIME(resp.Header.Get("Content-Type"), imgBytes, "image/png")
+	mimeType := detectImageMIME(resp.Header.Get("Content-Type"), imgBytes, "")
+	if mimeType == "" {
+		return "", fmt.Errorf("4399 图形验证码返回的不是有效图片（HTTP %d，Content-Type=%q）", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
 	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(imgBytes), nil
 }
 

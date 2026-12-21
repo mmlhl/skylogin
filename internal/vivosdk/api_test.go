@@ -473,3 +473,39 @@ func TestCaptchaNestedSDKParamsStringAndEmailVerify(t *testing.T) {
 		t.Fatalf("期望返回含 30500 的错误，实际为: %v", err)
 	}
 }
+
+func TestGetGameUserNickname(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/user/info/query.do" {
+			t.Fatalf("意外路径: %s", r.URL.Path)
+		}
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		if r.Form.Get("openid") != "fake_openid" || r.Form.Get("vivotoken") != "fake_vt" {
+			t.Fatalf("参数不符: %v", r.Form)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"code": 0,
+			"msg":  "operate success",
+			"data": map[string]any{
+				"vipInfo": map[string]any{
+					"userId":   "fake_openid",
+					"nickname": "游戏中心测试昵称",
+				},
+			},
+		})
+	}))
+	defer srv.Close()
+
+	c := newTestClient(t, srv.URL, srv.URL)
+	c.GameVIPURL = srv.URL
+	nick, err := c.GetGameUserNickname(context.Background(), "fake_openid", "fake_vt")
+	if err != nil {
+		t.Fatalf("GetGameUserNickname 失败: %v", err)
+	}
+	if nick != "游戏中心测试昵称" {
+		t.Fatalf("昵称不符: got=%q", nick)
+	}
+}

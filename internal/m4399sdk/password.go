@@ -157,7 +157,10 @@ func (c *Client) submitPasswordForm(
 			return nil, nil, fmt.Errorf("4399 图形验证码内容为空（HTTP %d）", imgResp.StatusCode)
 		}
 
-		mimeType := detectImageMIME(imgResp.Header.Get("Content-Type"), imgBytes, "image/png")
+		mimeType := detectImageMIME(imgResp.Header.Get("Content-Type"), imgBytes, "")
+		if mimeType == "" {
+			return nil, nil, fmt.Errorf("4399 图形验证码返回的不是有效图片（HTTP %d，Content-Type=%q）", imgResp.StatusCode, imgResp.Header.Get("Content-Type"))
+		}
 		dataURI := "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(imgBytes)
 
 		updatedFields := cloneStringMap(fields)

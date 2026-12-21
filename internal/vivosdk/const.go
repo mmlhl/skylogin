@@ -9,6 +9,8 @@ const (
 	JointAccountDomain = "https://joint-account.vivo.com.cn"
 	// JointDomain 是 vivo 联运短信登录接口域名。
 	JointDomain = "https://joint.vivo.com.cn"
+	// GameVIPDomain 是 vivo 游戏中心用户资料接口域名（获取真实游戏中心昵称）。
+	GameVIPDomain = "https://gamevip.vivo.com.cn"
 
 	// PkgName 是光·遇 vivo 渠道包的包名。
 	PkgName = "com.netease.sky.vivo"

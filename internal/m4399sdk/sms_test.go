@@ -214,3 +214,65 @@ func TestSendPhoneCodeCaptchaAndMultiUserLogin(t *testing.T) {
 		t.Fatalf("多账号登录 Session 不符预期: %+v", sess)
 	}
 }
+
+func TestSendPhoneCodeCaptchaWrongRefreshesAndRejectsNonImage(t *testing.T) {
+	var srv *httptest.Server
+	captchaHits := 0
+	returnHTML := false
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/openapiv2/oauth.html":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"code":"607","result":{"login_url":"%s/oauth2/authorize.do?client_id=cid"}}`, srv.URL)))
+		case "/oauth2/authorize.do":
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write([]byte(`<form id="authorizeForm"><input type="hidden" name="client_id" value="cid"/></form>`))
+		case "/oauth2/sendPhoneLoginCode.do":
+			q := r.URL.Query()
+			if q.Get("captcha") == "WRONG" {
+				_, _ = w.Write([]byte("验证码错误"))
+				return
+			}
+			_, _ = w.Write([]byte("2,cap999"))
+		case "/ptlogin/captcha.do":
+			captchaHits++
+			if returnHTML {
+				w.Header().Set("Content-Type", "text/html")
+				_, _ = w.Write([]byte("<html>blocked</html>"))
+				return
+			}
+			w.Header().Set("Content-Type", "image/png")
+			_, _ = w.Write(testPNGHeader)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c := newTestClientForServer(srv)
+	flow, err := c.StartSMSFlow(context.Background(), Device{DeviceIdentifier: "pc-test", Udid: "udid-sms-03"})
+	if err != nil {
+		t.Fatalf("StartSMSFlow 失败: %v", err)
+	}
+
+	// 输错图码返回“验证码错误”时自动刷新并返回 ErrNeedCaptcha
+	capCh, err := c.SendPhoneCode(context.Background(), flow, "13800138000", "cap999", "WRONG")
+	if !errors.Is(err, ErrNeedCaptcha) || capCh == nil || capCh.CaptchaID != "cap999" {
+		t.Fatalf("输错图码期望自动刷新并返回 ErrNeedCaptcha，实际 capCh=%+v err=%v", capCh, err)
+	}
+
+	// 主动刷新换一张
+	refreshed, err := c.RefreshPhoneCaptcha(context.Background(), flow, "cap999")
+	if err != nil || refreshed == nil || !strings.HasPrefix(refreshed.ImageBase64, "data:image/png;base64,") {
+		t.Fatalf("RefreshPhoneCaptcha 失败: cap=%+v err=%v", refreshed, err)
+	}
+	if captchaHits < 2 {
+		t.Fatalf("期望至少拉取 2 次图码，实际 %d", captchaHits)
+	}
+
+	// 服务端返回非图片内容时必须报错，不能伪造坏 data URL
+	returnHTML = true
+	if _, err := c.RefreshPhoneCaptcha(context.Background(), flow, "cap999"); err == nil || !strings.Contains(err.Error(), "不是有效图片") {
+		t.Fatalf("非图片响应必须报错，实际 err=%v", err)
+	}
+}

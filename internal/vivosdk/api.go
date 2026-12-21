@@ -3,6 +3,7 @@ package vivosdk
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,6 +88,7 @@ type Client struct {
 	BaseURL     string
 	JointURL    string
 	JointWebURL string
+	GameVIPURL  string
 	Device      Device
 	HTTPClient  *http.Client
 }
@@ -111,8 +113,32 @@ func New(dev Device) *Client {
 		BaseURL:     UsrsysDomain,
 		JointURL:    JointAccountDomain,
 		JointWebURL: JointDomain,
+		GameVIPURL:  GameVIPDomain,
 		Device:      dev,
-		HTTPClient:  netdns.NewClient(20 * time.Second),
+		HTTPClient:  newVivoHTTPClient(),
+	}
+}
+
+// newVivoHTTPClient 构造专用于 vivo 认证接口的 HTTP/1.1 短连接客户端：
+//   - 禁用 Keep-Alive 复用：避免用户完成滑块/输入验证码耗时十余秒后复用网关已静默断开的半开连接，
+//     引发 "net/http: timeout awaiting response headers"；
+//   - 新建纯净 Transport 并显式限定 ALPN 为 http/1.1（绝不克隆已启用 h2 的 DefaultTransport，
+//     否则 TLSClientConfig.NextProtos 仍会向 usrsys.vivo.com.cn 声明 h2 导致服务端回 HTTP/2 帧而报错）；
+//   - 放宽响应头超时至 20s，兼顾短信网关偶发慢响应，同时保留 netdns 的 DNS 兜底。
+func newVivoHTTPClient() *http.Client {
+	tr := &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DisableKeepAlives:     true,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          map[string]func(string, *tls.Conn) http.RoundTripper{},
+		TLSClientConfig:       &tls.Config{NextProtos: []string{"http/1.1"}},
+		TLSHandshakeTimeout:   10 * time.Second,
+		ResponseHeaderTimeout: 20 * time.Second,
+		ExpectContinueTimeout: 2 * time.Second,
+	}
+	return &http.Client{
+		Timeout:   25 * time.Second,
+		Transport: netdns.Wrap(tr),
 	}
 }
 
@@ -314,6 +340,37 @@ func (c *Client) UseSubAccount(ctx context.Context, openID, vivoToken, subOpenID
 	return resp.OpenToken, nil
 }
 
+// GetGameUserNickname 查询 vivo 游戏中心真实主号昵称（POST gamevip.vivo.com.cn/api/user/info/query.do）。
+// 该接口返回 data.vipInfo.nickname（与网页登录 /h5/union/get 的主号昵称一致），
+// 区别于 usrsys 登录接口返回的内部 vid_xxx 或默认 vivo+随机数字。
+func (c *Client) GetGameUserNickname(ctx context.Context, openID, vivoToken string) (string, error) {
+	if openID == "" || vivoToken == "" {
+		return "", errors.New("openid 或 vivotoken 不能为空")
+	}
+	base := c.GameVIPURL
+	if base == "" {
+		base = GameVIPDomain
+	}
+	params := c.commonParams()
+	params["pkgName"] = PkgName
+	params["openid"] = openID
+	params["vivotoken"] = vivoToken
+	params["authtoken"] = vivoToken
+	params["token"] = vivoToken
+
+	var resp gameVIPUserInfoResponse
+	if err := c.postForm(ctx, base, "/api/user/info/query.do", params, &resp); err != nil {
+		return "", err
+	}
+	if resp.Code.String() != "0" && resp.Code.String() != "200" {
+		return "", formatAPIError("查询 vivo 游戏中心昵称失败", resp.Code.String(), resp.Msg)
+	}
+	if resp.Data == nil || resp.Data.VIPInfo == nil {
+		return "", nil
+	}
+	return strings.TrimSpace(resp.Data.VIPInfo.Nickname), nil
+}
+
 // commonParams 构造每个请求必带的公共设备与客户端参数。
 func (c *Client) commonParams() map[string]string {
 	return map[string]string{
@@ -353,35 +410,68 @@ func (c *Client) postForm(ctx context.Context, baseURL, path string, params map[
 	for k, v := range params {
 		form.Set(k, v)
 	}
+	encoded := form.Encode()
 
 	endpoint := strings.TrimRight(baseURL, "/") + path
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(form.Encode()))
-	if err != nil {
-		return fmt.Errorf("构造请求 %s 失败: %w", path, err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
 	httpClient := c.HTTPClient
 	if httpClient == nil {
-		httpClient = netdns.NewClient(20 * time.Second)
+		httpClient = newVivoHTTPClient()
 	}
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return fmt.Errorf("请求 %s 失败: %w", path, err)
-	}
-	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
-	if err != nil {
-		return fmt.Errorf("读取 %s 响应失败: %w", path, err)
+	// 非短信下发类接口遇到偶发网络抖动/超时时，重置 DNS 缓存后重连重试一次；
+	// 短信下发接口严禁自动重发，避免重复发送验证码。
+	maxAttempts := 1
+	if path != "/login/verCodeLogin" && path != "/login/union/identity/getcode" {
+		maxAttempts = 2
 	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("请求 %s 返回异常 HTTP 状态码 %d", path, resp.StatusCode)
+
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, strings.NewReader(encoded))
+		if err != nil {
+			return fmt.Errorf("构造请求 %s 失败: %w", path, err)
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		req.Header.Set("Accept", "application/json")
+		req.Header.Set("User-Agent", c.userAgent())
+
+		resp, err := httpClient.Do(req)
+		if err != nil {
+			netdns.RecoverOnError(err)
+			lastErr = fmt.Errorf("请求 %s 失败: %w", path, err)
+			if attempt+1 < maxAttempts && ctx.Err() == nil {
+				continue
+			}
+			return lastErr
+		}
+
+		body, err := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+		resp.Body.Close()
+		if err != nil {
+			netdns.RecoverOnError(err)
+			lastErr = fmt.Errorf("读取 %s 响应失败: %w", path, err)
+			if attempt+1 < maxAttempts && ctx.Err() == nil {
+				continue
+			}
+			return lastErr
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("请求 %s 返回异常 HTTP 状态码 %d", path, resp.StatusCode)
+		}
+		if err := json.Unmarshal(body, dst); err != nil {
+			return fmt.Errorf("解析 %s 响应 JSON 失败: %w", path, err)
+		}
+		return nil
 	}
-	if err := json.Unmarshal(body, dst); err != nil {
-		return fmt.Errorf("解析 %s 响应 JSON 失败: %w", path, err)
+	return lastErr
+}
+
+func (c *Client) userAgent() string {
+	model := c.Device.Model
+	if model == "" {
+		model = "V2241A"
 	}
-	return nil
+	return fmt.Sprintf("Dalvik/2.1.0 (Linux; U; Android 13; %s Build/TP1A.220624.014)", model)
 }
 
 // parsePicURL 解析风控响应中的 picUrl JSON 字符串，提取 sdkUrl 与 sdkParams。
@@ -492,6 +582,17 @@ type useSubAccountResponse struct {
 	Stat      flexString `json:"stat"`
 	Msg       string     `json:"msg"`
 	OpenToken string     `json:"opentoken"`
+}
+
+type gameVIPUserInfoResponse struct {
+	Code flexString `json:"code"`
+	Msg  string     `json:"msg"`
+	Data *struct {
+		VIPInfo *struct {
+			UserID   string `json:"userId"`
+			Nickname string `json:"nickname"`
+		} `json:"vipInfo"`
+	} `json:"data"`
 }
 
 // flexString 兼容服务端返回 JSON 字符串、数字或 null 的字段。
