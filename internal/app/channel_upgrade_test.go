@@ -9,6 +9,7 @@ import (
 	"skylogin/internal/channel"
 	"skylogin/internal/device"
 	"skylogin/internal/m4399sdk"
+	"skylogin/internal/netsec"
 	"skylogin/internal/vivosdk"
 )
 
@@ -264,5 +265,99 @@ func TestM4399AutoReloginAndSubAccountFlow(t *testing.T) {
 	after, _ := findAccount(list, "90001")
 	if after.GameAuthSign != "new-state-4399" || after.AccessToken != "new-atk-4399" || after.RefreshToken != "new-rt-4399" {
 		t.Fatalf("4399 relogin did not persist new tokens: %+v", after)
+	}
+}
+
+type staticTicketSource string
+
+func (s staticTicketSource) Login(map[string]string) (string, map[string]any, error) {
+	return string(s), nil, nil
+}
+
+// TestVivoMintTicketDoesNotTriggerNetEaseAutoRelogin 验证带保存密码的 vivo 协议号在签票失败时：
+// 1. 绝不会误触发官服 autoRelogin（也不能误消掉冷却次数）；
+// 2. mintNonNetEaseTicket 在 buildPayload 报非网络错时走协议续期而不是旧版 Cookie 窗。
+func TestVivoMintTicketDoesNotTriggerNetEaseAutoRelogin(t *testing.T) {
+	root := t.TempDir()
+	dataDirFn = func() string { return root }
+	defer func() { dataDirFn = defaultDataDir }()
+	resetVivoMasterCache("")
+	defer resetVivoMasterCache("")
+
+	oldBuild := buildPayloadFn
+	oldTicket := newTicketSource
+	oldEx := vivoExchangeFn
+	oldUse := vivoUseSubAccountFn
+	defer func() {
+		buildPayloadFn = oldBuild
+		newTicketSource = oldTicket
+		vivoExchangeFn = oldEx
+		vivoUseSubAccountFn = oldUse
+	}()
+
+	acc := Account{
+		Name:         "测试vivo/默认账号",
+		Username:     "138****8000",
+		Channel:      channel.KeyVivo,
+		UserID:       "vivo-sub-9",
+		PlayerID:     "vivo-sub-9",
+		MasterOpenID: "master-vivo-9",
+		GameAuthSign: "old-open-token",
+		CredState:    "ok",
+	}
+	if err := saveAccount(acc); err != nil {
+		t.Fatalf("saveAccount: %v", err)
+	}
+	if err := saveAccountPassword("vivo-sub-9", "13800138000", "pwd123"); err != nil {
+		t.Fatalf("saveAccountPassword: %v", err)
+	}
+	if err := saveVivoMasterToken("vivo-sub-9", "master-vivo-9", "vt-valid-9"); err != nil {
+		t.Fatalf("saveVivoMasterToken: %v", err)
+	}
+	list, _ := loadAccounts()
+	loaded, _ := findAccount(list, "vivo-sub-9")
+	resetReloginThrottle(accountKey(loaded))
+	defer resetReloginThrottle(accountKey(loaded))
+
+	buildCalls := 0
+	buildPayloadFn = func(a Account, dev *device.ClientProfile) (*netsec.LoginPayload, map[string]any, error) {
+		buildCalls++
+		return nil, nil, errors.New("模拟非网络鉴权失败")
+	}
+
+	if _, _, err := mintTicket(loaded, &device.ClientProfile{}); err == nil {
+		t.Fatal("预期 mintTicket 返回错误")
+	}
+	if buildCalls != 1 {
+		t.Fatalf("vivo 账号签票失败不应触发官服 autoRelogin 导致二次重试，buildCalls=%d", buildCalls)
+	}
+	// 如果之前误进了 autoRelogin 分支，allowRelogin 会消耗冷却窗口导致这里返回 false
+	if !allowRelogin(accountKey(loaded)) {
+		t.Fatal("vivo 账号签票失败误消耗了官服 autoRelogin 冷却窗口")
+	}
+
+	// 验证 mintNonNetEaseTicket 会走协议续期（vivoExchangeFn + vivoUseSubAccountFn）拿到新 openToken 后重试成功
+	subRefreshed := false
+	vivoExchangeFn = func(_ context.Context, _, masterOpenID, _ string) (*vivosdk.Session, error) {
+		return &vivosdk.Session{OpenID: masterOpenID, VivoToken: "vt-fresh-9"}, nil
+	}
+	vivoUseSubAccountFn = func(_ context.Context, _, _, _, subOpenID string) (string, error) {
+		subRefreshed = true
+		return "fresh-open-token", nil
+	}
+	buildPayloadFn = func(a Account, dev *device.ClientProfile) (*netsec.LoginPayload, map[string]any, error) {
+		if a.GameAuthSign != "fresh-open-token" {
+			return nil, nil, errors.New("openToken 已过期")
+		}
+		return &netsec.LoginPayload{Body: map[string]string{"ok": "1"}}, nil, nil
+	}
+	newTicketSource = func() ticketSource { return staticTicketSource("AAAA-VIVO-OK") }
+
+	tkt, _, err := mintNonNetEaseTicket(loaded, &device.ClientProfile{})
+	if err != nil || tkt != "AAAA-VIVO-OK" {
+		t.Fatalf("预期 mintNonNetEaseTicket 通过 vivo 协议续期后签票成功，实际 tkt=%q err=%v", tkt, err)
+	}
+	if !subRefreshed {
+		t.Fatal("预期调用纯协议 vivoUseSubAccountFn 续期，而非旧版 WebView2 Cookie 窗")
 	}
 }

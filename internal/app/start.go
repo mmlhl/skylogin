@@ -154,13 +154,11 @@ func launchAccount(acc Account) (msg string, err error) {
 				logf("vivo账号 %s：网络不可达，暂时无法验证凭证（%v）", displayName(acc), perr)
 				return "", perr
 			}
-			var rerr error
-			if isVivoProtocolAccount(acc) {
-				rerr = ensureVivoProtocolCredential(&acc, true)
-			} else {
-				rerr = refreshVivoCredential(&acc)
-			}
-			if rerr != nil {
+			if rerr := refreshVivoAnyCredential(&acc); rerr != nil {
+				if channel.IsNetwork(rerr) {
+					logf("vivo账号 %s：续期时网络不可达，凭证状态保持不变（%v）", displayName(acc), rerr)
+					return "", rerr
+				}
 				expireChannelCredential(&acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", "请重新登录该账号")
 				return "", rerr
 			}
@@ -195,6 +193,9 @@ func launchAccount(acc Account) (msg string, err error) {
 		t, ch, terr := mintTicket(acc, dev)
 		if terr != nil {
 			logf("现签票据失败（已重试）: %v", terr)
+			if credUnverified(terr) || channel.IsNetwork(terr) {
+				return "", fmt.Errorf("网易账号「%s」当前无法连接登录服务器（%v），凭证未失效，请检查网络后重试", displayName(acc), terr)
+			}
 			setAuthHint("netease_expired", "网易账号凭证已过期",
 				fmt.Sprintf("「%s」的登录凭证已过期，请在账号菜单里刷新凭证", displayName(acc)),
 				displayName(acc), acc.UserID)
@@ -284,6 +285,14 @@ func resolveSkyPath() string {
 // canUseNetEase 判断当前账号能不能直接现签票据。
 func canUseNetEase(a Account) bool {
 	return a.Channel == "netease" && a.MpayToken != "" && a.UserID != ""
+}
+
+// refreshVivoAnyCredential 统一刷新 vivo 凭证：纯协议账号走协议续期，旧版网页账号走隐藏 Cookie 窗。
+func refreshVivoAnyCredential(acc *Account) error {
+	if isVivoProtocolAccount(*acc) {
+		return ensureVivoProtocolCredential(acc, true)
+	}
+	return refreshVivoCredential(acc)
 }
 
 // refreshVivoCredential 用 vivo 的 Cookie 会话静默换一张新 openToken。
@@ -1037,7 +1046,7 @@ func mintNonNetEaseTicket(acc Account, dev *device.ClientProfile) (string, strin
 	}
 	p, _, perr := buildPayloadFn(acc, dev)
 	if perr != nil && acc.Channel == channel.KeyVivo && !channel.IsNetwork(perr) {
-		if rerr := refreshVivoCredential(&acc); rerr != nil {
+		if rerr := refreshVivoAnyCredential(&acc); rerr != nil {
 			return "", "", rerr
 		}
 		p, _, perr = buildPayloadFn(acc, dev)
@@ -1272,10 +1281,11 @@ func mintTicket(acc Account, dev *device.ClientProfile) (string, string, error) 
 		return t, ch, nil
 	}
 	// 没问到服务端（DNS / 超时）：重登同样过不去，只会白顶掉正在跑的客户端。
-	if credUnverified(err) {
+	if credUnverified(err) || channel.IsNetwork(err) {
 		return "", "", err
 	}
-	if !hasSavedPassword(acc) {
+	// autoRelogin 是官服无头登录；渠道服（vivo/九游/4399 等）保存的密码不是网易官服密码。
+	if !canUseNetEase(acc) || !hasSavedPassword(acc) {
 		return "", "", err
 	}
 	// 同一个号在冷却窗口内只重登一次：网络故障被误判成过期时，

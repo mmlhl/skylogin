@@ -295,18 +295,19 @@ func handleTicket(h *fever.Host, req fever.TicketRequest) bool {
 			if err != nil {
 				// 网络不通时不要往下走恢复链：那些链路（重开登录窗、换票）
 				// 一样过不去，还会把账号误标成"已过期"。
-				if channel.IsNetwork(err) {
+				if channel.IsNetwork(err) || credUnverified(err) {
 					logf("现签票据失败（%s）: 网络不可达，凭证状态保持不变（%v）", displayName(*slot.acc), err)
 					return
 				}
 				switch slot.acc.Channel {
 				case channel.KeyVivo:
 					// vivo 的 openToken 是短命票，uni_sauth 到取票这一步才会拒。
-					// 用 Cookie 会话静默换一张新票后立刻重签；Cookie 也失效才
-					// 需要重新登录。
-					if rerr := refreshVivoCredential(slot.acc); rerr != nil {
+					// 纯协议账号走协议续期，旧版网页账号走 Cookie 会话静默换票。
+					if rerr := refreshVivoAnyCredential(slot.acc); rerr != nil {
 						err = rerr
-						expireChannelCredential(slot.acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", "请重新登录该账号")
+						if !channel.IsNetwork(rerr) {
+							expireChannelCredential(slot.acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", "请重新登录该账号")
+						}
 					} else {
 						t, ch, err = mintTicket(*slot.acc, slot.dev)
 					}
@@ -316,7 +317,9 @@ func handleTicket(h *fever.Host, req fever.TicketRequest) bool {
 					// 兜底）再重签；链路全断才需要重新登录。
 					if rerr := ensureM4399Credential(slot.acc); rerr != nil {
 						err = rerr
-						expireChannelCredential(slot.acc, "4399登录已失效", "m4399_expired", "4399登录已过期", "请重新登录该账号")
+						if !channel.IsNetwork(rerr) {
+							expireChannelCredential(slot.acc, "4399登录已失效", "m4399_expired", "4399登录已过期", "请重新登录该账号")
+						}
 					} else {
 						t, ch, err = mintTicket(*slot.acc, slot.dev)
 					}
