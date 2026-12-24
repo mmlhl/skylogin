@@ -146,7 +146,7 @@ type Hooks struct {
 	// HostPool 返回寄宿池状态：哪些账号能当宿主、槽里记着谁。
 	HostPool     func() any
 	Settings     func() map[string]any
-	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error
+	SaveSettings func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error
 	// SaveMpayDebug 保存官方登录窗的调试参数（用哪份 DLL / 哪个 game id / 是否跳过清理）。
 	SaveMpayDebug func(dll, game string, skipLogout bool, dataPath string) error
 	// MpayChannelStart 打开官方登录窗并强制用游戏身份（ma75），让渠道服 App 也能扫码。
@@ -158,8 +158,9 @@ type Hooks struct {
 	LoginMethods func() map[string]any
 	Cleanup      func(accounts, cache, logs bool) ([]string, error)
 	OpenLogs     func() error
-	PickPath     func() (string, error)
-	PickFolder   func() (string, error)
+	PickPath          func() (string, error)
+	PickFolder        func(title string) (string, error)
+	OpenScreenshotDir func() error
 	// ExportData 弹出保存对话框并导出跨设备备份压缩包（.zip），返回保存路径（取消返回空串）。
 	ExportData func() (string, error)
 	// ImportData 弹出文件选择对话框并从 .zip 或旧版 .json 备份恢复数据，返回结果统计或取消标记。
@@ -1178,14 +1179,16 @@ func (s *Server) Handler() http.Handler {
 			SmallWindow      *bool   `json:"smallWindow"`
 			SmallWindowMinW  *int    `json:"smallWindowMinW"`
 			SmallWindowMinH  *int    `json:"smallWindowMinH"`
-			ContainerFrame   *bool   `json:"containerFrame"`
-			PinPCores        *bool   `json:"pinPCores"`
+			ContainerFrame      *bool   `json:"containerFrame"`
+			PinPCores           *bool   `json:"pinPCores"`
+			AutoSaveScreenshots *bool   `json:"autoSaveScreenshots"`
+			ScreenshotDir       *string `json:"screenshotDir"`
 		}
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<16)).Decode(&body); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
 			return
 		}
-		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs, body.SmallWindow, body.SmallWindowMinW, body.SmallWindowMinH, body.ContainerFrame, body.PinPCores); err != nil {
+		if err := s.hooks.SaveSettings(body.SkyExe, body.DeviceID, body.MirrorDir, body.CloseLauncher, body.MultiQualityMode, body.MultiQualityFps, body.MouseArbiter, body.MouseArbiterMin, body.AutoEnterPlay, body.MultiAutoEnter, body.AutoEnterSlotMs, body.SmallWindow, body.SmallWindowMinW, body.SmallWindowMinH, body.ContainerFrame, body.PinPCores, body.AutoSaveScreenshots, body.ScreenshotDir); err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
@@ -1681,14 +1684,33 @@ func (s *Server) Handler() http.Handler {
 		writeJSON(w, map[string]any{"ok": true, "path": path})
 	})
 
-	// 选一个文件夹（多开镜像目录用）
+	// 选一个文件夹（多开镜像目录 / 截图保存目录共用，可选传入对话框标题）
 	mux.HandleFunc("/api/settings/pick-folder", func(w http.ResponseWriter, r *http.Request) {
-		p, err := s.hooks.PickFolder()
+		var body struct {
+			Title string `json:"title"`
+		}
+		if r.Body != nil {
+			_ = json.NewDecoder(io.LimitReader(r.Body, 4<<10)).Decode(&body)
+		}
+		p, err := s.hooks.PickFolder(body.Title)
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "path": p})
+	})
+
+	// 打开当前生效的截图/录屏保存目录
+	mux.HandleFunc("/api/settings/open-screenshot-dir", func(w http.ResponseWriter, r *http.Request) {
+		if s.hooks.OpenScreenshotDir == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "当前版本不支持打开截图目录"})
+			return
+		}
+		if err := s.hooks.OpenScreenshotDir(); err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		writeJSON(w, map[string]any{"ok": true})
 	})
 
 	mux.HandleFunc("/api/open-logs", func(w http.ResponseWriter, r *http.Request) {

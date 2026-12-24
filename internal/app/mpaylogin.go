@@ -680,6 +680,7 @@ func cleanupStaleMirrors() {
 	}
 	root := fever.MirrorRoot(sky, loadConfig().MirrorDir)
 	if fever.CountProcess("sky.exe") == 0 {
+		prepareMirrorsForCleanup(sky, root, nil)
 		restoreAllShims(sky, root)
 		fever.RemoveMirrors(sky, root)
 		return
@@ -690,6 +691,7 @@ func cleanupStaleMirrors() {
 			time.Sleep(5 * time.Second)
 			if fever.CountProcess("sky.exe") == 0 {
 				time.Sleep(5 * time.Second) // 给游戏收尾留点时间
+				prepareMirrorsForCleanup(sky, root, nil)
 				restoreAllShims(sky, root)
 				fever.RemoveMirrors(sky, root)
 				if fever.MirrorsRemaining(sky, root) == 0 {

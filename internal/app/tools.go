@@ -201,10 +201,14 @@ func settingsView() map[string]any {
 		"updatePending":     c.UpdatePendingBuild,
 		"agreementAccepted": c.UserAgreementAccepted(),
 		"agreementVersion":  CurrentAgreementVersion,
-		"mirrorDir":        fever.MirrorRoot(exe, c.MirrorDir),
-		"mirrorDefault":    fever.DefaultMirrorRoot(exe),
-		"mirrorSameVolume": fever.SameVolume(fever.MirrorRoot(exe, c.MirrorDir), filepath.Dir(exe)),
-		"mirrorSizeText":   fever.HumanSize(mirrorLogicalSize(exe)),
+		"mirrorDir":           fever.MirrorRoot(exe, c.MirrorDir),
+		"mirrorDefault":       fever.DefaultMirrorRoot(exe),
+		"mirrorSameVolume":    fever.SameVolume(fever.MirrorRoot(exe, c.MirrorDir), filepath.Dir(exe)),
+		"mirrorSizeText":      fever.HumanSize(mirrorLogicalSize(exe)),
+		"autoSaveScreenshots": c.AutoSaveScreenshotsEnabled(),
+		"screenshotDir":       effectiveScreenshotDir(c.ScreenshotDir),
+		"screenshotDefault":   defaultScreenshotDir(),
+		"screenshotCustom":    strings.TrimSpace(c.ScreenshotDir) != "",
 		"multiQualityMode": c.MultiQualityMode,
 		"multiQualityFps":  c.MultiQualityFps,
 		"mouseArbiter":     c.MouseArbiterEnabled,
@@ -232,7 +236,7 @@ func settingsView() map[string]any {
 }
 
 // applySettings 保存界面上改动的设置；传 nil 表示不改这一项。
-func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error {
+func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
 	err := updateConfig(func(c *Config) error {
 		if skyExe != nil {
 			p := *skyExe
@@ -308,6 +312,25 @@ func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, mul
 		}
 		if pinPCores != nil {
 			c.PinPCores = pinPCores
+		}
+		if autoSaveScreenshots != nil {
+			c.AutoSaveScreenshots = autoSaveScreenshots
+		}
+		if screenshotDir != nil {
+			v := strings.TrimSpace(*screenshotDir)
+			if v == "" {
+				c.ScreenshotDir = "" // 空 = 恢复默认（用户图片\sky）
+			} else {
+				sky := c.SkyExe
+				if sky == "" {
+					sky = resolveSkyPath()
+				}
+				mirrorRoot := fever.MirrorRoot(sky, c.MirrorDir)
+				if err := validateScreenshotDir(v, sky, mirrorRoot); err != nil {
+					return err
+				}
+				c.ScreenshotDir = filepath.Clean(v)
+			}
 		}
 		if smallWindow != nil {
 			c.SmallWindow = smallWindow
@@ -504,6 +527,7 @@ func cleanupData(o cleanupOptions) ([]string, error) {
 			if sky := cleanupSkyExeFn(); sky != "" {
 				root := fever.MirrorRoot(sky, loadConfig().MirrorDir)
 				if _, err := os.Stat(root); err == nil {
+					prepareMirrorsForCleanup(sky, root, nil)
 					restoreAllShims(sky, root)
 					fever.RemoveMirrors(sky, root)
 					if _, err := os.Stat(root); os.IsNotExist(err) || isDirEmpty(root) {

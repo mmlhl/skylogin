@@ -321,8 +321,8 @@ func RunUI(title string) error {
 			return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 		},
 		Settings: settingsView,
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error {
-			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs, smallWindow, smallMinW, smallMinH, containerFrame, pinPCores)
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
+			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs, smallWindow, smallMinW, smallMinH, containerFrame, pinPCores, autoSaveScreenshots, screenshotDir)
 		},
 		MpayChannelStart: StartChannelScanLogin,
 		ChannelScanInfo:  ChannelScanInfo,
@@ -374,9 +374,13 @@ func RunUI(title string) error {
 		PickPath: func() (string, error) {
 			return win.PickExeFile("选择光遇主程序 sky.exe")
 		},
-		PickFolder: func() (string, error) {
-			return win.PickFolder("选择多开镜像目录")
+		PickFolder: func(title string) (string, error) {
+			if strings.TrimSpace(title) == "" {
+				title = "选择多开镜像目录"
+			}
+			return win.PickFolder(title)
 		},
+		OpenScreenshotDir: openScreenshotDir,
 		ExportData: exportDataDialog,
 		ImportData: importDataDialog,
 		DockState: func(dockID string) (any, bool) {
@@ -648,11 +652,27 @@ func cleanupOnExit() {
 	// 退出前不显式解框，运行中的游戏窗口会留下一个已经没人管的无边框窗。
 	win.UnwrapAll()
 	win.CleanupWallBackgroundPreview()
+	// 退出前先把已经结束但尚未来得及回收的单开本体客户端做一次同步归档。
+	clientsMu.Lock()
+	var deadSlots []*multiSlot
+	for pid, s := range clients {
+		if !fever.ProcessAlive(pid) {
+			deadSlots = append(deadSlots, s)
+		}
+	}
+	if fellback != nil && (fellback.pid == 0 || !fever.ProcessAlive(fellback.pid)) {
+		deadSlots = append(deadSlots, fellback)
+	}
+	clientsMu.Unlock()
+	for _, s := range deadSlots {
+		onClientExited(s, false)
+	}
 	sky := resolveSkyPath()
 	if sky == "" {
 		return
 	}
 	root := fever.MirrorRoot(sky, loadConfig().MirrorDir)
+	prepareMirrorsForCleanup(sky, root, nil)
 	restoreAllShims(sky, root)
 	fever.RemoveMirrors(sky, root)
 	flushPendingWebViewCleanup()

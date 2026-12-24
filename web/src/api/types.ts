@@ -219,6 +219,14 @@ export interface Settings {
   mirrorSameVolume: boolean;
   /** 游戏目录的逻辑大小，用于提示 */
   mirrorSizeText: string;
+  /** 自动保存游戏截图与录屏，默认开启 */
+  autoSaveScreenshots: boolean;
+  /** 当前生效的截图与录屏保存根目录 */
+  screenshotDir: string;
+  /** 默认目录，通常为 用户图片\sky */
+  screenshotDefault: string;
+  /** 是否使用了自定义目录，用于决定是否显示「恢复默认」 */
+  screenshotCustom: boolean;
   dataDir: string;
   version: string;
   /** exe 构建时间（文件修改时间） */

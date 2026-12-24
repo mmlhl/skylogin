@@ -93,7 +93,7 @@ func MirrorInstall(skyExe, name, root string) (string, error) {
 		if info.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
-		if skipMirrorFile(info.Name()) {
+		if skipMirrorFile(info.Name()) || skipMirrorMediaRel(rel) {
 			return nil
 		}
 		if err := os.Link(p, target); err == nil {
@@ -118,6 +118,19 @@ func skipMirrorFile(name string) bool {
 		strings.HasSuffix(low, ".dmp")
 }
 
+// skipMirrorMediaRel 跳过原游戏目录里的历史截图与录屏视频文件：
+// 多开镜像只需要空目录（随后可能被挂载为账号专属截图/录屏目录链接），
+// 绝不能把本体里以前拍的老照片/老录屏硬链接进每个多开镜像，
+// 否则既拖慢建镜像，又会导致把旧媒体误归属到小号名下。
+func skipMirrorMediaRel(rel string) bool {
+	norm := strings.ToLower(filepath.ToSlash(rel))
+	const (
+		imagesPrefix = "data/thatgamecompany/com.netease.sky/images/"
+		recordPrefix = "data/thatgamecompany/com.netease.sky/record/record/"
+	)
+	return strings.HasPrefix(norm, imagesPrefix) || strings.HasPrefix(norm, recordPrefix)
+}
+
 // RemoveAllMirrors 删掉某个根目录下所有镜像目录。
 func RemoveAllMirrors(root string) {
 	entries, err := os.ReadDir(root)
@@ -140,8 +153,34 @@ func removeDir(dir string) bool {
 	return removeDirWith(dir, 6, 700*time.Millisecond)
 }
 
+// unlinkMirrorReparseLinks 在删除镜像目录前显式断开已知的媒体目录联接点（Junction/Symlink）。
+// 现代 Go 的 os.RemoveAll 不会穿透符号链接/联接点，但额外显式断开一层可确保万无一失，
+// 绝不误删用户图片库里的真实照片与录屏。
+func unlinkMirrorReparseLinks(dir string) {
+	relPaths := []string{
+		filepath.Join("data", "ThatGameCompany", "com.netease.sky", "images"),
+		filepath.Join("data", "ThatGameCompany", "com.netease.sky", "Record", "Record"),
+	}
+	for _, rel := range relPaths {
+		p := filepath.Join(dir, rel)
+		u16, err := syscall.UTF16PtrFromString(p)
+		if err != nil {
+			continue
+		}
+		attrs, err := windows.GetFileAttributes(u16)
+		if err != nil {
+			continue
+		}
+		const want = windows.FILE_ATTRIBUTE_DIRECTORY | windows.FILE_ATTRIBUTE_REPARSE_POINT
+		if attrs&want == want {
+			_ = os.Remove(p)
+		}
+	}
+}
+
 // removeDirWith 是 removeDir 的可调版本（重试次数/间隔抽出来给测试用）。
 func removeDirWith(dir string, attempts int, wait time.Duration) bool {
+	unlinkMirrorReparseLinks(dir)
 	for i := 0; i < attempts; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			if _, statErr := os.Stat(dir); statErr != nil {

@@ -38,6 +38,12 @@ type Config struct {
 	// 多开镜像目录（第 2 个客户端从这里启动）。空 = 游戏所在盘的 \SkyLoginMirror。
 	MirrorDir string `json:"mirror_dir,omitempty"`
 
+	// 自动保存游戏截图与录屏：默认开。
+	// 多开镜像启动时将 images / Record\Record 直接链接到账号文件夹（不支持链接时降级为清理前复制）；
+	// 单开本体目录在游戏退出时按启动前快照增量复制到账号文件夹。
+	AutoSaveScreenshots *bool  `json:"auto_save_screenshots,omitempty"`
+	ScreenshotDir       string `json:"screenshot_dir,omitempty"` // 空 = 默认「用户图片\sky」
+
 	// 标签分组的显式顺序，新标签由界面追加，不改账号本身的标签。
 	AccountTagOrder []string `json:"account_tag_order,omitempty"`
 	// 左栏宽度（像素）。用户能拖，拖完存这里；0 表示用默认值。
@@ -182,6 +188,14 @@ func (c Config) PinPCoresEnabled() bool {
 		return true
 	}
 	return *c.PinPCores
+}
+
+// AutoSaveScreenshotsEnabled 自动保存游戏截图与录屏的开关，未设置时默认开启。
+func (c Config) AutoSaveScreenshotsEnabled() bool {
+	if c.AutoSaveScreenshots == nil {
+		return true
+	}
+	return *c.AutoSaveScreenshots
 }
 
 // IdlePowerSaveEnabled 后台省资源开关。默认关：后台省资源会强限 CPU 并

@@ -12,8 +12,9 @@
  *   /api/device/register { mode }  按本机 / 重新申请
  *   /api/device/custom   ?id=      填入已有
  *   /api/settings/pick-path        选游戏 exe（Go 弹系统文件框）
- *   /api/settings/pick-folder      选多开镜像目录
- *   /api/settings { closeLauncher / mirrorDir / pinPCores }
+ *   /api/settings/pick-folder      选多开镜像目录 / 截图与录屏保存目录
+ *   /api/settings/open-screenshot-dir 打开截图与录屏保存目录
+ *   /api/settings { closeLauncher / mirrorDir / autoSaveScreenshots / screenshotDir / pinPCores }
  *   /api/open-logs、/api/cleanup
  */
 import { computed, onMounted, ref, watch } from "vue";
@@ -216,6 +217,56 @@ async function pickMirrorDir() {
   const save = await api.saveSettings({ mirrorDir: r.path });
   if (save.ok === false) message.error(save.message || "保存失败");
   else message.success("已更新多开目录");
+}
+
+async function toggleAutoSaveScreenshots(v: boolean) {
+  const r = await api.saveSettings({ autoSaveScreenshots: v });
+  if (r.ok === false) {
+    message.error(r.message || "保存失败");
+    await refresh();
+    return;
+  }
+  state.settings.autoSaveScreenshots = v;
+  message.success(v ? "已开启自动保存游戏截图与录屏" : "已关闭自动保存游戏截图与录屏");
+}
+
+const openingScreenshotDir = ref(false);
+async function openScreenshotDir() {
+  if (openingScreenshotDir.value) return;
+  openingScreenshotDir.value = true;
+  try {
+    const r = await api.openScreenshotDir();
+    if (r.ok === false) message.error(r.message || "打开截图目录失败");
+    else message.success("已打开截图与录屏保存目录");
+  } finally {
+    openingScreenshotDir.value = false;
+  }
+}
+
+async function pickScreenshotDir() {
+  const r = await api.pickFolder("选择截图与录屏保存目录");
+  if (r.ok === false) {
+    message.error(r.message || "选择失败");
+    return;
+  }
+  if (!r.path) return;
+  const save = await api.saveSettings({ screenshotDir: r.path });
+  if (save.ok === false) {
+    message.error(save.message || "保存失败");
+    return;
+  }
+  await refresh();
+  message.success("已更新截图与录屏保存目录");
+}
+
+async function resetScreenshotDir() {
+  const save = await api.saveSettings({ screenshotDir: "" });
+  if (save.ok === false) {
+    message.error(save.message || "恢复默认失败");
+    return;
+  }
+  await refresh();
+  message.success("已恢复默认截图与录屏保存目录");
 }
 
 async function toggleLauncher(v: boolean) {
@@ -749,6 +800,68 @@ async function doImport() {
                   <span>
                     当前不在同一磁盘：会复制一份约 {{ s.mirrorSizeText }}，占用真实空间。
                   </span>
+                </div>
+
+                <div class="srow">
+                  <div class="srow-meta">
+                    <div class="srow-title">
+                      <span>自动保存游戏截图与录屏</span>
+                      <span
+                        class="tip-dot"
+                        title="多开时游戏拍照与录屏会落在临时镜像目录，退出清理后可能丢失。开启后，多开镜像启动时自动直连至账号专属文件夹，单开退出时自动增量复制新拍照片与录屏，默认存放在 用户图片\sky\&lt;账号名&gt;。"
+                      >
+                        ?
+                      </span>
+                    </div>
+                    <div class="srow-desc">按进程绑定账号自动归档到对应账号文件夹</div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <input
+                      type="checkbox"
+                      class="switch"
+                      :checked="s.autoSaveScreenshots"
+                      @change="toggleAutoSaveScreenshots(($event.target as HTMLInputElement).checked)"
+                    />
+                  </div>
+                </div>
+
+                <div class="srow" :class="{ 'srow-muted': !s.autoSaveScreenshots }">
+                  <div class="srow-meta">
+                    <div class="srow-title">截图保存目录</div>
+                    <div class="srow-desc">
+                      <span
+                        class="mono-pill ellipsis"
+                        :title="s.screenshotDir || s.screenshotDefault || '未设置'"
+                      >
+                        {{ s.screenshotDir || s.screenshotDefault || "未设置" }}
+                      </span>
+                    </div>
+                    <div v-if="!s.autoSaveScreenshots" class="srow-desc">
+                      当前已关闭自动保存，可提前配置归档目录
+                    </div>
+                  </div>
+                  <div class="srow-ctrl">
+                    <button
+                      type="button"
+                      class="ctrl-btn"
+                      :disabled="openingScreenshotDir"
+                      @click="openScreenshotDir"
+                    >
+                      <FolderOpen :size="13" />
+                      <span>{{ openingScreenshotDir ? "打开中…" : "打开" }}</span>
+                    </button>
+                    <button type="button" class="ctrl-btn" @click="pickScreenshotDir">
+                      <span>修改</span>
+                    </button>
+                    <button
+                      v-if="s.screenshotCustom"
+                      type="button"
+                      class="ctrl-btn"
+                      @click="resetScreenshotDir"
+                    >
+                      <span>恢复默认</span>
+                    </button>
+                  </div>
                 </div>
 
                 <div class="srow">
@@ -1589,6 +1702,10 @@ async function doImport() {
 .srow + .srow,
 .warn-banner + .srow {
   border-top: 1px solid var(--line);
+}
+
+.srow-muted .srow-meta {
+  opacity: 0.72;
 }
 
 .srow-wrap {

@@ -89,11 +89,13 @@ func noteClientExited() {
 func reapDeadClients() bool {
 	clientsMu.Lock()
 	exited := false
+	var reaped []*multiSlot
 	for pid, slot := range clients {
 		if fever.ProcessAlive(pid) {
 			continue
 		}
 		logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
+		reaped = append(reaped, slot)
 		delete(clients, pid)
 		forgetPowerState(pid)
 		if fellback == slot {
@@ -110,6 +112,9 @@ func reapDeadClients() bool {
 	clientsMu.Unlock()
 	if exited {
 		noteClientExited()
+	}
+	for _, s := range reaped {
+		onClientExited(s, true)
 	}
 	return exited
 }
@@ -386,11 +391,13 @@ func routeJanitor() {
 
 		clientsMu.Lock()
 		exited := false
+		var reaped []*multiSlot
 		for pid, slot := range clients {
 			if fever.ProcessAlive(pid) {
 				continue
 			}
 			logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
+			reaped = append(reaped, slot)
 			delete(clients, pid)
 			forgetPowerState(pid)
 			if fellback == slot {
@@ -411,6 +418,9 @@ func routeJanitor() {
 		empty := len(clients) == 0
 		anyAlive := len(runningByAccount) > 0
 		clientsMu.Unlock()
+		for _, s := range reaped {
+			onClientExited(s, true)
+		}
 
 		// 客户端都退了：宿主窗口也关掉，彻底释放
 		if empty && !anyAlive {
@@ -665,12 +675,28 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 		}
 	}
 
+	installDir := filepath.Dir(launchExe)
+	isMirror := isOurMirror(installDir)
+	if !isMirror {
+		if baseExe := resolveSkyPath(); baseExe != "" {
+			isMirror = !strings.EqualFold(filepath.Clean(installDir), filepath.Clean(filepath.Dir(baseExe)))
+		}
+	}
+	var baseSnap *mediaSnapshot
+	if !isMirror && loadConfig().AutoSaveScreenshotsEnabled() {
+		baseSnap = captureBaseMediaSnapshot(installDir)
+	}
+
 	var pid uint32
 	p, err := startSkyPidFn(launchExe)
 	if err != nil {
 		// 直接启动失败（通常是权限），退回提权启动；这种方式拿不到 pid
 		if elevated, e2 := startSkyFn(launchExe); e2 == nil {
-			slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, createdAt: time.Now(), seq: order, multi: multi}
+			slot := &multiSlot{
+				acc: &acc, dev: dev, ticket: ticket, channel: channel,
+				createdAt: time.Now(), seq: order, multi: multi,
+				installDir: installDir, isMirror: isMirror, baseSnapshot: baseSnap,
+			}
 			clientsMu.Lock()
 			fellback = slot
 			clientsMu.Unlock()
@@ -687,7 +713,11 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 	// （实测 2 开里绑 E 核的那个 6.6 秒就死）。详见 .ai/19。
 	pinClientAffinity(pid, order, multi)
 
-	slot := &multiSlot{acc: &acc, dev: dev, ticket: ticket, channel: channel, seq: order, multi: multi}
+	slot := &multiSlot{
+		acc: &acc, dev: dev, ticket: ticket, channel: channel,
+		seq: order, multi: multi,
+		installDir: installDir, isMirror: isMirror, baseSnapshot: baseSnap,
+	}
 	if ticket == "" {
 		// 没带预签票：启动后立刻并行签一张，等游戏来要时直接回，
 		// 避免 op13→op14 这段走网络导致游戏超时弹错误页。
@@ -754,6 +784,7 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			retry := mayRetryCrash(slot.stopped, !slot.ticketSent.IsZero(), slot.retried, multi)
 			quickSingleExit := !multi && !slot.stopped && slot.ticketSent.IsZero() && lived < 15*time.Second
 			clientsMu.Unlock()
+			onClientExited(slot, true)
 			if quickSingleExit {
 				detail := exitCodeDetail(code, ok)
 				setLaunchAlert("游戏启动后很快退出",
@@ -924,6 +955,7 @@ func prepareMirror(exe string, acc Account, ovMode string, ovFps int) (string, e
 		logf("浏览器壳安装失败: %v", err)
 	}
 	writeShimChannelHint(m, channelKey)
+	attachMirrorMediaLinks(m, acc)
 	trackMirror(name)
 	logf("第 %d 套镜像已就绪: %s", seq+1, m)
 	return filepath.Join(m, filepath.Base(exe)), nil
@@ -1088,6 +1120,7 @@ func stopAccount(accountID string) error {
 	_ = fever.KillProcessTree(pid)
 	noteClientExited()
 	clientsMu.Lock()
+	stoppedSlot := clients[pid]
 	delete(clients, pid)
 	forgetPowerState(pid)
 	if cur, ok := runningByAccount[accountID]; ok && cur == pid {
@@ -1097,6 +1130,7 @@ func stopAccount(accountID string) error {
 		fellback = nil
 	}
 	clientsMu.Unlock()
+	onClientExited(stoppedSlot, true)
 	return nil
 }
 
@@ -1145,10 +1179,10 @@ func stopClientByPID(pid uint32) {
 // 兜底指针 / 省电记账），只动表，不动进程。
 func dropStaleRoute(pid uint32) {
 	clientsMu.Lock()
-	defer clientsMu.Unlock()
-	if s := clients[pid]; s != nil {
+	dropped := clients[pid]
+	if dropped != nil {
 		// 标记成"用户停的"：启动看护协程的补启判断要看见这个标记
-		s.stopped = true
+		dropped.stopped = true
 	}
 	delete(clients, pid)
 	forgetPowerState(pid)
@@ -1160,6 +1194,8 @@ func dropStaleRoute(pid uint32) {
 	if fellback != nil && fellback.pid == pid {
 		fellback = nil
 	}
+	clientsMu.Unlock()
+	onClientExited(dropped, true)
 }
 
 // watchMirrors 等所有客户端退出后清理镜像目录。
@@ -1195,6 +1231,8 @@ func watchMirrors(exe string) {
 			if len(names) == 0 {
 				return
 			}
+			// 先归档未直连的截图/录屏并安全断开媒体目录联接点，再删镜像目录。
+			prepareMirrorsForCleanup(exe, root, names)
 			// 先删目录：壳（本程序的硬链接）跟着目录一起没了，不用先改名再删，
 			// 省掉每个镜像一次 30MB 文件的删除+改名。删不掉的（浏览器子进程
 			// 还占着文件）才还原壳，保证目录里不会留一个被换过的浏览器。

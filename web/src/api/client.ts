@@ -724,6 +724,10 @@ export const api = {
     containerFrame?: boolean;
     /** 启动期绑 P 核（混合架构防掉号），默认开 */
     pinPCores?: boolean;
+    /** 自动保存游戏截图与录屏 */
+    autoSaveScreenshots?: boolean;
+    /** 截图与录屏保存根目录（传空串恢复默认） */
+    screenshotDir?: string;
   }) =>
     request("/api/settings", { method: "POST", body: JSON.stringify(payload) }),
 
@@ -735,13 +739,20 @@ export const api = {
       0,
     ),
 
-  /** 选择多开镜像目录（会弹系统文件夹框，传 0 不设超时） */
-  pickFolder: () =>
+  /** 选择目录（会弹系统文件夹框，传 0 不设超时） */
+  pickFolder: (title?: string) =>
     request<ApiResult & { path?: string }>(
       "/api/settings/pick-folder",
-      { method: "POST" },
+      {
+        method: "POST",
+        body: title ? JSON.stringify({ title }) : undefined,
+      },
       0,
     ),
+
+  /** 打开截图与录屏保存目录 */
+  openScreenshotDir: () =>
+    request("/api/settings/open-screenshot-dir", { method: "POST" }),
 
   /**
    * 重新注册设备号。

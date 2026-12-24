@@ -356,6 +356,10 @@ function fakeState(): AppState {
       mirrorDefault: "D:\\SkyLoginMirror",
       mirrorSameVolume: true,
       mirrorSizeText: "5.06 GB",
+      autoSaveScreenshots: true,
+      screenshotDir: "C:\\Users\\Player\\Pictures\\sky",
+      screenshotDefault: "C:\\Users\\Player\\Pictures\\sky",
+      screenshotCustom: false,
       dataDir: "C:\\Users\\you\\AppData\\Roaming\\SkyLogin",
       version: "1.0.0",
       buildTime: "01-02 15:04",
@@ -500,6 +504,39 @@ export function installMock() {
       return json({ ok: true });
     }
     if (url.includes("/api/app/quit")) {
+      return json({ ok: true });
+    }
+    const pathname = new URL(url, window.location.href).pathname;
+    if (pathname === "/api/settings") {
+      const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
+      if (typeof body.autoSaveScreenshots === "boolean") {
+        mockState.settings.autoSaveScreenshots = body.autoSaveScreenshots;
+      }
+      if (typeof body.screenshotDir === "string") {
+        const dir = body.screenshotDir.trim();
+        if (!dir) {
+          mockState.settings.screenshotDir = mockState.settings.screenshotDefault;
+          mockState.settings.screenshotCustom = false;
+        } else {
+          mockState.settings.screenshotDir = dir;
+          mockState.settings.screenshotCustom = dir !== mockState.settings.screenshotDefault;
+        }
+      }
+      if (typeof body.mirrorDir === "string") {
+        mockState.settings.mirrorDir = body.mirrorDir;
+      }
+      if (typeof body.closeLauncher === "boolean") {
+        mockState.settings.closeLauncher = body.closeLauncher;
+      }
+      if (typeof body.pinPCores === "boolean") {
+        mockState.settings.pinPCores = body.pinPCores;
+      }
+      return json({ ok: true });
+    }
+    if (pathname === "/api/settings/pick-folder") {
+      return json({ ok: true, path: "D:\\SkyScreenshots" });
+    }
+    if (pathname === "/api/settings/open-screenshot-dir") {
       return json({ ok: true });
     }
     if (url.includes("/api/shortcuts/account")) {

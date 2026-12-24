@@ -10,7 +10,13 @@ import (
 )
 
 // lastPinPCores 记录测试里最后一次保存的"启动期绑 P 核"开关（路由链路验证用）。
-var lastPinPCores *bool
+var (
+	lastPinPCores           *bool
+	lastAutoSaveScreenshots *bool
+	lastScreenshotDir       *string
+	lastPickFolderTitle     string
+	openScreenshotDirCalled bool
+)
 
 // newTestServer 用一组假回调建一个服务，便于在无界面环境里测试路由。
 func newTestServer() *Server {
@@ -24,14 +30,17 @@ func newTestServer() *Server {
 		Rename:   func(string, string) error { return nil },
 		Delete:   func(string) error { return nil },
 		Settings: func() map[string]any { return map[string]any{"version": "test"} },
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool) error {
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
 			lastPinPCores = pinPCores
+			lastAutoSaveScreenshots = autoSaveScreenshots
+			lastScreenshotDir = screenshotDir
 			return nil
 		},
-		Cleanup:     func(accounts, cache, logs bool) ([]string, error) { return []string{"x"}, nil },
-		OpenLogs:    func() error { return nil },
-		PickPath:    func() (string, error) { return "", nil },
-		PickFolder:  func() (string, error) { return "", nil },
+		Cleanup:           func(accounts, cache, logs bool) ([]string, error) { return []string{"x"}, nil },
+		OpenLogs:          func() error { return nil },
+		PickPath:          func() (string, error) { return "", nil },
+		PickFolder:        func(title string) (string, error) { lastPickFolderTitle = title; return `D:\MySkyPics`, nil },
+		OpenScreenshotDir: func() error { openScreenshotDirCalled = true; return nil },
 		Reregister:  func(mode string) (string, error) { return mode + "-id", nil },
 		SetDeviceID: func(id string) error { return nil },
 	})
@@ -197,6 +206,68 @@ func TestSettingsPinPCoresRoute(t *testing.T) {
 	}
 	if *lastPinPCores != false {
 		t.Fatalf("期望传下 false，得到 %v", *lastPinPCores)
+	}
+}
+
+// 设置页的自动保存截图开关、自定义目录、文件夹选择标题、打开目录路由必须全链路对齐。
+func TestSettingsScreenshotRoutes(t *testing.T) {
+	srv := httptest.NewServer(newTestServer().Handler())
+	defer srv.Close()
+
+	lastAutoSaveScreenshots = nil
+	lastScreenshotDir = nil
+	resp, err := http.Post(srv.URL+"/api/settings", "application/json",
+		strings.NewReader(`{"autoSaveScreenshots":false,"screenshotDir":"D:\\SkyPics"}`))
+	if err != nil {
+		t.Fatalf("请求失败: %v", err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("响应不是 JSON: %v", err)
+	}
+	if body["ok"] != true {
+		t.Fatalf("期望 ok=true，得到 %v", body)
+	}
+	if lastAutoSaveScreenshots == nil || *lastAutoSaveScreenshots != false {
+		t.Fatalf("SaveSettings 未收到预期 autoSaveScreenshots=false: %v", lastAutoSaveScreenshots)
+	}
+	if lastScreenshotDir == nil || *lastScreenshotDir != `D:\SkyPics` {
+		t.Fatalf("SaveSettings 未收到预期 screenshotDir: %v", lastScreenshotDir)
+	}
+
+	// pick-folder 支持可选 title
+	lastPickFolderTitle = ""
+	resp2, err := http.Post(srv.URL+"/api/settings/pick-folder", "application/json",
+		strings.NewReader(`{"title":"选择截图与录屏保存目录"}`))
+	if err != nil {
+		t.Fatalf("pick-folder 失败: %v", err)
+	}
+	defer resp2.Body.Close()
+	var pickBody map[string]any
+	if err := json.NewDecoder(resp2.Body).Decode(&pickBody); err != nil {
+		t.Fatalf("pick-folder 响应非 JSON: %v", err)
+	}
+	if pickBody["ok"] != true || pickBody["path"] != `D:\MySkyPics` {
+		t.Fatalf("pick-folder 响应异常: %v", pickBody)
+	}
+	if lastPickFolderTitle != "选择截图与录屏保存目录" {
+		t.Fatalf("pick-folder 未传递 title，得到 %q", lastPickFolderTitle)
+	}
+
+	// open-screenshot-dir 路由注册校验
+	openScreenshotDirCalled = false
+	resp3, err := http.Post(srv.URL+"/api/settings/open-screenshot-dir", "application/json", nil)
+	if err != nil {
+		t.Fatalf("open-screenshot-dir 失败: %v", err)
+	}
+	defer resp3.Body.Close()
+	var openBody map[string]any
+	if err := json.NewDecoder(resp3.Body).Decode(&openBody); err != nil {
+		t.Fatalf("open-screenshot-dir 响应非 JSON: %v", err)
+	}
+	if openBody["ok"] != true || !openScreenshotDirCalled {
+		t.Fatalf("open-screenshot-dir 未正确触发: body=%v called=%v", openBody, openScreenshotDirCalled)
 	}
 }
 

@@ -365,8 +365,12 @@ type multiSlot struct {
 	lastTicket time.Time
 	ready      chan struct{} // 预签完成（无论成败都会 close；nil 表示没有预签）
 	ticketErr  error         // 预签结果
-	retried    bool          // 已经补启过一次（每批每号最多一次）
-	stopped    bool          // 用户手动停的（启动看护协程不许再补启）
+	retried       bool           // 已经补启过一次（每批每号最多一次）
+	stopped       bool           // 用户手动停的（启动看护协程不许再补启）
+	installDir    string         // 本次实际启动的游戏目录（本体目录或多开镜像目录）
+	isMirror      bool           // true 表示运行在多开镜像目录中
+	baseSnapshot  *mediaSnapshot // 单开本体目录启动前的截图/录屏快照（退出时仅增量归档新增文件）
+	mediaArchived atomic.Bool    // 确保单个客户端退出归档只执行一次
 }
 
 // launchMany 同时启动多个客户端，每个账号一个。
