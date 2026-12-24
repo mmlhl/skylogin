@@ -21,11 +21,13 @@ type hintItem struct {
 	Account   string // 展示名
 	AccountID string // 定位用（PlayerID / UserID），界面按它精确回跳
 	Since     time.Time
+	Seq       uint64 // 首次插入时的单调序号：同一时钟 tick 内仍严格按发生先后排序
 }
 
 var (
-	hintMu sync.Mutex
-	hints  = map[string]hintItem{}
+	hintMu  sync.Mutex
+	hints   = map[string]hintItem{}
+	hintSeq uint64
 )
 
 // hintKey 一个账号只留一条提示；没有账号 ID 的提示（极少）按 kind 占位。
@@ -47,8 +49,11 @@ func setAuthHint(kind, title, message, account, accountID string) {
 	it := hintItem{Kind: kind, Title: title, Message: message, Account: account, AccountID: accountID}
 	if old, ok := hints[k]; ok {
 		it.Since = old.Since
+		it.Seq = old.Seq
 	} else {
+		hintSeq++
 		it.Since = time.Now()
+		it.Seq = hintSeq
 	}
 	hints[k] = it
 }
@@ -95,7 +100,10 @@ func authHintView() map[string]any {
 	}
 	sort.Slice(items, func(i, j int) bool {
 		if items[i].Since.Equal(items[j].Since) {
-			return items[i].Account < items[j].Account // 同一秒内按名字，保证顺序稳定
+			if items[i].Seq != items[j].Seq {
+				return items[i].Seq < items[j].Seq // 同一时钟 tick 内按发生先后排序，避免 Windows 粗时钟粒度打乱顺序
+			}
+			return items[i].Account < items[j].Account
 		}
 		return items[i].Since.Before(items[j].Since)
 	})
