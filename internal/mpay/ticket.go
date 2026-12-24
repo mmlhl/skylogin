@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"skylogin/internal/fever"
+	"skylogin/internal/netdns"
 	"skylogin/internal/profile"
 	"skylogin/internal/protocol"
 )
@@ -24,19 +25,33 @@ import (
 
 // postForm 发一个表单 POST，返回解析后的 JSON。
 func (c *Client) postForm(path string, q url.Values, form url.Values) (map[string]any, error) {
+	return c.postFormWithRetry(path, q, form, false)
+}
+
+func (c *Client) postFormWithRetry(path string, q url.Values, form url.Values, retryOnFallback bool) (map[string]any, error) {
 	u := c.Base + path
 	if len(q) > 0 {
 		u += "?" + q.Encode()
 	}
-	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
+	encoded := form.Encode()
+	send := func() (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return c.http.Do(req)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := c.http.Do(req)
+	resp, err := send()
 	if err != nil {
-		return nil, err
+		if netdns.RecoverOnError(err) && retryOnFallback {
+			resp, err = send()
+		}
+		if err != nil {
+			netdns.RecoverOnError(err)
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
@@ -224,7 +239,7 @@ func (c *Client) CreateTicketFor(token, userID, deviceID, longGameID, shortGameI
 	q := url.Values{}
 	q.Set("cv", cv)
 
-	out, err := c.postForm("/mpay/api/users/create_ticket", q, form)
+	out, err := c.postFormWithRetry("/mpay/api/users/create_ticket", q, form, true)
 	if err != nil {
 		return "", out, err
 	}

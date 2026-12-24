@@ -136,18 +136,27 @@ func PostSignedWithKey(data map[string]any, shortGameID, signingKey string) (map
 	if err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
-	if err != nil {
-		return nil, err
+	sig := HMACSign(http.MethodPost, endpoint, string(payload), signingKey)
+	send := func() (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, endpoint, bytes.NewReader(payload))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("X-Client-Sign", sig)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 12; M2102K1AC Build/V417IR)")
+		return uniSdkHTTP.Do(req)
 	}
-	req.Header.Set("X-Client-Sign", HMACSign(http.MethodPost, endpoint, string(payload), signingKey))
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("User-Agent", "Dalvik/2.1.0 (Linux; U; Android 12; M2102K1AC Build/V417IR)")
 
-	resp, err := uniSdkHTTP.Do(req)
+	resp, err := send()
 	if err != nil {
-		netdns.RecoverOnError(err)
-		return nil, err
+		if netdns.RecoverOnError(err) {
+			resp, err = send()
+		}
+		if err != nil {
+			netdns.RecoverOnError(err)
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	raw, _ := io.ReadAll(resp.Body)

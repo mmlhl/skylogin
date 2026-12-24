@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"skylogin/internal/netdns"
+	"skylogin/internal/neterr"
 	"skylogin/internal/netsec"
 	"skylogin/internal/profile"
 	"skylogin/internal/protocol"
@@ -57,8 +58,13 @@ func (c *Client) get(path string, q url.Values) (map[string]any, error) {
 	u := c.Base + path + "?" + q.Encode()
 	resp, err := c.http.Get(u)
 	if err != nil {
-		netdns.RecoverOnError(err)
-		return nil, err
+		if netdns.RecoverOnError(err) {
+			resp, err = c.http.Get(u)
+		}
+		if err != nil {
+			netdns.RecoverOnError(err)
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -113,15 +119,24 @@ func (c *Client) Confirm(uuid, gameID string, payload map[string]string) (map[st
 	form.Set("game_id", gameID)
 
 	u := c.Base + "/mpay/api/qrcode/confirm_login"
-	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(form.Encode()))
-	if err != nil {
-		return nil, err
+	encoded := form.Encode()
+	send := func() (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return c.http.Do(req)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.http.Do(req)
+	resp, err := send()
 	if err != nil {
-		netdns.RecoverOnError(err)
-		return nil, err
+		if netdns.RecoverOnError(err) {
+			resp, err = send()
+		}
+		if err != nil {
+			netdns.RecoverOnError(err)
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)
@@ -158,26 +173,37 @@ func (c *Client) QueryExtra(uuid, gameID string, extra map[string]string) (map[s
 func (c *Client) WaitTicket(uuid, gameID string, timeout time.Duration) (string, map[string]any, error) {
 	deadline := time.Now().Add(timeout)
 	var last map[string]any
+	var lastErr error
 	for time.Now().Before(deadline) {
 		data, err := c.Query(uuid, gameID)
-		if err == nil {
-			last = data
-			if qr, ok := data["qrcode"].(map[string]any); ok {
-				if st, _ := qr["status"].(float64); st == 2 {
-					if info, ok := data["login_info"].(map[string]any); ok {
-						if code, _ := info["code"].(string); code != "" {
-							return code, data, nil
-						}
+		if err != nil {
+			lastErr = err
+			time.Sleep(600 * time.Millisecond)
+			continue
+		}
+		lastErr = nil
+		last = data
+		if qr, ok := data["qrcode"].(map[string]any); ok {
+			if st, _ := qr["status"].(float64); st == 2 {
+				if info, ok := data["login_info"].(map[string]any); ok {
+					if code, _ := info["code"].(string); code != "" {
+						return code, data, nil
 					}
 				}
 			}
-			if code, ok := data["code"].(float64); ok && code != -1 && code != 0 {
-				return "", data, fmt.Errorf("query 返回错误 code=%v reason=%v", code, data["reason"])
-			}
+		}
+		if code, ok := data["code"].(float64); ok && code != -1 && code != 0 {
+			return "", data, fmt.Errorf("query 返回错误 code=%v reason=%v", code, data["reason"])
 		}
 		time.Sleep(600 * time.Millisecond)
 	}
-	return "", last, fmt.Errorf("等待确认超时（%s）", timeout)
+	if lastErr != nil {
+		if u, perr := url.Parse(c.Base); perr == nil && u.Hostname() != "" {
+			netdns.PreferFallbackHost(u.Hostname(), 0)
+		}
+		return "", last, fmt.Errorf("等待确认超时（%s）: %w", timeout, neterr.Wrap(lastErr))
+	}
+	return "", last, fmt.Errorf("%w: 等待确认超时（%s）", neterr.ErrNetwork, timeout)
 }
 
 // Login 完整走一遍：create_login → scan → confirm → 等票据。
@@ -260,15 +286,24 @@ func (c *Client) ConfirmForm(form map[string]string) (map[string]any, error) {
 		v.Set(k, val)
 	}
 	u := c.Base + "/mpay/api/qrcode/confirm_login"
-	req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(v.Encode()))
-	if err != nil {
-		return nil, err
+	encoded := v.Encode()
+	send := func() (*http.Response, error) {
+		req, err := http.NewRequest(http.MethodPost, u, strings.NewReader(encoded))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+		return c.http.Do(req)
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	resp, err := c.http.Do(req)
+	resp, err := send()
 	if err != nil {
-		netdns.RecoverOnError(err)
-		return nil, err
+		if netdns.RecoverOnError(err) {
+			resp, err = send()
+		}
+		if err != nil {
+			netdns.RecoverOnError(err)
+			return nil, err
+		}
 	}
 	defer resp.Body.Close()
 	b, _ := io.ReadAll(resp.Body)

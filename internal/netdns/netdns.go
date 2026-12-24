@@ -44,6 +44,9 @@ const (
 	// 网络/代理切换后的快速恢复；失败也缓存一小会儿，避免整套兜底反复重跑。
 	okTTL   = 90 * time.Second
 	failTTL = 30 * time.Second
+	// fallbackTTL 某域名发生响应头超时或拨号失败后，临时优先改用公共 DNS/DoH 的时长。
+	// 用于绕过系统 DNS 返回的坏 CDN 节点、污染结果或失效 Fake-IP，到期自动恢复系统优先。
+	fallbackTTL = 3 * time.Minute
 )
 
 // publicDNS 是兜底用的公共 DNS，按顺序试。
@@ -79,8 +82,9 @@ type cacheEntry struct {
 }
 
 var (
-	cacheMu sync.Mutex
-	cache   = map[string]cacheEntry{}
+	cacheMu       sync.Mutex
+	cache         = map[string]cacheEntry{}
+	fallbackHosts = map[string]time.Time{}
 
 	// 日志函数由上层注入。用 setter + 读写锁而不是导出变量：
 	// 它会在请求 goroutine 里被读，直接赋值属于数据竞争。
@@ -106,60 +110,162 @@ func logf(format string, args ...any) {
 	f(format, args...)
 }
 
-// LookupHost 解析主机名：先系统，失败再公共 DNS。
+func normalizeHost(host string) string {
+	return strings.ToLower(strings.TrimSpace(host))
+}
+
+// PreferFallbackHost 将指定域名临时标记为"优先使用公共 DNS/DoH 解析"，
+// 并立即清除该域名的旧解析缓存。返回 true 表示该域名刚进入降级窗口
+// （可用于决定是否立即做一次自动重试）；若已在窗口内则刷新有效期并返回 false。
+func PreferFallbackHost(host string, ttl time.Duration) bool {
+	key := normalizeHost(host)
+	if key == "" || net.ParseIP(key) != nil {
+		return false
+	}
+	if ttl <= 0 {
+		ttl = fallbackTTL
+	}
+	now := time.Now()
+	cacheMu.Lock()
+	exp, ok := fallbackHosts[key]
+	alreadyActive := ok && now.Before(exp)
+	fallbackHosts[key] = now.Add(ttl)
+	delete(cache, key)
+	cacheMu.Unlock()
+	if !alreadyActive {
+		logf("DNS 降级：%s 请求超时或拨号失败，接下来 %v 优先改用公共 DNS/DoH 解析", key, ttl)
+	}
+	return !alreadyActive
+}
+
+func shouldPreferFallback(key string) bool {
+	cacheMu.Lock()
+	defer cacheMu.Unlock()
+	exp, ok := fallbackHosts[key]
+	if !ok {
+		return false
+	}
+	if time.Now().After(exp) {
+		delete(fallbackHosts, key)
+		return false
+	}
+	return true
+}
+
+func lookupPublicOrDoH(ctx context.Context, host string) ([]string, string) {
+	for _, server := range publicDNS {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		if got := lookupVia(ctx, server, host); len(got) > 0 {
+			return got, "公共 DNS（" + server + "）"
+		}
+	}
+	for _, s := range dohServers {
+		if ctx.Err() != nil {
+			return nil, ""
+		}
+		if got := lookupViaDoH(ctx, s, host); len(got) > 0 {
+			return got, "DoH（" + s.host + "）"
+		}
+	}
+	return nil, ""
+}
+
+func isLocalHostName(key string) bool {
+	return key == "localhost" || strings.HasSuffix(key, ".localhost")
+}
+
+// isLoopbackHijack 判断系统解析是否把公网域名全部解析成了回环/未指定地址
+// （如 127.0.0.1 / ::1 / 0.0.0.0，常见于其它代理型登录器或 hosts 工具残留劫持）。
+func isLoopbackHijack(key string, addrs []string) bool {
+	if len(addrs) == 0 || isLocalHostName(key) {
+		return false
+	}
+	for _, a := range addrs {
+		ip := net.ParseIP(a)
+		if ip == nil {
+			return false
+		}
+		if !ip.IsLoopback() && !ip.IsUnspecified() {
+			return false
+		}
+	}
+	return true
+}
+
+// LookupHost 解析主机名：默认先系统，失败再公共 DNS/DoH；
+// 若该域名近期发生过响应头超时或拨号失败（PreferFallbackHost），
+// 则反过来优先公共 DNS/DoH，两者都拿不到时再退回系统解析。
 func LookupHost(ctx context.Context, host string) ([]string, error) {
-	if host == "" {
+	key := normalizeHost(host)
+	if key == "" {
 		return nil, fmt.Errorf("主机名为空")
 	}
-	if ip := net.ParseIP(host); ip != nil {
-		return []string{host}, nil
+	if ip := net.ParseIP(key); ip != nil {
+		return []string{key}, nil
 	}
-	if addrs, err, ok := fromCache(host); ok {
+	if addrs, err, ok := fromCache(key); ok {
 		return addrs, err
+	}
+
+	if shouldPreferFallback(key) {
+		if got, source := lookupPublicOrDoH(ctx, key); len(got) > 0 {
+			logf("DNS 降级：%s 优先使用 %s 解析成功", key, source)
+			putCache(key, got, nil, okTTL)
+			return got, nil
+		}
+		sysCtx, cancel := context.WithTimeout(ctx, systemTimeout)
+		addrs, sysErr := systemLookup(sysCtx, key)
+		cancel()
+		if sysErr == nil && len(addrs) > 0 {
+			putCache(key, addrs, nil, okTTL)
+			return addrs, nil
+		}
+		if sysErr == nil {
+			sysErr = fmt.Errorf("解析 %s 没有得到任何地址", key)
+		}
+		logf("DNS 解析 %s 失败：降级公共 DNS/DoH 与系统解析均无结果（%v）", key, sysErr)
+		putCache(key, nil, sysErr, failTTL)
+		return nil, sysErr
 	}
 
 	// ① 系统解析，带 4 秒上限
 	sysCtx, cancel := context.WithTimeout(ctx, systemTimeout)
-	addrs, sysErr := systemLookup(sysCtx, host)
+	addrs, sysErr := systemLookup(sysCtx, key)
 	cancel()
-	if sysErr == nil && len(addrs) > 0 {
-		putCache(host, addrs, nil, okTTL)
+	hijacked := sysErr == nil && isLoopbackHijack(key, addrs)
+	if sysErr == nil && len(addrs) > 0 && !hijacked {
+		putCache(key, addrs, nil, okTTL)
 		return addrs, nil
 	}
 
-	// ② 公共 DNS 兜底
-	for _, server := range publicDNS {
-		if err := ctx.Err(); err != nil {
-			break
+	// ② 公共 DNS / DoH 兜底
+	if got, source := lookupPublicOrDoH(ctx, key); len(got) > 0 {
+		if hijacked {
+			logf("DNS 兜底：系统将 %s 解析为本地地址 %v（疑似 hosts 劫持/残留），已改用 %s 解析成功", key, addrs, source)
+		} else {
+			logf("DNS 兜底：系统解析 %s 失败（%v），改用 %s 解析成功", key, sysErr, source)
 		}
-		if got := lookupVia(ctx, server, host); len(got) > 0 {
-			logf("DNS 兜底：系统解析 %s 失败（%v），改用 %s 解析成功", host, sysErr, server)
-			putCache(host, got, nil, okTTL)
-			return got, nil
-		}
+		putCache(key, got, nil, okTTL)
+		return got, nil
 	}
 
-	// ③ DoH 兜底：53 端口被安全软件 / 加速器整体接管时，上面那轮也问不到
-	for _, s := range dohServers {
-		if err := ctx.Err(); err != nil {
-			break
-		}
-		if got := lookupViaDoH(ctx, s, host); len(got) > 0 {
-			logf("DNS 兜底：系统与公共 DNS 都没答上来，改用 DoH（%s）解析 %s 成功", s.host, host)
-			putCache(host, got, nil, okTTL)
-			return got, nil
-		}
+	// 仅在公共 DNS/DoH 均无结果时退回原本地解析结果（兼容纯本地测试或特殊环境）
+	if hijacked {
+		putCache(key, addrs, nil, okTTL)
+		return addrs, nil
 	}
 
 	if sysErr == nil {
 		// 系统解析"成功"但一条记录都没有：这本身也是解析失败，别把 nil 传出去
-		sysErr = fmt.Errorf("解析 %s 没有得到任何地址", host)
+		sysErr = fmt.Errorf("解析 %s 没有得到任何地址", key)
 	}
 	// 全挂时把"问了哪些地方"写进日志：用户看到的是 UI 上的一句 no such host，
 	// 支持同学需要知道的是"系统 + 三个公共 DNS + DoH 都没答"，这是本地拦截，
 	// 不是凭证问题，也不是服务端故障。
-	logf("DNS 解析 %s 失败：系统与公共 DNS/DoH 均无结果（%v）；若浏览器能开网页，多半是 hosts、路由器 DNS 或安全软件拦了这个域名", host, sysErr)
-	putCache(host, nil, sysErr, failTTL)
+	logf("DNS 解析 %s 失败：系统与公共 DNS/DoH 均无结果（%v）；若浏览器能开网页，多半是 hosts、路由器 DNS 或安全软件拦了这个域名", key, sysErr)
+	putCache(key, nil, sysErr, failTTL)
 	return nil, sysErr
 }
 
@@ -262,11 +368,12 @@ func putCache(host string, addrs []string, err error, ttl time.Duration) {
 
 // InvalidateHost 使指定主机的 DNS 缓存立即失效。
 func InvalidateHost(host string) {
-	if host == "" {
+	key := normalizeHost(host)
+	if key == "" {
 		return
 	}
 	cacheMu.Lock()
-	delete(cache, host)
+	delete(cache, key)
 	cacheMu.Unlock()
 }
 
@@ -285,24 +392,76 @@ func ResetConnections() {
 
 // RecoverOnError 在发生超时、取消或连接断开等可恢复网络错误时重置连接池与 DNS 缓存，
 // 避免后续重试继续命中已失效的空闲连接或脏 IP 缓存。
-func RecoverOnError(err error) {
-	if isRecoverableNetError(err) {
-		ResetConnections()
+//
+// 若错误属于超时或拨号失败且能识别出目标域名，还会自动将该域名临时切换为
+// 优先使用公共 DNS/DoH 解析；返回值表示是否刚完成切换（调用方可据此立即重试一次）。
+func RecoverOnError(err error) bool {
+	if !isRecoverableNetError(err) {
+		return false
 	}
+	switched := false
+	if isFallbackTriggerError(err) {
+		if host := extractErrorHost(err); host != "" {
+			switched = PreferFallbackHost(host, fallbackTTL)
+		}
+	}
+	ResetConnections()
+	return switched
+}
+
+func isFallbackTriggerError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var ne net.Error
+	if errors.As(err, &ne) && ne.Timeout() {
+		return true
+	}
+	var opErr *net.OpError
+	if errors.As(err, &opErr) && opErr.Op == "dial" {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	for _, sub := range []string{
+		"awaiting headers",
+		"awaiting response headers",
+		"client.timeout",
+		"tls handshake timeout",
+	} {
+		if strings.Contains(lower, sub) {
+			return true
+		}
+	}
+	return false
+}
+
+func extractErrorHost(err error) string {
+	var uerr *url.Error
+	if !errors.As(err, &uerr) || uerr.URL == "" {
+		return ""
+	}
+	u, perr := url.Parse(uerr.URL)
+	if perr != nil {
+		return ""
+	}
+	host := normalizeHost(u.Hostname())
+	if host == "" || net.ParseIP(host) != nil {
+		return ""
+	}
+	return host
 }
 
 func isRecoverableNetError(err error) bool {
 	if err == nil {
 		return false
 	}
-	if errors.Is(err, context.DeadlineExceeded) ||
+	if isFallbackTriggerError(err) ||
 		errors.Is(err, context.Canceled) ||
 		errors.Is(err, io.EOF) ||
 		errors.Is(err, io.ErrUnexpectedEOF) {
-		return true
-	}
-	var ne net.Error
-	if errors.As(err, &ne) && ne.Timeout() {
 		return true
 	}
 	msg := err.Error()
@@ -311,8 +470,6 @@ func isRecoverableNetError(err error) bool {
 		"connection reset",
 		"broken pipe",
 		"forcibly closed",
-		"awaiting headers",
-		"awaiting response headers",
 	} {
 		if strings.Contains(lower, sub) {
 			return true
@@ -337,8 +494,9 @@ func dialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 		return d.DialContext(ctx, network, addr)
 	}
 
-	_, _, wasCached := fromCache(host)
-	addrs, lerr := LookupHost(ctx, host)
+	key := normalizeHost(host)
+	_, _, wasCached := fromCache(key)
+	addrs, lerr := LookupHost(ctx, key)
 	if lerr != nil {
 		return nil, &net.OpError{Op: "dial", Net: network, Err: lerr}
 	}

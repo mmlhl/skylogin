@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -89,6 +90,7 @@ func isolate(t *testing.T, dnsAddr string, sys func(context.Context, string) ([]
 func clearCache() {
 	cacheMu.Lock()
 	cache = map[string]cacheEntry{}
+	fallbackHosts = map[string]time.Time{}
 	cacheMu.Unlock()
 }
 
@@ -322,12 +324,12 @@ func TestDialContextInvalidatesStaleCacheAndReResolves(t *testing.T) {
 		return []string{"127.0.0.1"}, nil
 	})
 
-	// 预置一条指向不可达 IP 的脏缓存
-	putCache("stale.test", []string{staleIP}, nil, okTTL)
+	// 预置一条指向不可达 IP 的脏缓存（用 .localhost 合法指向本地回环测试端）
+	putCache("stale.localhost", []string{staleIP}, nil, okTTL)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
-	conn, err := dialContext(ctx, "tcp", net.JoinHostPort("stale.test", port))
+	conn, err := dialContext(ctx, "tcp", net.JoinHostPort("stale.localhost", port))
 	if err != nil {
 		t.Fatalf("命中脏缓存后应当自动失效并重新解析成功，但拨号失败: %v", err)
 	}
@@ -343,7 +345,7 @@ func TestDialContextInvalidatesStaleCacheAndReResolves(t *testing.T) {
 	if got := sysCalls.Load(); got != 1 {
 		t.Fatalf("应当在脏缓存失效后重新解析 1 次，实际解析次数: %d", got)
 	}
-	addrs, _, ok := fromCache("stale.test")
+	addrs, _, ok := fromCache("stale.localhost")
 	if !ok || len(addrs) != 1 || addrs[0] != "127.0.0.1" {
 		t.Fatalf("重新解析后缓存应当更新为 127.0.0.1，实际为: %v (ok=%v)", addrs, ok)
 	}
@@ -360,5 +362,110 @@ func TestPreferIPv4(t *testing.T) {
 		if got[i] != want[i] {
 			t.Fatalf("preferIPv4 排序异常: got=%v want=%v", got, want)
 		}
+	}
+}
+
+func TestRecoverOnErrorSwitchesHostToFallbackDNS(t *testing.T) {
+	dnsAddr, hits := startFakeDNS(t, net.IPv4(203, 0, 113, 55))
+	var sysCalls atomic.Int32
+	isolate(t, dnsAddr, func(context.Context, string) ([]string, error) {
+		sysCalls.Add(1)
+		return []string{"198.18.0.99"}, nil
+	})
+	_ = NewTransport()
+
+	// 初始状态：系统 DNS 优先
+	addrs, err := LookupHost(context.Background(), "service.mkey.163.com")
+	if err != nil || len(addrs) != 1 || addrs[0] != "198.18.0.99" {
+		t.Fatalf("初始应当使用系统 DNS，实际 addrs=%v err=%v", addrs, err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("初始不该查公共 DNS，实际 %d 次", hits.Load())
+	}
+
+	// context.Canceled / io.EOF 只清缓存不切 DNS 降级
+	if RecoverOnError(&url.Error{Op: "Get", URL: "https://service.mkey.163.com/x", Err: context.Canceled}) {
+		t.Fatal("context.Canceled 不应触发单域名 DNS 降级")
+	}
+	if RecoverOnError(&url.Error{Op: "Get", URL: "https://service.mkey.163.com/x", Err: io.EOF}) {
+		t.Fatal("io.EOF 不应触发单域名 DNS 降级")
+	}
+
+	// 响应头超时：首次触发应返回 switched=true 并切入公共 DNS 优先
+	timeoutErr := &url.Error{
+		Op:  "Post",
+		URL: "https://service.mkey.163.com/mpay/api/qrcode/confirm_login",
+		Err: errors.New("http2: timeout awaiting response headers"),
+	}
+	if !RecoverOnError(timeoutErr) {
+		t.Fatal("首次响应头超时应返回 true（刚切入公共 DNS 降级）")
+	}
+	if RecoverOnError(timeoutErr) {
+		t.Fatal("已在降级窗口内的重复超时应返回 false，避免无限重试")
+	}
+
+	// 降级窗口内再次解析：应优先走公共 DNS 而不是继续拿坏系统 IP
+	sysBefore := sysCalls.Load()
+	addrs, err = LookupHost(context.Background(), "service.mkey.163.com")
+	if err != nil || len(addrs) != 1 || addrs[0] != "203.0.113.55" {
+		t.Fatalf("降级后应当优先拿到公共 DNS 地址 203.0.113.55，实际 addrs=%v err=%v", addrs, err)
+	}
+	if sysCalls.Load() != sysBefore {
+		t.Fatalf("降级命中公共 DNS 时不应再调系统 DNS（%d -> %d）", sysBefore, sysCalls.Load())
+	}
+
+	// 公共 DNS 不可用时，仍应回退系统 DNS（保住企业代理/内网环境）
+	oldPublic := publicDNS
+	publicDNS = []string{"127.0.0.1:1"}
+	InvalidateHost("service.mkey.163.com")
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	addrs, err = LookupHost(ctx, "service.mkey.163.com")
+	publicDNS = oldPublic
+	if err != nil || len(addrs) != 1 || addrs[0] != "198.18.0.99" {
+		t.Fatalf("降级后若公共 DNS/DoH 均不可达，应回退系统 DNS，实际 addrs=%v err=%v", addrs, err)
+	}
+
+	// 降级过期后恢复系统优先
+	cacheMu.Lock()
+	fallbackHosts["service.mkey.163.com"] = time.Now().Add(-time.Second)
+	delete(cache, "service.mkey.163.com")
+	cacheMu.Unlock()
+	hitsBefore := hits.Load()
+	addrs, err = LookupHost(context.Background(), "service.mkey.163.com")
+	if err != nil || len(addrs) != 1 || addrs[0] != "198.18.0.99" {
+		t.Fatalf("降级过期后应恢复系统 DNS，实际 addrs=%v err=%v", addrs, err)
+	}
+	if hits.Load() != hitsBefore {
+		t.Fatalf("降级过期后不应再问公共 DNS（%d -> %d）", hitsBefore, hits.Load())
+	}
+}
+
+func TestLookupHostBypassesLoopbackHostsHijack(t *testing.T) {
+	dnsAddr, hits := startFakeDNS(t, net.IPv4(42, 186, 120, 246))
+	isolate(t, dnsAddr, func(context.Context, string) ([]string, error) {
+		return []string{"127.0.0.1"}, nil
+	})
+
+	// 公网域名被 hosts 劫持到 127.0.0.1 时，应直接绕过并走公共 DNS 拿到真实 IP
+	addrs, err := LookupHost(context.Background(), "service.mkey.163.com")
+	if err != nil {
+		t.Fatalf("hosts 劫持到 127.0.0.1 时应当由公共 DNS 绕过: %v", err)
+	}
+	if len(addrs) != 1 || addrs[0] != "42.186.120.246" {
+		t.Fatalf("应当拿到公共 DNS 真实 IP，实际: %v", addrs)
+	}
+	if hits.Load() == 0 {
+		t.Fatal("未触发公共 DNS 查询")
+	}
+
+	// localhost 不应触发公共 DNS
+	before := hits.Load()
+	addrs, err = LookupHost(context.Background(), "localhost")
+	if err != nil || len(addrs) != 1 || addrs[0] != "127.0.0.1" {
+		t.Fatalf("localhost 应当直接返回 127.0.0.1，实际 addrs=%v err=%v", addrs, err)
+	}
+	if hits.Load() != before {
+		t.Fatal("localhost 不该查公共 DNS")
 	}
 }

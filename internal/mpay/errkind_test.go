@@ -4,8 +4,13 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"testing"
+	"time"
+
+	"skylogin/internal/neterr"
 )
 
 // 这一组测试盯着一件事：**只有服务端明确说凭证失效，才能判凭证失效**。
@@ -75,5 +80,26 @@ func TestClassifyNilAndUnknown(t *testing.T) {
 	}
 	if got := Classify(errors.New("用户资料里没有 user")); got != KindUnknown {
 		t.Fatalf("说不清的错误应判为未知，实际 %v", got)
+	}
+}
+
+func TestWaitTicketTimeoutIsNetworkError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"code":0,"qrcode":{"status":1}}`))
+	}))
+	defer srv.Close()
+
+	c := New()
+	c.Base = srv.URL
+	_, _, err := c.WaitTicket("u1", "g1", 80*time.Millisecond)
+	if err == nil {
+		t.Fatal("未确认时 WaitTicket 应当超时返回错误")
+	}
+	if !IsNetwork(err) || !neterr.IsNetwork(err) {
+		t.Fatalf("WaitTicket 超时必须归类为网络错误，避免误判凭证过期，实际: %v", err)
+	}
+	if IsAuth(err) {
+		t.Fatalf("WaitTicket 超时绝不能判为鉴权失效: %v", err)
 	}
 }
