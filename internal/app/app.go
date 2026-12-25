@@ -123,8 +123,11 @@ type Account struct {
 	//   - MasterOpenID：vivo 主账号 openid（PlayerID 存具体小号的 subOpenId）
 	//   - VivoToken：DPAPI 加密后的主号 vivotoken base64，用于静默换取 openToken、
 	//     调 exchange.do 续期以及拉取同主号下全部小号列表。
-	MasterOpenID string `json:"master_open_id,omitempty"`
-	VivoToken    string `json:"vivo_token,omitempty"`
+	MasterOpenID      string `json:"master_open_id,omitempty"`
+	VivoToken         string `json:"vivo_token,omitempty"`
+	VivoMasterCheckAt int64  `json:"vivo_master_check_at,omitempty"`
+	VivoOpenTokenAt   int64  `json:"vivo_open_token_at,omitempty"`
+	VivoCookies       string `json:"vivo_cookies,omitempty"` // DPAPI+base64 加密的 VivoCookieStore JSON
 
 	// ── 登录环境与时间（为了回答"凭证到底能活多久"）──────────────
 	//

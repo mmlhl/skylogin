@@ -201,13 +201,83 @@ func vivoMasterToken(acc Account) (string, error) {
 	return unprotectSecret(acc.VivoToken)
 }
 
-// syncVivoMasterToken 当某个 vivo 小号通过 exchange.do 刷新了主号 vivotoken 时，
-// 同步写回同 MasterOpenID 的所有 vivo 小号行。
+// syncVivoMasterToken 当某个 vivo 小号通过 exchange.do 或静默重登刷新了主号 vivotoken 时，
+// 同步写回同 MasterOpenID 的所有 vivo 小号行，并更新 VivoMasterCheckAt。
 func syncVivoMasterToken(masterOpenID, vivoToken string) {
 	if masterOpenID == "" || vivoToken == "" {
 		return
 	}
-	_ = saveVivoMasterToken("", masterOpenID, vivoToken)
+	enc, err := protectSecret(vivoToken)
+	if err != nil {
+		return
+	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
+	list, err := loadAccounts()
+	if err != nil {
+		return
+	}
+	now := time.Now().Unix()
+	changed := false
+	for i := range list {
+		if list[i].Channel != channel.KeyVivo || list[i].MasterOpenID != masterOpenID {
+			continue
+		}
+		list[i].VivoToken = enc
+		list[i].VivoMasterCheckAt = now
+		list[i].UpdatedAt = now
+		changed = true
+	}
+	if changed {
+		_ = saveList(list)
+	}
+}
+
+// vivoCookieStoreOf 解密并解析账号里保存的 vivo 网页 Cookie 会话。
+func vivoCookieStoreOf(acc Account) (*channel.VivoCookieStore, error) {
+	if acc.VivoCookies == "" {
+		return nil, channel.ErrVivoCookieExpired
+	}
+	plain, err := unprotectSecret(acc.VivoCookies)
+	if err != nil {
+		return nil, err
+	}
+	return channel.ParseVivoCookieStore(plain)
+}
+
+// saveVivoCookies 将序列化后的 VivoCookieStore JSON 用 DPAPI 加密写回指定 vivo 账号行。
+func saveVivoCookies(target, cookiesJSON string) error {
+	if target == "" || cookiesJSON == "" {
+		return fmt.Errorf("vivo Cookie 落盘参数不完整")
+	}
+	enc, err := protectSecret(cookiesJSON)
+	if err != nil {
+		return fmt.Errorf("加密 vivo Cookie 失败: %w", err)
+	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+
+	list, err := loadAccounts()
+	if err != nil {
+		return err
+	}
+	now := time.Now().Unix()
+	changed := false
+	for i := range list {
+		if list[i].Channel != channel.KeyVivo {
+			continue
+		}
+		if accountKey(list[i]) == target || list[i].PlayerID == target {
+			list[i].VivoCookies = enc
+			list[i].UpdatedAt = now
+			changed = true
+		}
+	}
+	if !changed {
+		return fmt.Errorf("没找到 vivo 账号（%s）", target)
+	}
+	return saveList(list)
 }
 
 // looksLikeWrongPassword 判断无头登录失败是不是"账号密码不对"。

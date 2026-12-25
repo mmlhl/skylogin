@@ -287,10 +287,13 @@ func canUseNetEase(a Account) bool {
 	return a.Channel == "netease" && a.MpayToken != "" && a.UserID != ""
 }
 
-// refreshVivoAnyCredential 统一刷新 vivo 凭证：纯协议账号走协议续期，旧版网页账号走隐藏 Cookie 窗。
+// refreshVivoAnyCredential 统一刷新 vivo 凭证：纯协议账号走协议续期，持久化 Cookie 账号走纯 HTTP 换票，旧版网页账号走隐藏 Cookie 窗。
 func refreshVivoAnyCredential(acc *Account) error {
 	if isVivoProtocolAccount(*acc) {
 		return ensureVivoProtocolCredential(acc, true)
+	}
+	if hasVivoCookies(*acc) {
+		return ensureVivoCookieCredential(acc, true)
 	}
 	return refreshVivoCredential(acc)
 }
@@ -1081,6 +1084,13 @@ func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
 				credState:  ifElseStr(unv, "", "expired"),
 				credReason: ifElseStr(unv, "", terr.Error()),
 				logMsg:     fmt.Sprintf("多开：%s 签票未通过，跳过（%v）", displayName(a), terr),
+			}
+		}
+		if a.Channel == channel.KeyVivo {
+			if list, lerr := loadAccounts(); lerr == nil {
+				if fresh, ok := findAccount(list, accountKey(a)); ok {
+					a = fresh
+				}
 			}
 		}
 		return precheckOutcome{acc: a, ticket: t, channel: ch, keep: true, credState: "ok"}

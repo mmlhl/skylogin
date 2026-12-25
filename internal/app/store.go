@@ -312,6 +312,15 @@ func mergeCredMeta(a, old Account) Account {
 	if a.VivoToken == "" {
 		a.VivoToken = old.VivoToken
 	}
+	if a.VivoMasterCheckAt == 0 {
+		a.VivoMasterCheckAt = old.VivoMasterCheckAt
+	}
+	if a.VivoOpenTokenAt == 0 {
+		a.VivoOpenTokenAt = old.VivoOpenTokenAt
+	}
+	if a.VivoCookies == "" {
+		a.VivoCookies = old.VivoCookies
+	}
 	if a.RefreshToken == "" {
 		a.RefreshToken = old.RefreshToken
 	}
@@ -622,6 +631,7 @@ func accountView(a Account) map[string]any {
 		"canSubAccounts":  a.Channel == channel.KeyUC || a.Channel == channel.KeyVivo,
 		"masterOpenId":    a.MasterOpenID,
 		"hasVivoMaster":   isVivoProtocolAccount(a),
+		"hasVivoCookies":  hasVivoCookies(a),
 		"hasRefreshToken": a.RefreshToken != "",
 		"renewalStrategy": renewalStrategyLabel(a, hosted),
 		"deviceSummary":   device.SummarizeChannelDevice(dataDir(), ch, source, a.SavedUser, a.DeviceID, loadConfig().MpayDeviceID),
@@ -690,6 +700,9 @@ func renewalStrategyLabel(a Account, hosted bool) string {
 				return "纯协议：主会话 12h 合并续期 · 小号按需换票 · 存密兜底"
 			}
 			return "纯协议：主会话 12h 合并续期 · 小号按需换票"
+		}
+		if hasVivoCookies(a) {
+			return "持久化 Cookie：纯 HTTP 自动换票 · 响应 Set-Cookie 自动回写"
 		}
 		if a.Source == "channelscan" {
 			return "渠道扫码整包（约 1h 有效，建议改用纯协议登录）"

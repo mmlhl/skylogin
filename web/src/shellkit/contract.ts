@@ -66,6 +66,8 @@ export interface Account {
   masterOpenId?: string;
   /** vivo 是否已保存纯协议主会话 */
   hasVivoMaster?: boolean;
+  /** vivo 是否已保存持久化网页 Cookie */
+  hasVivoCookies?: boolean;
   /** 是否持有长效 refresh_token */
   hasRefreshToken?: boolean;
   /** 按渠道与登录方式定制的续期策略说明 */

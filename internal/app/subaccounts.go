@@ -228,24 +228,35 @@ func addVivoSubAccount(src Account, subID, nickname string) (map[string]any, err
 		name = subNick
 	}
 	a50dev, _ := ensureA50DeviceID()
+	now := time.Now().Unix()
+	loginMethod := src.LoginMethod
+	if loginMethod == "" {
+		if hasSavedPassword(src) {
+			loginMethod = "password"
+		} else {
+			loginMethod = "sms"
+		}
+	}
 	acc := Account{
-		Name:         name,
-		NickName:     name,
-		Username:     src.Username,
-		Channel:      channel.KeyVivo,
-		UserID:       subID,
-		PlayerID:     subID,
-		GameAuthSign: openToken,
-		MasterOpenID: src.MasterOpenID,
-		VivoToken:    src.VivoToken,
-		SavedUser:    src.SavedUser,
-		SavedPass:    src.SavedPass,
-		DeviceID:     a50dev,
-		Source:       "vivoprotocol",
-		LoginMethod:  "password",
-		CredState:    "ok",
-		LastCheck:    time.Now().Unix(),
-		UpdatedAt:    time.Now().Unix(),
+		Name:              name,
+		NickName:          name,
+		Username:          src.Username,
+		Channel:           channel.KeyVivo,
+		UserID:            subID,
+		PlayerID:          subID,
+		GameAuthSign:      openToken,
+		MasterOpenID:      src.MasterOpenID,
+		VivoToken:         src.VivoToken,
+		SavedUser:         src.SavedUser,
+		SavedPass:         src.SavedPass,
+		DeviceID:          a50dev,
+		Source:            "vivoprotocol",
+		LoginMethod:       loginMethod,
+		CredState:         "ok",
+		VivoMasterCheckAt: src.VivoMasterCheckAt,
+		VivoOpenTokenAt:   now,
+		LastCheck:         now,
+		UpdatedAt:         now,
 	}
 	if err := saveChannelAccount(acc); err != nil {
 		return nil, fmt.Errorf("保存小号失败: %w", err)

@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"time"
 
@@ -112,7 +113,7 @@ var channelSpecs = map[string]*channelSpec{
 
 // adoptVivoProfile 把"添加账号"用的临时会话目录归档到账号名下。
 // 子进程刚被杀时 WebView2 可能还没完全释放文件，重试几秒再放弃；
-// 归档失败只影响下次静默续期（需要重新登录一次），不影响本次结果。
+// 若目标目录已存在（重复登录覆盖旧 Cookie），先移到临时备份目录再重命名，避免 Windows 下 Rename 失败。
 func adoptVivoProfile(dir, uid string) {
 	dst := filepath.Join(webLoginRoot(), "vivo", sanitizeDirName(uid))
 	if dir == dst {
@@ -120,9 +121,22 @@ func adoptVivoProfile(dir, uid string) {
 	}
 	for i := 0; i < 5; i++ {
 		time.Sleep(time.Second)
+		var oldBackup string
+		if _, err := os.Stat(dst); err == nil {
+			oldBackup = dst + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			if rerr := os.Rename(dst, oldBackup); rerr != nil {
+				continue
+			}
+		}
 		if err := os.Rename(dir, dst); err == nil {
+			if oldBackup != "" {
+				_ = os.RemoveAll(oldBackup)
+			}
 			logf("vivo 会话已归档到 %s", dst)
 			return
+		}
+		if oldBackup != "" {
+			_ = os.Rename(oldBackup, dst)
 		}
 	}
 	logf("vivo 会话归档失败（%s → %s），下次刷新需要重新登录", dir, dst)
@@ -550,9 +564,13 @@ func ensureChannelCredential(acc *Account) error {
 		return ensureMyappCredential(acc)
 	case channel.KeyVivo:
 		// 纯协议 vivo 账号：合并校验主会话 vivotoken 并按需换取当前小号 openToken；
+		// 持久化 Cookie 账号（如 idv2sky 迁移）：纯 HTTP 换取最新 openToken；
 		// 旧版网页登录账号仍交给 buildPayload 失败时走 --hidden 静默刷新。
 		if isVivoProtocolAccount(*acc) {
 			return ensureVivoProtocolCredential(acc, false)
+		}
+		if hasVivoCookies(*acc) {
+			return ensureVivoCookieCredential(acc, false)
 		}
 		return nil
 	}

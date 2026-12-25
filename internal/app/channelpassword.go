@@ -225,21 +225,25 @@ func finalizeVivoProtocol(key string, cred channel.Cred) (Account, error) {
 		username = maskVivoOrPhone(cred.Extra["savedUser"], name)
 	}
 	a50dev, _ := ensureA50DeviceID()
+	now := time.Now().Unix()
 	return Account{
-		Name:         name,
-		NickName:     name,
-		Username:     username,
-		Channel:      key,
-		UserID:       subOpenID,
-		PlayerID:     subOpenID,
-		MasterOpenID: cred.Extra["masterOpenId"],
-		GameAuthSign: cred.Secret,
-		DeviceID:     a50dev,
-		Source:       "vivoprotocol",
-		LoginMethod:  method,
-		CredState:    "ok",
-		LastCheck:    time.Now().Unix(),
-		UpdatedAt:    time.Now().Unix(),
+		Name:              name,
+		NickName:          name,
+		Username:          username,
+		Channel:           key,
+		UserID:            subOpenID,
+		PlayerID:          subOpenID,
+		MasterOpenID:      cred.Extra["masterOpenId"],
+		GameAuthSign:      cred.Secret,
+		SavedUser:         strings.TrimSpace(cred.Extra["savedUser"]),
+		DeviceID:          a50dev,
+		Source:            "vivoprotocol",
+		LoginMethod:       method,
+		CredState:         "ok",
+		VivoMasterCheckAt: now,
+		VivoOpenTokenAt:   now,
+		LastCheck:         now,
+		UpdatedAt:         now,
 	}, nil
 }
 

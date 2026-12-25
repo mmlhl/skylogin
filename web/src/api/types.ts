@@ -99,6 +99,8 @@ export interface AccountView {
   masterOpenId?: string;
   /** vivo 是否已保存纯协议主会话 vivotoken */
   hasVivoMaster?: boolean;
+  /** vivo 是否已保存持久化网页 Cookie（可纯 HTTP 静默换票） */
+  hasVivoCookies?: boolean;
   /** 是否持有长效 refresh_token（4399 / 九游） */
   hasRefreshToken?: boolean;
   /** 按渠道与登录方式定制的续期策略说明 */

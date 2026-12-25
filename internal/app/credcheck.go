@@ -174,24 +174,38 @@ func checkAllCredentials() {
 			time.Sleep(credCheckGap)
 			continue
 		case channel.KeyVivo:
-			if !isVivoProtocolAccount(a) {
+			if isVivoProtocolAccount(a) {
+				checked++
+				merr, seen := vivoMasterDone[a.MasterOpenID]
+				if !seen {
+					_, merr = ensureVivoMasterToken(&a, false)
+					vivoMasterDone[a.MasterOpenID] = merr
+					time.Sleep(credCheckGap)
+				}
+				if merr != nil {
+					if !channel.IsNetwork(merr) {
+						bad++
+						markAccountChecked(accountKey(a), "expired", merr.Error())
+						logf("凭证查看：%s vivo 主会话保活失败（%v）", displayName(a), merr)
+					}
+				} else {
+					markAccountChecked(accountKey(a), "ok", "")
+				}
 				continue
 			}
-			checked++
-			merr, seen := vivoMasterDone[a.MasterOpenID]
-			if !seen {
-				_, merr = ensureVivoMasterToken(&a, false)
-				vivoMasterDone[a.MasterOpenID] = merr
-				time.Sleep(credCheckGap)
-			}
-			if merr != nil {
-				if !channel.IsNetwork(merr) {
-					bad++
-					markAccountChecked(accountKey(a), "expired", merr.Error())
-					logf("凭证查看：%s vivo 主会话保活失败（%v）", displayName(a), merr)
+			if hasVivoCookies(a) {
+				checked++
+				if cerr := checkVivoCookieAccount(&a); cerr != nil {
+					if !channel.IsNetwork(cerr) {
+						bad++
+						markAccountChecked(accountKey(a), "expired", cerr.Error())
+						logf("凭证查看：%s vivo Cookie 校验失败（%v）", displayName(a), cerr)
+					}
+				} else {
+					markAccountChecked(accountKey(a), "ok", "")
 				}
-			} else {
-				markAccountChecked(accountKey(a), "ok", "")
+				time.Sleep(credCheckGap)
+				continue
 			}
 			continue
 		}

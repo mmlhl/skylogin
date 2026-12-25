@@ -330,7 +330,7 @@ func VivoLoginScript(target string) string {
       }
       logLine("REQ " + method + " " + path + " body[" + maskBody(String(body || "")) + "] status=" + status + " resp[" + respKeys + "]");
       if (path.indexOf("/isLogined") !== -1) {
-        scheduleHiddenExpiredCheck("isLogined 后未跳转", 1500);
+        scheduleHiddenExpiredCheck("isLogined 后未跳转", 4500);
       }
     } catch (e) {}
   }
@@ -411,13 +411,13 @@ func VivoLoginScript(target string) string {
       if (isChecked) {
         rememberTicked = true;
         logLine("记住登录：页面上已经勾好了");
-        scheduleHiddenExpiredCheck("已出现登录框", 1200);
+        scheduleHiddenExpiredCheck("已出现登录框", 4000);
         return;
       }
       try { el.click(); } catch (e) {}
       rememberTicked = true;
       logLine("记住登录：已自动勾选（" + String(label).replace(new RegExp("\\s+", "g"), "").slice(0, 12) + "）");
-      scheduleHiddenExpiredCheck("已出现登录框", 1200);
+      scheduleHiddenExpiredCheck("已出现登录框", 4000);
       return;
     }
   }

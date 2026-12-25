@@ -127,6 +127,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
         canSubAccounts: a.canSubAccounts,
         masterOpenId: a.masterOpenId,
         hasVivoMaster: a.hasVivoMaster,
+        hasVivoCookies: a.hasVivoCookies,
         hasRefreshToken: a.hasRefreshToken,
         renewalStrategy: a.renewalStrategy,
         deviceSummary: a.deviceSummary,
@@ -359,7 +360,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       // 被寄宿的号连密码都不用：它的票来自宿主的平台槽，槽位票能换回一条新凭证
       // （后端 /api/accounts/relogin 会走寄宿续期）。两样都没有才让用户动手。
       // 密码已经不对了（在别处改过）时后端会顺手清掉它，这里退回手动登录。
-      if (!a.hasPassword && !a.hosted) {
+      if (!a.hasPassword && !a.hosted && !a.hasVivoMaster && !a.hasVivoCookies) {
         openPicker();
         return;
       }

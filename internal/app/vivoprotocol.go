@@ -42,6 +42,8 @@ var (
 	vivoUseSubAccountFn = channel.VivoUseSubAccount
 	vivoListSubsFn      = channel.VivoListSubAccounts
 	vivoSilentReloginFn = channel.VivoSilentReloginByPassword
+	vivoCookieRefreshFn = channel.VivoCookieRefreshOpenToken
+	vivoCookieCheckFn   = channel.VivoCookieCheck
 )
 
 type vivoMasterCheckRecord struct {
@@ -110,7 +112,7 @@ func ensureVivoMasterToken(acc *Account, force bool) (string, error) {
 			}
 			return vtoken, nil
 		}
-		if acc.CredState == "ok" && acc.LastCheck > 0 && time.Since(time.Unix(acc.LastCheck, 0)) < vivoMasterExchangeInterval {
+		if acc.CredState == "ok" && acc.VivoMasterCheckAt > 0 && time.Since(time.Unix(acc.VivoMasterCheckAt, 0)) < vivoMasterExchangeInterval {
 			return vtoken, nil
 		}
 	}
@@ -127,6 +129,7 @@ func ensureVivoMasterToken(acc *Account, force bool) (string, error) {
 		if enc, perr := protectSecret(newToken); perr == nil {
 			acc.VivoToken = enc
 		}
+		acc.VivoMasterCheckAt = time.Now().Unix()
 		syncVivoMasterToken(masterID, newToken)
 		vivoMasterMu.Lock()
 		vivoMasterCache[masterID] = vivoMasterCheckRecord{checkedAt: time.Now()}
@@ -195,6 +198,7 @@ func tryVivoSilentRelogin(ctx context.Context, acc *Account) (string, error) {
 	if enc, perr := protectSecret(sess.VivoToken); perr == nil {
 		acc.VivoToken = enc
 	}
+	acc.VivoMasterCheckAt = time.Now().Unix()
 	syncVivoMasterToken(masterID, sess.VivoToken)
 	logf("vivo账号 %s：静默重登成功，已同步同主号全部小号", displayName(*acc))
 	return sess.VivoToken, nil
@@ -219,7 +223,7 @@ func ensureVivoProtocolCredential(acc *Account, forceSub bool) error {
 	}
 
 	needSub := forceSub || acc.GameAuthSign == "" || acc.CredState != "ok" ||
-		acc.LastCheck <= 0 || time.Since(time.Unix(acc.LastCheck, 0)) >= vivoOpenTokenTTL
+		acc.VivoOpenTokenAt <= 0 || time.Since(time.Unix(acc.VivoOpenTokenAt, 0)) >= vivoOpenTokenTTL
 	if !needSub {
 		return nil
 	}
@@ -245,16 +249,99 @@ func ensureVivoProtocolCredential(acc *Account, forceSub bool) error {
 		return uerr
 	}
 
+	now := time.Now().Unix()
 	acc.GameAuthSign = openToken
 	acc.CredState = "ok"
 	acc.LastError = ""
-	acc.LastCheck = time.Now().Unix()
-	acc.UpdatedAt = time.Now().Unix()
+	acc.VivoOpenTokenAt = now
+	acc.LastCheck = now
+	acc.UpdatedAt = now
 	if serr := saveAccountKeepCurrent(*acc); serr != nil {
 		logf("vivo账号 %s：保存新 openToken 失败: %v", displayName(*acc), serr)
 	}
 	logf("vivo账号 %s：已通过纯协议换取最新 openToken", displayName(*acc))
 	return nil
+}
+
+// hasVivoCookies 判断该 vivo 账号是否保存了持久化网页 Cookie（例如 idv2sky 迁移账号）。
+func hasVivoCookies(acc Account) bool {
+	return acc.Channel == channel.KeyVivo && acc.VivoCookies != ""
+}
+
+// ensureVivoCookieCredential 使用持久化网页 Cookie 纯 HTTP 静默换取最新 openToken，
+// 并自动回写服务端通过 Set-Cookie 更新的会话 Cookie。
+func ensureVivoCookieCredential(acc *Account, forceSub bool) error {
+	if !hasVivoCookies(*acc) {
+		return nil
+	}
+	needSub := forceSub || acc.GameAuthSign == "" || acc.CredState != "ok" ||
+		acc.VivoOpenTokenAt <= 0 || time.Since(time.Unix(acc.VivoOpenTokenAt, 0)) >= vivoOpenTokenTTL
+	if !needSub {
+		return nil
+	}
+	store, err := vivoCookieStoreOf(*acc)
+	if err != nil {
+		expireChannelCredential(acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", err.Error())
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	openToken, updated, changed, err := vivoCookieRefreshFn(ctx, store, acc.PlayerID)
+	if changed && updated != nil {
+		if raw, merr := channel.MarshalVivoCookieStore(updated); merr == nil {
+			if enc, perr := protectSecret(raw); perr == nil {
+				acc.VivoCookies = enc
+				_ = saveVivoCookies(accountKey(*acc), raw)
+			}
+		}
+	}
+	if err != nil {
+		if channel.IsNetwork(err) {
+			logf("vivo账号 %s：网络不可达，暂时无法通过 Cookie 换取 openToken（%v）", displayName(*acc), err)
+			return nil
+		}
+		expireChannelCredential(acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", err.Error())
+		return err
+	}
+
+	now := time.Now().Unix()
+	acc.GameAuthSign = openToken
+	acc.CredState = "ok"
+	acc.LastError = ""
+	acc.VivoOpenTokenAt = now
+	acc.LastCheck = now
+	acc.UpdatedAt = now
+	if serr := saveAccountKeepCurrent(*acc); serr != nil {
+		logf("vivo账号 %s：保存 Cookie 换取的新 openToken 失败: %v", displayName(*acc), serr)
+	}
+	logf("vivo账号 %s：已通过持久化 Cookie 纯 HTTP 换取最新 openToken", displayName(*acc))
+	return nil
+}
+
+// checkVivoCookieAccount 纯 HTTP 验证持久化 vivo Cookie 活性，并在服务端更新 Set-Cookie 时回写。
+func checkVivoCookieAccount(acc *Account) error {
+	if !hasVivoCookies(*acc) {
+		return nil
+	}
+	store, err := vivoCookieStoreOf(*acc)
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	updated, changed, err := vivoCookieCheckFn(ctx, store)
+	if changed && updated != nil {
+		if raw, merr := channel.MarshalVivoCookieStore(updated); merr == nil {
+			if enc, perr := protectSecret(raw); perr == nil {
+				acc.VivoCookies = enc
+				_ = saveVivoCookies(accountKey(*acc), raw)
+			}
+		}
+	}
+	return err
 }
 
 // markVivoMasterExpired 主会话失效时把同 MasterOpenID 的所有 vivo 小号一并标为 expired。
