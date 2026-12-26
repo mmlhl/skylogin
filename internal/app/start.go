@@ -287,13 +287,10 @@ func canUseNetEase(a Account) bool {
 	return a.Channel == "netease" && a.MpayToken != "" && a.UserID != ""
 }
 
-// refreshVivoAnyCredential 统一刷新 vivo 凭证：纯协议账号走协议续期，持久化 Cookie 账号走纯 HTTP 换票，旧版网页账号走隐藏 Cookie 窗。
+// refreshVivoAnyCredential 统一刷新 vivo 凭证：纯协议账号走协议续期（失败可回退持久化 Cookie），持久化 Cookie 账号走纯 HTTP 换票，旧版网页账号走隐藏 Cookie 窗。
 func refreshVivoAnyCredential(acc *Account) error {
-	if isVivoProtocolAccount(*acc) {
-		return ensureVivoProtocolCredential(acc, true)
-	}
-	if hasVivoCookies(*acc) {
-		return ensureVivoCookieCredential(acc, true)
+	if isVivoProtocolAccount(*acc) || hasVivoCookies(*acc) {
+		return ensureVivoAccountCredential(acc, true)
 	}
 	return refreshVivoCredential(acc)
 }

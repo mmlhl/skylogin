@@ -47,16 +47,11 @@ func ReloginAccount(accountID string) (map[string]any, error) {
 	if acc.Channel == channel.KeyVivo {
 		resetVivoMasterCache(acc.MasterOpenID)
 		resetReloginThrottle("vivo-master:" + acc.MasterOpenID)
-		switch {
-		case isVivoProtocolAccount(acc):
-			if err := ensureVivoProtocolCredential(&acc, true); err != nil {
+		if isVivoProtocolAccount(acc) || hasVivoCookies(acc) {
+			if err := ensureVivoAccountCredential(&acc, true); err != nil {
 				return nil, err
 			}
-		case hasVivoCookies(acc):
-			if err := ensureVivoCookieCredential(&acc, true); err != nil {
-				return nil, err
-			}
-		default:
+		} else {
 			return nil, errNoSavedPassword
 		}
 		freshList, _ := loadAccounts()

@@ -268,6 +268,28 @@ func hasVivoCookies(acc Account) bool {
 	return acc.Channel == channel.KeyVivo && acc.VivoCookies != ""
 }
 
+func isVivoCookieTransient(err error) bool {
+	return channel.IsNetwork(err) || errors.Is(err, channel.ErrVivoCookieTemporary)
+}
+
+// ensureVivoAccountCredential 统一处理 vivo 账号启动前/手动刷新凭证：
+// 优先走纯协议主会话；若纯协议失败（非网络错误）且同账号还保有持久化 Cookie，
+// 则自动回退到持久化 Cookie 纯 HTTP 换票。
+func ensureVivoAccountCredential(acc *Account, forceSub bool) error {
+	if isVivoProtocolAccount(*acc) {
+		err := ensureVivoProtocolCredential(acc, forceSub)
+		if err != nil && !channel.IsNetwork(err) && hasVivoCookies(*acc) {
+			logf("vivo账号 %s：协议主会话失败（%v），尝试持久化 Cookie 兜底换票", displayName(*acc), err)
+			return ensureVivoCookieCredential(acc, true)
+		}
+		return err
+	}
+	if hasVivoCookies(*acc) {
+		return ensureVivoCookieCredential(acc, forceSub)
+	}
+	return nil
+}
+
 // ensureVivoCookieCredential 使用持久化网页 Cookie 纯 HTTP 静默换取最新 openToken，
 // 并自动回写服务端通过 Set-Cookie 更新的会话 Cookie。
 func ensureVivoCookieCredential(acc *Account, forceSub bool) error {
@@ -298,8 +320,8 @@ func ensureVivoCookieCredential(acc *Account, forceSub bool) error {
 		}
 	}
 	if err != nil {
-		if channel.IsNetwork(err) {
-			logf("vivo账号 %s：网络不可达，暂时无法通过 Cookie 换取 openToken（%v）", displayName(*acc), err)
+		if isVivoCookieTransient(err) {
+			logf("vivo账号 %s：服务暂时不可用或网络不可达，暂时无法通过 Cookie 换取 openToken（%v）", displayName(*acc), err)
 			return nil
 		}
 		expireChannelCredential(acc, "vivo登录已失效", "vivo_expired", "vivo登录已过期", err.Error())

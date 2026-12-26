@@ -563,14 +563,10 @@ func ensureChannelCredential(acc *Account) error {
 	case channel.KeyMyapp:
 		return ensureMyappCredential(acc)
 	case channel.KeyVivo:
-		// 纯协议 vivo 账号：合并校验主会话 vivotoken 并按需换取当前小号 openToken；
-		// 持久化 Cookie 账号（如 idv2sky 迁移）：纯 HTTP 换取最新 openToken；
+		// 纯协议 / 持久化 Cookie vivo 账号走统一续期；
 		// 旧版网页登录账号仍交给 buildPayload 失败时走 --hidden 静默刷新。
-		if isVivoProtocolAccount(*acc) {
-			return ensureVivoProtocolCredential(acc, false)
-		}
-		if hasVivoCookies(*acc) {
-			return ensureVivoCookieCredential(acc, false)
+		if isVivoProtocolAccount(*acc) || hasVivoCookies(*acc) {
+			return ensureVivoAccountCredential(acc, false)
 		}
 		return nil
 	}

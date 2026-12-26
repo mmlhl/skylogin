@@ -117,3 +117,45 @@ func TestVivoCookieCheck_Expired(t *testing.T) {
 		t.Fatalf("expected ErrVivoCookieExpired, got %v", err)
 	}
 }
+
+func TestVivoCookieTransient5xxAndHTMLAndRedirect(t *testing.T) {
+	oldBase := vivoJointWebBase
+	defer func() { vivoJointWebBase = oldBase }()
+
+	mode := "502"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch mode {
+		case "502":
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte("bad gateway"))
+		case "html":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte("<html>系统繁忙</html>"))
+		case "302":
+			http.Redirect(w, r, "https://passport.vivo.com.cn/#/login", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	vivoJointWebBase = srv.URL
+
+	store := &VivoCookieStore{
+		Cookies: map[string]string{"vivo_account_cookie_iqoo_vivotoken": "tok"},
+	}
+
+	_, _, err := VivoCookieCheck(context.Background(), store)
+	if !errors.Is(err, ErrVivoCookieTemporary) || errors.Is(err, ErrVivoCookieExpired) {
+		t.Fatalf("502 should return ErrVivoCookieTemporary, got %v", err)
+	}
+
+	mode = "html"
+	_, _, err = VivoCookieCheck(context.Background(), store)
+	if !errors.Is(err, ErrVivoCookieTemporary) || errors.Is(err, ErrVivoCookieExpired) {
+		t.Fatalf("HTML busy page should return ErrVivoCookieTemporary, got %v", err)
+	}
+
+	mode = "302"
+	_, _, err = VivoCookieCheck(context.Background(), store)
+	if !errors.Is(err, ErrVivoCookieExpired) {
+		t.Fatalf("302 redirect should return ErrVivoCookieExpired, got %v", err)
+	}
+}

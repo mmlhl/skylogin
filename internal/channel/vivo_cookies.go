@@ -28,8 +28,11 @@ import (
 const vivoCookieEdgeUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
 	"(KHTML, like Gecko) Chrome/105.0.0.0 Safari/537.36 Edg/105.0.1343.27"
 
-// ErrVivoCookieExpired 表示持久化 vivo Cookie 已失效（服务端返回非 0 业务码或无有效 Cookie）。
+// ErrVivoCookieExpired 表示持久化 vivo Cookie 已失效（服务端返回非 0 业务码、重定向登录或无有效 Cookie）。
 var ErrVivoCookieExpired = errors.New("vivo Cookie 已失效")
+
+// ErrVivoCookieTemporary 表示服务端偶发 5xx/限流或返回非 JSON 繁忙页，不能判定为 Cookie 过期。
+var ErrVivoCookieTemporary = errors.New("vivo 服务暂时不可用")
 
 // vivoJointWebBase 允许单测替换为 httptest.Server 地址。
 var vivoJointWebBase = "https://joint.vivo.com.cn"
@@ -81,19 +84,24 @@ func MarshalVivoCookieStore(s *VivoCookieStore) (string, error) {
 }
 
 // HasValidCookies 判断 store 中是否至少含有一条未过期的 vivo 域 Cookie。
+// 与 normalizeRecordsFromStore 口径一致：存在 CookieRecords 时仅按记录列表判断，
+// 仅当 CookieRecords 为空时才回退检查扁平 Cookies。
 func (s *VivoCookieStore) HasValidCookies() bool {
 	if s == nil {
 		return false
 	}
 	now := float64(time.Now().Unix())
-	for _, r := range s.CookieRecords {
-		if r.Name == "" || !isVivoCookieDomain(r.Domain) {
-			continue
+	if len(s.CookieRecords) > 0 {
+		for _, r := range s.CookieRecords {
+			if r.Name == "" || !isVivoCookieDomain(r.Domain) {
+				continue
+			}
+			if !r.Session && r.Expires > 0 && r.Expires <= now {
+				continue
+			}
+			return true
 		}
-		if !r.Session && r.Expires > 0 && r.Expires <= now {
-			continue
-		}
-		return true
+		return false
 	}
 	for k := range s.Cookies {
 		if strings.TrimSpace(k) != "" {
@@ -334,9 +342,16 @@ func doVivoUnionGet(ctx context.Context, client *http.Client, records []VivoCook
 	if err != nil {
 		return nil, records, changed, err
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		return nil, records, changed, fmt.Errorf("%w（union/get HTTP %d）", ErrVivoCookieExpired, resp.StatusCode)
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return nil, records, changed, fmt.Errorf("%w（union/get HTTP %d）", ErrVivoCookieTemporary, resp.StatusCode)
+	}
 	var out vivoUnionGetResp
 	if err := json.Unmarshal(body, &out); err != nil {
-		return nil, records, changed, fmt.Errorf("vivo union/get 响应解析失败: %w", err)
+		return nil, records, changed, fmt.Errorf("%w（union/get 非 JSON 响应: %v）", ErrVivoCookieTemporary, err)
 	}
 	if out.Code != 0 {
 		return &out, records, changed, fmt.Errorf("%w（union/get code=%d %s）", ErrVivoCookieExpired, out.Code, out.Msg)
@@ -372,9 +387,16 @@ func doVivoUnionUse(ctx context.Context, client *http.Client, records []VivoCook
 	if err != nil {
 		return "", records, changed, err
 	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode >= 300 && resp.StatusCode < 400) {
+		return "", records, changed, fmt.Errorf("%w（union/use HTTP %d）", ErrVivoCookieExpired, resp.StatusCode)
+	}
+	if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+		return "", records, changed, fmt.Errorf("%w（union/use HTTP %d）", ErrVivoCookieTemporary, resp.StatusCode)
+	}
 	var raw map[string]any
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return "", records, changed, fmt.Errorf("vivo union/use 响应解析失败: %w", err)
+		return "", records, changed, fmt.Errorf("%w（union/use 非 JSON 响应: %v）", ErrVivoCookieTemporary, err)
 	}
 	code, _ := raw["code"].(float64)
 	if code != 0 {

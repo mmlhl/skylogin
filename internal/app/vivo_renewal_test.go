@@ -255,3 +255,78 @@ func TestAdoptVivoProfileOverwritesExistingDir(t *testing.T) {
 		t.Fatalf("expected dst overwritten with new marker, got %q err=%v", string(got), err)
 	}
 }
+
+// TestVivoCookieTransientErrorDoesNotExpireAndProtocolFallback 验证：
+// 1) Cookie 遇到 ErrVivoCookieTemporary 时不标 expired；
+// 2) 同时存在失效的协议主会话与有效 VivoCookies 时，ensureVivoAccountCredential 自动回退到 Cookie 换票成功。
+func TestVivoCookieTransientErrorDoesNotExpireAndProtocolFallback(t *testing.T) {
+	root := t.TempDir()
+	dataDirFn = func() string { return root }
+	defer func() { dataDirFn = defaultDataDir }()
+	resetVivoMasterCache("")
+	defer resetVivoMasterCache("")
+
+	origEx := vivoExchangeFn
+	origRefresh := vivoCookieRefreshFn
+	defer func() {
+		vivoExchangeFn = origEx
+		vivoCookieRefreshFn = origRefresh
+	}()
+
+	initRaw, _ := channel.MarshalVivoCookieStore(&channel.VivoCookieStore{
+		Cookies: map[string]string{"vivo_account_cookie_iqoo_vivotoken": "init-vt"},
+	})
+	encCookies, err := protectSecret(initRaw)
+	if err != nil {
+		t.Fatalf("protectSecret: %v", err)
+	}
+
+	acc := Account{
+		Name:              "双凭证vivo",
+		Channel:           channel.KeyVivo,
+		UserID:            "sub-fb-1",
+		PlayerID:          "sub-fb-1",
+		MasterOpenID:      "master-fb-1",
+		GameAuthSign:      "old-open-token",
+		VivoCookies:       encCookies,
+		CredState:         "ok",
+		LastCheck:         time.Now().Add(-2 * time.Hour).Unix(),
+		VivoMasterCheckAt: time.Now().Add(-15 * time.Hour).Unix(),
+		VivoOpenTokenAt:   time.Now().Add(-2 * time.Hour).Unix(),
+	}
+	if err := saveAccount(acc); err != nil {
+		t.Fatalf("saveAccount: %v", err)
+	}
+	if err := saveVivoMasterToken("sub-fb-1", "master-fb-1", "expired-vt"); err != nil {
+		t.Fatalf("saveVivoMasterToken: %v", err)
+	}
+	list, _ := loadAccounts()
+	loaded, _ := findAccount(list, "sub-fb-1")
+
+	// 1. 瞬时异常不应把账号标成 expired
+	vivoExchangeFn = func(_ context.Context, _, _, _ string) (*vivosdk.Session, error) {
+		return nil, vivosdk.ErrTokenExpired
+	}
+	vivoCookieRefreshFn = func(_ context.Context, _ *channel.VivoCookieStore, _ string) (string, *channel.VivoCookieStore, bool, error) {
+		return "", nil, false, channel.ErrVivoCookieTemporary
+	}
+	if err := ensureVivoCookieCredential(&loaded, true); err != nil {
+		t.Fatalf("transient error should not fail ensureVivoCookieCredential, got %v", err)
+	}
+	list, _ = loadAccounts()
+	afterTemp, _ := findAccount(list, "sub-fb-1")
+	if afterTemp.CredState == "expired" {
+		t.Fatalf("transient error must not mark account expired")
+	}
+
+	// 2. 协议主会话 441 失效时，ensureVivoAccountCredential 自动回退到持久化 Cookie 换票成功
+	vivoCookieRefreshFn = func(_ context.Context, _ *channel.VivoCookieStore, subOpenID string) (string, *channel.VivoCookieStore, bool, error) {
+		return "fallback-cookie-token-" + subOpenID, nil, false, nil
+	}
+	if err := ensureVivoAccountCredential(&loaded, true); err != nil {
+		t.Fatalf("expected fallback to cookie refresh succeed, got %v", err)
+	}
+	if loaded.GameAuthSign != "fallback-cookie-token-sub-fb-1" || loaded.CredState != "ok" {
+		t.Fatalf("unexpected fallback result: sign=%q state=%q", loaded.GameAuthSign, loaded.CredState)
+	}
+}

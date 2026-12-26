@@ -183,7 +183,17 @@ func checkAllCredentials() {
 					time.Sleep(credCheckGap)
 				}
 				if merr != nil {
-					if !channel.IsNetwork(merr) {
+					if !channel.IsNetwork(merr) && hasVivoCookies(a) {
+						cerr := checkVivoCookieAccount(&a)
+						if cerr == nil || isVivoCookieTransient(cerr) {
+							if cerr == nil {
+								markAccountChecked(accountKey(a), "ok", "")
+							}
+							continue
+						}
+						merr = cerr
+					}
+					if !channel.IsNetwork(merr) && !isVivoCookieTransient(merr) {
 						bad++
 						markAccountChecked(accountKey(a), "expired", merr.Error())
 						logf("凭证查看：%s vivo 主会话保活失败（%v）", displayName(a), merr)
@@ -196,7 +206,7 @@ func checkAllCredentials() {
 			if hasVivoCookies(a) {
 				checked++
 				if cerr := checkVivoCookieAccount(&a); cerr != nil {
-					if !channel.IsNetwork(cerr) {
+					if !isVivoCookieTransient(cerr) {
 						bad++
 						markAccountChecked(accountKey(a), "expired", cerr.Error())
 						logf("凭证查看：%s vivo Cookie 校验失败（%v）", displayName(a), cerr)
