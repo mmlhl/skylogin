@@ -21,13 +21,13 @@ func TestVivoSMSPreservesSavedUserAndDeviceKey(t *testing.T) {
 	cred := channel.Cred{
 		UID:      "sub-sms-001",
 		Secret:   "_STV_OPEN_TOKEN",
-		Nickname: "199****0000 · 默认账号",
+		Nickname: "138****0000 · 默认账号",
 		Method:   channel.KindSMS,
 		Extra: map[string]string{
 			"masterOpenId": "master-sms-001",
 			"vivoToken":    "vt-sms-001",
-			"savedUser":    "19900000000",
-			"masterLabel":  "199****0000",
+			"savedUser":    "13800138000",
+			"masterLabel":  "138****0000",
 		},
 	}
 
@@ -62,7 +62,7 @@ func TestVivoSMSPreservesSavedUserAndDeviceKey(t *testing.T) {
 	if hasSavedPassword(loaded) {
 		t.Fatal("短信登录账号不应被判定为已保存密码")
 	}
-	if got := vivoDeviceKey(loaded); got != "19900000000" {
+	if got := vivoDeviceKey(loaded); got != "13800138000" {
 		t.Fatalf("短信登录账号 vivoDeviceKey 应为手机号，实际 %q", got)
 	}
 }
@@ -105,7 +105,7 @@ func TestVivoMasterAndOpenTokenTimestampsDecoupledFromLastCheck(t *testing.T) {
 		UserID:            "sub-ts-1",
 		PlayerID:          "sub-ts-1",
 		MasterOpenID:      "master-ts-1",
-		SavedUser:         "19900000000",
+		SavedUser:         "13800138000",
 		GameAuthSign:      "old-open-token",
 		CredState:         "ok",
 		LoginMethod:       "sms",
