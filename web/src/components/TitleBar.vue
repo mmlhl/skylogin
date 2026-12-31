@@ -12,6 +12,7 @@
  */
 import { computed, onMounted, onUnmounted } from "vue";
 import { Minus, Square, Copy, X } from "lucide-vue-next";
+import AppLogo from "./AppLogo.vue";
 import { api } from "../api/client";
 import { state } from "../composables/useAppState";
 
@@ -61,11 +62,17 @@ function onDragStart(e: MouseEvent) {
   // 只响应左键；点在窗口按钮上时不启动拖动（否则点最小化会先抖一下）
   if (e.button !== 0) return;
   if ((e.target as HTMLElement).closest("button")) return;
+  // 阻止默认选区行为并清理已选内容，防止拖拽标题栏时误选页面文字
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   void api.windowDrag();
 }
 
 function onDblClick(e: MouseEvent) {
   if ((e.target as HTMLElement).closest("button")) return;
+  // 阻止双击标题栏时触发文本选中
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   void toggleMax();
 }
 
@@ -92,7 +99,7 @@ function close() {
 
 <template>
   <header class="titlebar" @mousedown="onDragStart" @dblclick="onDblClick">
-    <span class="dot" aria-hidden="true" />
+    <AppLogo class="brand-logo" :size="15" variant="mark" />
     <span class="name">光遇登录器</span>
 
     <div class="ctl">
@@ -122,14 +129,9 @@ function close() {
   /* 拖动时不要出现文本选择光标 */
   cursor: default;
 }
-.dot {
-  /* flex 容器里不写 flex:none 会被压缩，圆点会缩没 */
-  flex: none;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #d8b47c;
-  opacity: 0.9;
+.brand-logo {
+  /* 标题栏图标仅作视觉标识，禁止拦截指针事件以免干扰窗口拖动 */
+  pointer-events: none;
 }
 .name {
   font-size: 12.5px;

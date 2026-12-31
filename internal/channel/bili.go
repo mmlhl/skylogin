@@ -131,6 +131,8 @@ func uidString(v any) string {
 // XHR 与 fetch 两条通道都汇入同一个 inspect 函数，规则集中一处。
 func BiliLoginScript() string {
 	return `(function () {
+  var __skyHost = (location.hostname || "").toLowerCase();
+  if (!/(^|\.)(bilibili\.com|biligame\.com|163\.com|netease\.com)$/.test(__skyHost)) return;
   if (window.__skyBiliHooked) return;
   window.__skyBiliHooked = true;
 

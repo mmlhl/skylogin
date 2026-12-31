@@ -95,6 +95,9 @@ type Config struct {
 	// 0 = 默认 800ms（配合启动期标题守卫，平滑摊平 CPU/磁盘/Vulkan 启动峰值）；
 	// 负数 = 关闭错峰（0ms）；正数自动钳制在 100~5000ms。
 	LaunchStaggerMs int `json:"launch_stagger_ms,omitempty"`
+	// MaxLaunchFailuresLimit 多开连续启动失败熔断阈值。
+	// 0 = 默认 3 次；负数 = 关闭熔断；正数钳制在 1~10 次。
+	MaxLaunchFailuresLimit int `json:"max_launch_failures,omitempty"`
 
 	// 自动进入：平台签票（op14 发出）后的 10 秒内，替用户点一下登录界面上的
 	// 播放按钮。两个默认值分别管单开和多开；账号上还有一份单独的覆盖
@@ -199,6 +202,11 @@ func (c Config) LaunchStagger() time.Duration {
 		ms = 5000
 	}
 	return time.Duration(ms) * time.Millisecond
+}
+
+// MaxLaunchFailures 返回多开连续启动失败熔断阈值（0 = 关闭）。
+func (c Config) MaxLaunchFailures() int {
+	return NormalizeMaxLaunchFailures(c.MaxLaunchFailuresLimit)
 }
 
 // AutoSaveScreenshotsEnabled 自动保存游戏截图与录屏的开关，未设置时默认开启。

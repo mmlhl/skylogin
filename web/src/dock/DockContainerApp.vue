@@ -3,6 +3,7 @@
     <!-- 顶部容器标题栏（34px） -->
     <header class="dock-titlebar" @mousedown="onTitleMouseDown" @dblclick="controlWindow('max')">
       <div class="dock-title-left">
+        <AppLogo class="dock-brand-logo" :size="14" variant="mark" />
         <span class="dock-status-dot" :class="{ motion: inMotion }" :title="inMotion ? '调整布局中' : '已吸附贴合'"></span>
         <span class="dock-origin-badge" :class="{ detached: !isOrigin }">
           {{ isOrigin ? "原" : originName ? `分窗 · ${originName}` : "分窗" }}
@@ -212,7 +213,7 @@
                     height: `${Math.max(20, sl.viewportRect.h)}px`,
                   }"
                 >
-                  <div v-if="inMotion && slotSnapshots[sl.pid]" class="slot-frozen-wrap">
+                  <div v-if="showSnapshots && slotSnapshots[sl.pid]" class="slot-frozen-wrap">
                     <img class="slot-frozen-img" :src="slotSnapshots[sl.pid]" draggable="false" alt="" />
                     <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                   </div>
@@ -314,7 +315,7 @@
                   </div>
                 </div>
                 <div class="slot-viewport" :data-slot-pid="slot.pid">
-                  <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                  <div v-if="showSnapshots && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
                     <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
                     <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                   </div>
@@ -416,7 +417,7 @@
                     </div>
                   </div>
                   <div class="slot-viewport" :data-slot-pid="slot.pid">
-                    <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                    <div v-if="showSnapshots && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
                       <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
                       <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                     </div>
@@ -477,7 +478,7 @@
                 </div>
               </div>
               <div class="slot-viewport" :data-slot-pid="slot.pid">
-                <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                <div v-if="showSnapshots && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
                   <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
                   <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                 </div>
@@ -552,7 +553,7 @@
                     </div>
                   </div>
                   <div class="slot-viewport" :data-slot-pid="slot.pid">
-                    <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                    <div v-if="showSnapshots && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
                       <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
                       <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                     </div>
@@ -653,7 +654,7 @@
                   </div>
                 </div>
                 <div class="slot-viewport" :data-slot-pid="slot.pid">
-                  <div v-if="inMotion && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
+                  <div v-if="showSnapshots && slotSnapshots[slot.pid]" class="slot-frozen-wrap">
                     <img class="slot-frozen-img" :src="slotSnapshots[slot.pid]" draggable="false" alt="" />
                     <span class="slot-frozen-badge">调整中 · 松手贴合</span>
                   </div>
@@ -731,6 +732,7 @@
 
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from "vue";
+import AppLogo from "../components/AppLogo.vue";
 import {
   SIDE_LABEL,
   addSidebar,
@@ -778,6 +780,8 @@ declare global {
     __dockSetCover?: (active: boolean) => Promise<void> | void;
     __dockSetMotion?: (active: boolean) => Promise<void> | void;
     __dockSyncSlots?: (payloadJson: string) => Promise<void> | void;
+    __dockSyncSlotsAnimated?: (payloadJson: string, focusPid: number) => Promise<void> | void;
+    __dockCloseWithGames?: () => Promise<void> | void;
     __dockFocusGame?: (pid: number) => Promise<void> | void;
     __dockControl?: (action: "min" | "max" | "close") => Promise<void> | void;
     __dockSetTitle?: (title: string) => Promise<void> | void;
@@ -865,6 +869,10 @@ let toastTimer: number | null = null;
 let savedWs: DockWorkspaceState | null = null;
 let savedPreset: PresetId = "auto";
 let savedPristine = false;
+
+const showSnapshots = computed(
+  () => inMotion.value || Boolean(openMenu.value) || saveModalOpen.value
+);
 
 const totalSlotCount = computed(() => {
   let n = ws.value.centerSlots.length;
@@ -1099,6 +1107,8 @@ function commitRename() {
 
 function onTitleMouseDown(e: MouseEvent) {
   if (e.button !== 0) return;
+  e.preventDefault();
+  window.getSelection()?.removeAllRanges();
   closeMenus();
   window.__dockStartDrag?.();
 }
@@ -1124,14 +1134,19 @@ function markManuallyAdjusted() {
  * （只往容器记录存内存快照，要点「保存」才写回启动组）；false = 非手动动作（重置、
  * 指令 setRect、自动切主位），不碰未保存标记。
  */
-async function applyWorkspace(next: DockWorkspaceState, forceSync = false, persist = true) {
+async function applyWorkspace(
+  next: DockWorkspaceState,
+  forceSync = false,
+  persist = true,
+  animateFocusPid = 0
+) {
   ws.value = next;
   if (persist && !autoSwapping) {
     markManuallyAdjusted();
   }
   persistLayout(false);
   await nextTick();
-  performSyncSlots(forceSync);
+  performSyncSlots(forceSync, animateFocusPid > 0, animateFocusPid);
 }
 
 function cloneWorkspace(state: DockWorkspaceState): DockWorkspaceState {
@@ -1264,7 +1279,8 @@ function onMoveSlot(pid: number, target: DockZoneId) {
 }
 
 function onSwapPrimary(pid: number) {
-  applyWorkspace(swapSlotWithPrimary(ws.value, pid));
+  focusedPid.value = pid;
+  void applyWorkspace(swapSlotWithPrimary(ws.value, pid), true, true, pid);
 }
 
 function toggleAutoSwap() {
@@ -1465,12 +1481,24 @@ async function onCloseGame(slot: DockSlotItem) {
 
 async function onCloseContainer() {
   if (isMock) return;
-  await fetch("/api/dock/close-container", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ dockId: ws.value.dockId, stopGames: true }),
-  });
-  controlWindow("close");
+  try {
+    const resp = await fetch("/api/dock/close-container", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ dockId: ws.value.dockId, stopGames: true }),
+    });
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    controlWindow("close");
+  } catch {
+    // 后端不可达时通过宿主本地校验 sky.exe 并联动结束游戏进程，避免留下孤儿窗口
+    if (window.__dockCloseWithGames) {
+      await window.__dockCloseWithGames();
+    } else {
+      controlWindow("close");
+    }
+  }
 }
 
 function allMockSlots(): DockSlotItem[] {
@@ -1659,7 +1687,7 @@ function scheduleSyncSlots(delayMs = 50, force = false) {
   }, delayMs);
 }
 
-function performSyncSlots(force = false) {
+function performSyncSlots(force = false, animate = false, focusPid = 0) {
   if (inMotion.value) return;
   const visibleMap = new Map<number, DOMRect>();
   const nextSizes: Record<number, { w: number; h: number }> = {};
@@ -1718,6 +1746,7 @@ function performSyncSlots(force = false) {
       return {
         pid: sl.pid,
         hwnd: sl.hwnd,
+        primary: Boolean(sl.isPrimary),
         visible: Boolean(r && r.width > 20 && r.height > 20),
         x: r ? r.left : 0,
         y: r ? r.top : 0,
@@ -1737,7 +1766,11 @@ function performSyncSlots(force = false) {
   }
   const changed = sig !== lastSyncSig;
   lastSyncSig = sig;
-  window.__dockSyncSlots(JSON.stringify(payload));
+  if (animate && window.__dockSyncSlotsAnimated) {
+    window.__dockSyncSlotsAnimated(JSON.stringify(payload), focusPid);
+  } else {
+    window.__dockSyncSlots(JSON.stringify(payload));
+  }
   if (changed) {
     reportSlotRects(payload);
   }
@@ -2063,7 +2096,13 @@ onBeforeUnmount(() => {
   min-width: 0;
 }
 
+.dock-brand-logo {
+  /* 容器顶栏标识不拦截鼠标事件，保持拖拽与双击最大化手感 */
+  pointer-events: none;
+}
+
 .dock-status-dot {
+  flex-shrink: 0;
   width: 7px;
   height: 7px;
   border-radius: 50%;
@@ -2653,10 +2692,11 @@ onBeforeUnmount(() => {
   border-radius: 4px;
   overflow: hidden;
   background: #09090a;
+  transition: border-color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .dock-slot.focused {
-  border-color: rgba(255, 255, 255, 0.28);
+  border-color: rgba(216, 180, 124, 0.46);
 }
 
 .dock-slot.primary {
@@ -2682,6 +2722,7 @@ onBeforeUnmount(() => {
   background: #161619;
   border-bottom: 1px solid rgba(255, 255, 255, 0.08);
   cursor: pointer;
+  transition: background 0.24s cubic-bezier(0.4, 0, 0.2, 1), border-color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
 .dock-shell.play-mode .slot-bar {
@@ -2695,16 +2736,39 @@ onBeforeUnmount(() => {
   border-bottom-color: rgba(216, 180, 124, 0.35);
 }
 
+.dock-slot.focused .slot-bar {
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.22) 0%, rgba(216, 180, 124, 0.08) 100%);
+  border-bottom-color: rgba(216, 180, 124, 0.42);
+}
+
 .slot-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
   font-size: 11px;
   color: #f4f2ef;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  transition: color 0.24s cubic-bezier(0.4, 0, 0.2, 1);
+}
+
+.dock-slot.focused .slot-title::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: #d8b47c;
+  flex-shrink: 0;
 }
 
 .dock-slot.primary .slot-title {
   color: #d8b47c;
+  font-weight: 600;
+}
+
+.dock-slot.focused .slot-title {
+  color: #f7dfb8;
   font-weight: 600;
 }
 
@@ -2866,7 +2930,7 @@ onBeforeUnmount(() => {
 .slot-frozen-img {
   width: 100%;
   height: 100%;
-  object-fit: fill;
+  object-fit: cover;
   display: block;
   user-select: none;
   pointer-events: none;

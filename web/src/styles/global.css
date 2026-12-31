@@ -43,6 +43,16 @@ body,
 #app {
   height: 100%;
   margin: 0;
+  /* 默认禁止误选界面文字，输入框与代码区域按需开启 */
+  user-select: none;
+}
+
+input,
+textarea,
+code,
+pre,
+[contenteditable="true"] {
+  user-select: text;
 }
 
 body {

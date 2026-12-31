@@ -3,6 +3,7 @@ package app
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -568,6 +569,7 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 	}
 
 	names := make([]string, 0, len(picked))
+	var breakerErr error
 	for i, acc := range picked {
 		if i > 0 && stagger > 0 {
 			time.Sleep(stagger)
@@ -575,18 +577,29 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 		_, err := launchAt(acc, dev, tickets[i], channels[i], installs[i], ovMode, ovFps, orderBase+int64(i), true)
 		if err != nil {
 			logf("多开：启动 %s 失败: %v", displayName(acc), err)
+			if errors.Is(err, ErrLaunchCircuitOpen) {
+				breakerErr = err
+				setLaunchAlert("已触发多开失败熔断保护", err.Error())
+				break
+			}
 			continue
 		}
 		markAccountLaunched(accountKey(acc), "")
 		names = append(names, displayName(acc))
 	}
 	if len(names) < 1 {
+		if breakerErr != nil {
+			return "", breakerErr
+		}
 		return "", fmt.Errorf("没有账号启动成功（启动失败）")
 	}
 	// 启动成功后顺手滚一次会话凭证（和单开一致）。被寄宿的号如果自己那份
 	// 已经失效，这里会走寄宿续期把它养回来，下次就不用再靠槽位票。
 	rollAfterMultiLaunch(picked)
 	ArmMouseArbiter()
+	if breakerErr != nil {
+		return fmt.Sprintf("已启动 %d/%d 个客户端：%s（其余已因连续失败熔断暂停）", len(names), len(picked), strings.Join(names, "、")), nil
+	}
 	return fmt.Sprintf("已启动 %d 个客户端：%s", len(names), strings.Join(names, "、")), nil
 }
 

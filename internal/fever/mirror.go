@@ -267,26 +267,9 @@ func ProcessesFrom(gameDir string) []uint32 {
 	return out
 }
 
-var (
-	modkernel32                    = windows.NewLazySystemDLL("kernel32.dll")
-	procQueryFullProcessImageNameW = modkernel32.NewProc("QueryFullProcessImageNameW")
-)
-
 // procPath 取进程的完整镜像路径（权限不足时返回空）。
 func procPath(pid uint32) string {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(h)
-	buf := make([]uint16, 1024)
-	size := uint32(len(buf))
-	r, _, _ := procQueryFullProcessImageNameW.Call(uintptr(h), 0,
-		uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)))
-	if r == 0 {
-		return ""
-	}
-	return syscall.UTF16ToString(buf[:size])
+	return queryProcessImagePath(pid)
 }
 
 // HumanSize 把字节数变成 5.1 GB 这种形式。
@@ -367,8 +350,12 @@ func ExitCodeOf(pid uint32) (uint32, bool) {
 	return code, true
 }
 
-// KillProcessTree 结束一个进程及其所有子进程（镜像安装下的 webview 浏览器等）。
+// KillProcessTree 结束光遇进程（sky.exe）及其所有子进程（镜像安装下的 webview 浏览器等）。
+// 若目标 PID 已退出或被非 sky.exe 进程复用，则安全跳过以防误杀。
 func KillProcessTree(pid uint32) error {
+	if pid == 0 || !ProcessAlive(pid) || !isSkyProcess(pid) {
+		return nil
+	}
 	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
 		return err
@@ -379,13 +366,24 @@ func KillProcessTree(pid uint32) error {
 	var entry windows.ProcessEntry32
 	entry.Size = uint32(unsafe.Sizeof(entry))
 	for err = windows.Process32First(snap, &entry); err == nil; err = windows.Process32Next(snap, &entry) {
-		children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
+		if entry.ProcessID != 0 && entry.ParentProcessID != 0 && entry.ProcessID != entry.ParentProcessID {
+			children[entry.ParentProcessID] = append(children[entry.ParentProcessID], entry.ProcessID)
+		}
 	}
 
+	visited := make(map[uint32]bool)
 	var kill func(uint32)
 	kill = func(p uint32) {
+		if p == 0 || visited[p] {
+			return
+		}
+		visited[p] = true
 		for _, c := range children[p] {
 			kill(c)
+		}
+		if p == pid {
+			_, _ = terminateIfSkyProcess(p)
+			return
 		}
 		if h, e := windows.OpenProcess(windows.PROCESS_TERMINATE, false, p); e == nil {
 			_ = windows.TerminateProcess(h, 1)
@@ -393,11 +391,6 @@ func KillProcessTree(pid uint32) error {
 		}
 	}
 	kill(pid)
-	// 主进程一定杀（递归里已经包含，这里兜底）
-	if h, e := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid); e == nil {
-		_ = windows.TerminateProcess(h, 1)
-		windows.CloseHandle(h)
-	}
 	return nil
 }
 

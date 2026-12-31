@@ -38,6 +38,8 @@ const (
 // 选择器不匹配，无副作用。
 func VivoLoginScript(target string) string {
 	return `(function () {
+  var __skyHost = (location.hostname || "").toLowerCase();
+  if (!/(^|\.)(vivo\.com\.cn|vivo\.com|163\.com|netease\.com)$/.test(__skyHost)) return;
   if (window.__skyVivoHooked) return;
   window.__skyVivoHooked = true;
 

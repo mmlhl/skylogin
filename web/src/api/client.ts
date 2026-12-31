@@ -11,12 +11,32 @@
  *   - 这里：加一个请求函数
  *   - types.ts：补上返回结构
  */
-import type { ApiResult, AppState, GameUpdateView, GroupView } from "./types";
+import type {
+  ApiResult,
+  AppState,
+  GameUpdateView,
+  GroupView,
+  InstallMode,
+  InstallModeUpdateRequest,
+  InstallNewerAction,
+  InstallOlderAction,
+  ProvenanceInfo,
+  ProvenanceResult,
+} from "./types";
 import type {
   LayoutRequest,
   LayoutPlan,
   MultiLaunchFreeOptions,
 } from "../shellkit/contract";
+
+export type {
+  InstallMode,
+  InstallModeUpdateRequest,
+  InstallNewerAction,
+  InstallOlderAction,
+  ProvenanceInfo,
+  ProvenanceResult,
+};
 
 export type LaunchResult = ApiResult<{
   needConfirm?: boolean;
@@ -47,41 +67,6 @@ export interface ReleaseChangelogItem {
   build: number;
   changelog: string;
   published_at?: string;
-}
-
-/** Sigstore 官方构建溯源校验结果 */
-export interface ProvenanceResult {
-  status: "verified" | "disabled" | "dev" | "unverified" | "mismatch";
-  summary: string;
-  detail?: string;
-  sha256?: string;
-  repo?: string;
-  workflow?: string;
-  commit_sha?: string;
-  run_url?: string;
-  version?: string;
-  build?: number;
-  verified_at?: string;
-  from_cache?: boolean;
-}
-
-/** 当前运行程序的正版与构建溯源信息（对应 /api/release/provenance） */
-export interface ProvenanceInfo {
-  ok: boolean;
-  message?: string;
-  provenance: ProvenanceResult;
-  provenanceEnabled: boolean;
-  trustedRepo: string;
-  managedPath: string;
-  isManaged: boolean;
-  wasOfficialOrigin: boolean;
-  installMode?: "" | "managed" | "portable";
-  olderAction?: "" | "launch_managed";
-  newerAction?: "" | "auto_replace";
-  currentExe?: string;
-  isDevBuild?: boolean;
-  launcherShortcutExists?: boolean;
-  launcherShortcutPath?: string;
 }
 
 /** 应用内更新下载与校验状态（对应 /api/release/download(/status)） */
@@ -312,17 +297,17 @@ export const api = {
       `/api/release/provenance?refresh=${refresh ? "1" : "0"}`,
     ),
 
-  /** 设置启动器运行模式或更新版本冲突处理策略 */
-  releaseSetInstallMode: (opts: {
-    mode?: "" | "managed" | "portable";
-    olderAction?: "" | "launch_managed";
-    newerAction?: "" | "auto_replace";
-    resetRemembered?: boolean;
-    migrateNow?: boolean;
-  }) =>
+  /** 设置启动器运行模式、更新冲突处理策略、迁移切换或清理旧固定副本 */
+  releaseSetInstallMode: (opts: InstallModeUpdateRequest) =>
     request<ProvenanceInfo & { message?: string }>("/api/release/install-mode", {
       method: "POST",
       body: JSON.stringify(opts),
+    }),
+
+  /** 清理固定位置的旧托管副本（当前不能从固定位置运行） */
+  cleanManagedCopy: () =>
+    request<ProvenanceInfo & { message?: string }>("/api/install/clean-managed", {
+      method: "POST",
     }),
 
   /** 开始应用内下载更新包 */

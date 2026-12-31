@@ -328,7 +328,7 @@ func ActivatedByUserClick(hwnd uintptr) bool {
 		return false
 	}
 	k, _, _ := procGetAsyncKeyState.Call(vkLButton)
-	lbDown := k&0x8000 != 0
+	lbDown := k&0x8001 != 0
 	var pt point
 	if r, _, _ := procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt))); r == 0 {
 		return lbDown

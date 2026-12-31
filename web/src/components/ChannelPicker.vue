@@ -12,6 +12,7 @@
  */
 import { computed, ref, watch } from "vue";
 import { ChevronLeft, ChevronRight, Info, ShieldCheck, X } from "lucide-vue-next";
+import ChannelIcon from "./ChannelIcon.vue";
 import type { LoginEntryView, LoginMethodView } from "../api/types";
 
 type ExtendedLoginEntry = LoginEntryView & {
@@ -224,6 +225,7 @@ const activeBanner = computed(() => {
   if (!entry) return null;
   const meta = resolveMeta(entry);
   return {
+    id: entry.id,
     initial: entry.initial,
     label: entry.label,
     tone: meta.tone,
@@ -390,7 +392,9 @@ function close() {
                 class="entry"
                 @click="onPickLevel1(card)"
               >
-                <span class="entry-ico" :class="`tone-${card.tone}`">{{ card.entry.initial }}</span>
+                <span class="entry-ico" :class="`tone-${card.tone}`">
+                  <ChannelIcon :channel="card.entry.id" :size="20" tinted />
+                </span>
                 <span class="entry-main">
                   <span class="entry-top">
                     <b class="entry-name">{{ card.cleanLabel }}</b>
@@ -418,7 +422,7 @@ function close() {
           <div v-if="activeBanner" class="info-banner">
             <div class="banner-top">
               <span class="entry-ico sm" :class="`tone-${activeBanner.tone}`">
-                {{ activeBanner.initial }}
+                <ChannelIcon :channel="activeBanner.id" :size="17" tinted />
               </span>
               <div class="banner-head">
                 <div class="banner-title">

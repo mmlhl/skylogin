@@ -341,7 +341,7 @@ func presetValidID(preset string) bool {
 }
 
 // SolvePreset 按预设求解每个启动槽位的落位。
-// keys 是启动槽位顺序；primaryKeys 是用户标了 ★ 的账号（主位 = 第一个标了 ★ 的，没有则 keys[0]）。
+// keys 是启动槽位顺序；primaryKeys 是主位偏好列表（主位 = 第一个命中 primaryKeys 的，没有则 keys[0]）。
 // 返回的 items 顺序与 keys 一致；top / right 是两条栏的厚度（无栏为 0）。
 // preset 只接受 auto/top/right/dual/grid；其它返回错误。
 func SolvePreset(preset string, keys []string, w, h float64, c Chrome, primaryKeys []string, target float64) (PresetResult, error) {
@@ -353,14 +353,14 @@ func SolvePreset(preset string, keys []string, w, h float64, c Chrome, primaryKe
 		return PresetResult{Preset: preset, Items: nil, Top: 0, Right: 0, CenterCols: 1}, nil
 	}
 
-	primarySet := make(map[string]bool, len(primaryKeys))
-	for _, k := range primaryKeys {
-		primarySet[k] = true
+	keySet := make(map[string]bool, len(keys))
+	for _, k := range keys {
+		keySet[k] = true
 	}
 	main := keys[0]
-	for _, k := range keys {
-		if primarySet[k] {
-			main = k
+	for _, pk := range primaryKeys {
+		if keySet[pk] {
+			main = pk
 			break
 		}
 	}
@@ -382,11 +382,20 @@ func SolvePreset(preset string, keys []string, w, h float64, c Chrome, primaryKe
 		// 两个主位并排；辅窗按 planAuto(centerCols=2) 分给顶栏 / 右栏
 		var second string
 		hasSecond := false
-		for _, k := range keys {
-			if k != main {
-				second = k
+		for _, pk := range primaryKeys {
+			if pk != main && keySet[pk] {
+				second = pk
 				hasSecond = true
 				break
+			}
+		}
+		if !hasSecond {
+			for _, k := range keys {
+				if k != main {
+					second = k
+					hasSecond = true
+					break
+				}
 			}
 		}
 		centerList = []string{main}

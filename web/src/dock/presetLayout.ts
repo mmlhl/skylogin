@@ -341,7 +341,7 @@ function pickGridCols(n: number, w: number, h: number, c: Chrome, target: number
 
 /**
  * 按预设求解每个启动槽位的落位。
- * keys 是启动槽位顺序；primaryKeys 是用户标了 ★ 的账号（主位 = primary[0]，没有则 keys[0]）。
+ * keys 是启动槽位顺序；primaryKeys 是主位偏好列表（主位 = 第一个命中 primaryKeys 的，没有则 keys[0]）。
  * 返回的 items 顺序与 keys 一致；top / right 是两条栏的厚度（供页面设 sizePx，无栏为 0）。
  */
 export function solvePreset(
@@ -358,9 +358,8 @@ export function solvePreset(
   const c = chrome;
   if (n === 0) return { preset, items: [], top: 0, right: 0, centerCols: 1 };
 
-  const primarySet = new Set(primaryKeys);
-  const marked = keyList.filter((k) => primarySet.has(k));
-  const main = marked.length > 0 ? marked[0] : keyList[0];
+  const keySet = new Set(keyList);
+  const main = primaryKeys.find((k) => keySet.has(k)) ?? keyList[0];
 
   let centerList: string[];
   let topList: string[];
@@ -379,7 +378,9 @@ export function solvePreset(
     cols = pickGridCols(n, w, h, c, target);
   } else if (preset === 'dual') {
     // 两个主位并排；辅窗按 planAuto(centerCols=2) 分给顶栏 / 右栏
-    const second = keyList.find((k) => k !== main);
+    const second =
+      primaryKeys.find((k) => k !== main && keySet.has(k)) ??
+      keyList.find((k) => k !== main);
     centerList = second === undefined ? [main] : [main, second];
     const aux = keyList.filter((k) => k !== main && k !== second);
     // 辅窗只有 n-2 个：按「1 个占位主位 + 辅窗」的数量去算 k / m，主区再左右均分成两个主位

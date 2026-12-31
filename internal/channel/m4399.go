@@ -291,6 +291,8 @@ func M4399RefreshByState(dev M4399Device, state string) (M4399Login, error) {
 //   - uid / state / access_token 在页面正文的 JSON 里
 func M4399LoginScript() string {
 	return `(function () {
+  var __skyHost = (location.hostname || "").toLowerCase();
+  if (!/(^|\.)(4399\.com|4399api\.com|4399pk\.com|163\.com|netease\.com)$/.test(__skyHost)) return;
   if (window.__skyM4399Hooked) return;
   window.__skyM4399Hooked = true;
 

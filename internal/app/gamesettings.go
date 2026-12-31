@@ -12,6 +12,7 @@ package app
 // 对单开完全没有作用——用户改完点启动，游戏还是老样子，看起来就像"没保存"。
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -78,22 +79,29 @@ func backupOnce(src, dst string) {
 // 只写用户明确设过的项：三项都空（跟随游戏）时一个字节都不动。
 // 改之前先把原件备份到 %APPDATA%\SkyLogin\profiles\<账号>\preferences.sav.orig。
 func applySingleLaunchPrefs(acc Account, gameDir string) {
-	mode, fps, display := acc.QualityMode, acc.QualityFps, acc.DisplayMode
+	mode, fps, display := prefs.NormalizeQualityMode(acc.QualityMode), acc.QualityFps, acc.DisplayMode
 	if mode == "" && fps <= 0 && display == "" {
 		return // 全跟随游戏
 	}
 	p := prefsPathOf(gameDir)
 	b, err := os.ReadFile(p)
+	existed := true
 	if err != nil {
-		// 游戏还没在这个目录跑过（没有 data 目录）：等它自己建，别硬造一份。
-		logf("单开游戏设置：还没有 %s，跳过（游戏第一次运行后会生成）", p)
-		return
+		if !errors.Is(err, os.ErrNotExist) {
+			logf("单开游戏设置：读取 %s 失败（%v），跳过", p, err)
+			return
+		}
+		// 首次运行尚无 preferences.sav：使用合法空 PREF v2 模板初始化并预写
+		b = prefs.EmptyPrefBlob()
+		existed = false
 	}
-	backupOnce(p, filepath.Join(accountProfileDir(accountKey(acc)), "preferences.sav.orig"))
+	if existed {
+		backupOnce(p, filepath.Join(accountProfileDir(accountKey(acc)), "preferences.sav.orig"))
+	}
 
 	fullscreen := display == "fullscreen"
 	if display == "" {
-		// 没设显示方式：保留游戏当前的值，只改画质 / 帧率。
+		// 没设显示方式：保留游戏当前的值，只改画质 / 帧率；首开无原件时默认窗口。
 		cur, cerr := prefs.ReadValue(b, prefs.KeyFullscreen)
 		if cerr == nil {
 			fullscreen = cur != 0
@@ -102,6 +110,10 @@ func applySingleLaunchPrefs(acc Account, gameDir string) {
 	out, perr := prefs.ApplyMultiDefaults(b, fullscreen, mode, fps)
 	if perr != nil {
 		logf("单开游戏设置预写失败（%v），本次按游戏原设置启动", perr)
+		return
+	}
+	if merr := os.MkdirAll(filepath.Dir(p), 0o755); merr != nil {
+		logf("单开游戏设置创建目录失败: %v", merr)
 		return
 	}
 	if werr := os.WriteFile(p, out, 0o644); werr != nil {

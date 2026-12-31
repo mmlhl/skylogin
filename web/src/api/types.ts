@@ -122,7 +122,7 @@ export interface AccountView {
 
 /** 华为扫码登录的进度 */
 export interface LoginState {
-  status: "idle" | "waiting" | "scanned" | "success" | "error";
+  status: "idle" | "waiting" | "scanned" | "ok" | "success" | "error";
   message: string;
   /** 二维码图片（data URL） */
   qr: string;
@@ -435,4 +435,65 @@ export interface GroupView {
   }[];
   /** 未落库的临时组（预览草稿） */
   isTemp?: boolean;
+}
+
+/** 启动器运行模式（"" 表示尚未选定，首次弹窗决定） */
+export type InstallMode = "" | "managed" | "portable";
+
+/** 手动打开旧版启动器时的处理策略 */
+export type InstallOlderAction = "" | "launch_managed";
+
+/** 手动打开新版启动器时的处理策略 */
+export type InstallNewerAction = "" | "auto_replace";
+
+/** Sigstore 官方构建溯源校验结果 */
+export interface ProvenanceResult {
+  status: "verified" | "disabled" | "dev" | "unverified" | "mismatch";
+  summary: string;
+  detail?: string;
+  sha256?: string;
+  repo?: string;
+  workflow?: string;
+  commit_sha?: string;
+  run_url?: string;
+  version?: string;
+  build?: number;
+  verified_at?: string;
+  from_cache?: boolean;
+}
+
+/** 当前运行程序的正版溯源、托管位置与桌面快捷方式状态（对应 /api/release/provenance） */
+export interface ProvenanceInfo {
+  ok: boolean;
+  message?: string;
+  provenance: ProvenanceResult;
+  provenanceEnabled: boolean;
+  trustedRepo: string;
+  managedPath: string;
+  isManaged: boolean;
+  managedCopyExists?: boolean;
+  wasOfficialOrigin: boolean;
+  installMode?: InstallMode;
+  olderAction?: InstallOlderAction;
+  newerAction?: InstallNewerAction;
+  currentExe?: string;
+  isDevBuild?: boolean;
+  inVolatileDir?: boolean;
+  launcherShortcutExists?: boolean;
+  launcherShortcutPath?: string;
+  launcherShortcutTarget?: string;
+  launcherShortcutStale?: boolean;
+  expectedShortcutTarget?: string;
+}
+
+/** 修改运行模式、冲突策略、迁移切换或清理旧固定副本请求体（对应 /api/release/install-mode） */
+export interface InstallModeUpdateRequest {
+  mode?: InstallMode;
+  olderAction?: InstallOlderAction;
+  newerAction?: InstallNewerAction;
+  resetRemembered?: boolean;
+  migrateNow?: boolean;
+  launchMigrated?: boolean;
+  updateShortcut?: boolean;
+  cleanManaged?: boolean;
 }

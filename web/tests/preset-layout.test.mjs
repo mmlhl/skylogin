@@ -197,6 +197,17 @@ test('dual 主区恰好 2 个且第一个是主位（n ≥ 2），单窗口退�
   const a3Item = markedCenter.find((it) => it.key === 'a3');
   const a1Item = markedCenter.find((it) => it.key === 'a1');
   assert.ok(a3Item.rect.x < a1Item.rect.x, '主位应占主区左侧槽位');
+  // 传入 2 个 primaryKeys（且第 2 个不是列表首元素 a1）：应分别落到双主位左右两侧
+  const dualPrimary = solvePreset('dual', keysOf(5), 1266, 784, DOCK_CHROME, ['missing', 'a4', 'a3', 'a1']);
+  const dualCenter = dualPrimary.items.filter((it) => it.zone === 'center');
+  assert.deepEqual(
+    dualCenter.map((it) => it.key).sort(),
+    ['a3', 'a4'],
+  );
+  assert.equal(dualPrimary.centerCols, 2);
+  const dpMain = dualCenter.find((it) => it.key === 'a4');
+  const dpSecond = dualCenter.find((it) => it.key === 'a3');
+  assert.ok(dpMain.rect.x < dpSecond.rect.x, '第一主位 a4 应在第二主位 a3 左侧');
   // n=1：退化 1 列
   const single = solvePreset('dual', ['a1'], 1266, 784, DOCK_CHROME);
   assert.deepEqual(single.items.map((it) => it.zone), ['center']);

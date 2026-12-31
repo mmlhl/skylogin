@@ -119,8 +119,8 @@ func OpenWebView(url, title, dataPath string, width, height uint, hooks WebViewH
 // 单独做成一个函数是因为网页登录跑在子进程里（一个进程一个 WebView2），
 // 主界面的窗口和它不能共用同一个消息循环。
 //
-// hidden = true 时窗口不可见（静默续期用）：加载、脚本、网络照常，只是用户
-// 看不到。做法是创建后立刻挪到屏幕外并隐藏（makeSilent）。
+// hidden = false 时使用纯 GDI 无边框深色自绘标题栏父窗托管 WebView2，
+// 彻底解决浅色系统主题下标题栏反白问题；hidden = true 时保持原隐藏工具窗模式（静默续期用）。
 func OpenWebLogin(url, title, dataPath string, width, height uint, script string, onPayload func(string), onWindow func(hwnd uintptr), hidden bool) error {
 	if width == 0 {
 		width = 520
@@ -128,6 +128,23 @@ func OpenWebLogin(url, title, dataPath string, width, height uint, script string
 	if height == 0 {
 		height = 760
 	}
+
+	// 追加抗自动化参数（保留环境变量中的原有参数，退出时恢复原值）
+	prevArgs, hadPrevArgs := os.LookupEnv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+	mergedArgs := mergeAdditionalBrowserArgs(prevArgs, "--disable-blink-features=AutomationControlled")
+	_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", mergedArgs)
+	defer func() {
+		if hadPrevArgs {
+			_ = os.Setenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", prevArgs)
+		} else {
+			_ = os.Unsetenv("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS")
+		}
+	}()
+
+	if !hidden {
+		return openFramelessWebLogin(url, title, dataPath, width, height, script, onPayload, onWindow)
+	}
+
 	w := webview2.NewWithOptions(webview2.WebViewOptions{
 		Debug:     false,
 		DataPath:  filepath.Clean(dataPath),
@@ -146,13 +163,9 @@ func OpenWebLogin(url, title, dataPath string, width, height uint, script string
 
 	hwnd := uintptr(w.Window())
 	atomic.StoreUintptr(&mainWindowHwnd, hwnd)
-	if hidden {
-		makeSilent(hwnd)
-	}
+	defer atomic.CompareAndSwapUintptr(&mainWindowHwnd, hwnd, 0)
+	makeSilent(hwnd)
 	applyDarkFrame(hwnd)
-	if exe, err := os.Executable(); err == nil {
-		SetWindowIcon(hwnd, exe)
-	}
 
 	// 把窗口句柄交给调用方：网页里的登录按钮只认真实鼠标事件，
 	// 需要它来发系统级点击
@@ -170,9 +183,14 @@ func OpenWebLogin(url, title, dataPath string, width, height uint, script string
 	}
 	w.Navigate(url)
 
+	stopDark := make(chan struct{})
+	defer close(stopDark)
 	go func() {
-		time.Sleep(700 * time.Millisecond)
-		applyDarkFrame(hwnd)
+		select {
+		case <-stopDark:
+		case <-time.After(700 * time.Millisecond):
+			applyDarkFrame(hwnd)
+		}
 	}()
 
 	w.Run()

@@ -22,6 +22,7 @@ var (
 	shortcutExeFn        = shortcutTargetExe
 	shortcutCreateFn     = win.CreateShortcut
 	shortcutVerifyFn     = verifyShortcutFileExists
+	shortcutReadTargetFn = win.ReadShortcutTarget
 )
 
 // verifyShortcutFileExists 校验桌面快捷方式文件已真实生成且非空。
@@ -34,13 +35,14 @@ func verifyShortcutFileExists(linkPath string) bool {
 }
 
 // shortcutTargetExe 返回创建桌面快捷方式时使用的可执行文件路径。
-// 本地自编译开发版或绿色原地运行模式下始终指向当前程序自身；托管模式下优先指向数据目录托管路径。
+// 本地自编译开发版（未强制开启安装保护）或绿色原地运行模式下始终指向当前程序自身；托管模式下优先指向数据目录托管路径。
 func shortcutTargetExe() (string, error) {
-	curExe, err := os.Executable()
+	curExe, err := osExecutableFn()
 	if err != nil {
 		return "", err
 	}
-	if buildNumber() <= 0 {
+	curExe = filepath.Clean(curExe)
+	if buildNumber() <= 0 && os.Getenv("SKYLOGIN_FORCE_INSTALL") != "1" {
 		return curExe, nil
 	}
 	if readInstallPrefs().Mode == InstallModePortable {
@@ -50,7 +52,7 @@ func shortcutTargetExe() (string, error) {
 	if sameFilePath(curExe, managed) {
 		return managed, nil
 	}
-	if st, err := os.Stat(managed); err == nil && !st.IsDir() {
+	if fileExists(managed) {
 		return managed, nil
 	}
 	return curExe, nil
@@ -136,14 +138,27 @@ func launcherShortcutLinkPath(desktopDir string) string {
 	return filepath.Join(desktopDir, launcherShortcutTitle+".lnk")
 }
 
-// launcherDesktopShortcutStatus 检测桌面是否已存在启动器快捷方式，并返回期望路径与存在状态。
-func launcherDesktopShortcutStatus() (string, bool) {
+// launcherDesktopShortcutInfo 检测桌面是否已存在启动器快捷方式，并返回路径、存在状态与当前指向的目标路径。
+func launcherDesktopShortcutInfo() (lnkPath string, exists bool, target string) {
 	desktop, err := shortcutDesktopDirFn()
 	if err != nil || strings.TrimSpace(desktop) == "" {
-		return "", false
+		return "", false, ""
 	}
-	p := launcherShortcutLinkPath(desktop)
-	return p, shortcutVerifyFn(p)
+	lnkPath = launcherShortcutLinkPath(desktop)
+	if !shortcutVerifyFn(lnkPath) {
+		return lnkPath, false, ""
+	}
+	t, err := shortcutReadTargetFn(lnkPath)
+	if err != nil {
+		return lnkPath, true, ""
+	}
+	return lnkPath, true, strings.TrimSpace(t)
+}
+
+// launcherDesktopShortcutStatus 检测桌面是否已存在启动器快捷方式，并返回期望路径与存在状态。
+func launcherDesktopShortcutStatus() (string, bool) {
+	p, exists, _ := launcherDesktopShortcutInfo()
+	return p, exists
 }
 
 // createLauncherDesktopShortcutFor 在桌面为指定启动器路径创建快捷方式，并校验文件确实已生成。

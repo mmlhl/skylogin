@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"time"
 )
 
@@ -52,11 +53,15 @@ func StartWebLogin(targetUserID string) error {
 
 	exe, err := os.Executable()
 	if err != nil {
+		webLoginTr.set("failed", "无法获取程序路径: "+err.Error(), "", "")
+		webLoginTr.finish()
 		return err
 	}
 
-	profile := filepath.Join(dataDir(), "weblogin")
-	if err := os.MkdirAll(profile, 0o755); err != nil {
+	profile, err := prepareWebLoginProfile(targetUserID)
+	if err != nil {
+		webLoginTr.set("failed", "准备登录目录失败: "+err.Error(), "", "")
+		webLoginTr.finish()
 		return err
 	}
 	outPath := filepath.Join(dataDir(), webLoginTmpName)
@@ -74,16 +79,23 @@ func StartWebLogin(targetUserID string) error {
 		return err
 	}
 
-	go watchWebLogin(cmd, outPath, targetUserID)
+	go watchWebLogin(cmd, outPath, targetUserID, profile)
 	return nil
 }
 
 // watchWebLogin 等子进程写出结果，然后落库。
-func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID string) {
+func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID, profileDir string) {
 	defer func() {
 		webLoginTr.finish()
 		_ = os.Remove(outPath)
 	}()
+
+	stopChild := func() {
+		if cmd != nil && cmd.Process != nil {
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+		}
+	}
 
 	deadline := time.Now().Add(5 * time.Minute)
 	var result map[string]any
@@ -101,10 +113,11 @@ func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID string) {
 	}
 
 	if result == nil {
-		_ = cmd.Process.Kill()
+		stopChild()
 		setState("failed", "登录超时，请重试", "", "")
 		return
 	}
+	stopChild()
 
 	ok, _ := result["ok"].(bool)
 	if !ok {
@@ -128,6 +141,8 @@ func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID string) {
 
 	// 防串号：给已有账号刷新时，必须还是同一个账号
 	if targetUserID != "" && targetUserID != userID {
+		// 避免把 B 账号的 Cookie 留在 A 账号的会话目录里
+		_ = os.RemoveAll(profileDir)
 		setState("failed",
 			fmt.Sprintf("登录的账号与要刷新的账号不一致（期望 %s，实际 %s），已取消", targetUserID, userID),
 			account, userID)
@@ -165,6 +180,10 @@ func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID string) {
 	if err := saveAccount(acc); err != nil {
 		setState("failed", "保存账号失败: "+err.Error(), account, userID)
 		return
+	}
+	// 全新添加账号从 add 临时目录迁移到账号专属目录，后续刷新即可复用该会话做 silenceLogin
+	if profileDir != "" && profileDir != webLoginProfileDir(userID) {
+		adoptWebLoginProfile(profileDir, userID)
 	}
 	_ = setCurrent(acc.PlayerID)
 	clearAuthHintForAccount(acc)
@@ -205,6 +224,8 @@ func findAccountByUserID(userID string) (Account, bool) {
 //  5. 拿到 user_token 后通过 window.__skyloginPayload 回传给 Go
 func WebLoginScript() string {
 	return `(function () {
+  var __skyHost = (location.hostname || "").toLowerCase();
+  if (!/(^|\.)(163\.com|netease\.com)$/.test(__skyHost)) return;
   if (window.__skyloginStarted) return;
   window.__skyloginStarted = true;
 
@@ -366,9 +387,58 @@ func webLoginRoot() string { return filepath.Join(dataDir(), "weblogin") }
 // 导致"刷新 A 的凭证却拿到 B 的会话"这种串号问题。
 func webLoginProfileDir(userID string) string {
 	if userID == "" {
-		return filepath.Join(webLoginRoot(), "_new")
+		return filepath.Join(webLoginRoot(), "add")
 	}
 	return filepath.Join(webLoginRoot(), sanitizeDirName(userID))
+}
+
+// prepareWebLoginProfile 为本次网易网页登录准备 WebView2 数据目录：
+// 全新添加（targetUserID==""）时先清掉 weblogin/add 下残留的脏 Cookie；
+// 指定已有账号续期/重登时复用该账号专属目录，不与其他账号混用。
+func prepareWebLoginProfile(targetUserID string) (string, error) {
+	profile := webLoginProfileDir(targetUserID)
+	if targetUserID == "" {
+		_ = os.RemoveAll(profile)
+	}
+	if err := os.MkdirAll(profile, 0o755); err != nil {
+		return "", err
+	}
+	return profile, nil
+}
+
+// adoptWebLoginProfile 将全新添加登录成功后的 weblogin/add 会话目录归档到账号名下，
+// 以便后续续期/重登时 silenceLogin 能直接复用该账号自己的 Cookie。
+func adoptWebLoginProfile(dir, userID string) {
+	if userID == "" {
+		return
+	}
+	dst := webLoginProfileDir(userID)
+	if dir == "" || dir == dst {
+		return
+	}
+	for i := 0; i < 5; i++ {
+		if i > 0 {
+			time.Sleep(time.Second)
+		}
+		var oldBackup string
+		if _, err := os.Stat(dst); err == nil {
+			oldBackup = dst + ".old-" + strconv.FormatInt(time.Now().UnixNano(), 10)
+			if rerr := os.Rename(dst, oldBackup); rerr != nil {
+				continue
+			}
+		}
+		if err := os.Rename(dir, dst); err == nil {
+			if oldBackup != "" {
+				_ = os.RemoveAll(oldBackup)
+			}
+			logf("网易网页登录会话已归档到 %s", dst)
+			return
+		}
+		if oldBackup != "" {
+			_ = os.Rename(oldBackup, dst)
+		}
+	}
+	logf("网易网页登录会话归档失败（%s → %s），下次续期需重新登录", dir, dst)
 }
 
 // sanitizeDirName 把账号 id 变成安全的目录名（只保留字母数字和少数符号）。

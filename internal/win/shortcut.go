@@ -54,7 +54,11 @@ var (
 	}
 )
 
-const sldfRunAsUser = 0x00002000
+const (
+	sldfRunAsUser       = 0x00002000
+	shortcutStgmRead    = 0x0
+	shortcutSlgpRawPath = 0x4
+)
 
 type iUnknownVtbl struct {
 	QueryInterface uintptr
@@ -339,4 +343,100 @@ func CreateShortcut(opts ShortcutOptions) error {
 	}()
 
 	return <-errCh
+}
+
+func queryShortcutPath(vt *iShellLinkWVtbl, linkObj *comObj, flags uintptr) (string, int32) {
+	buf := make([]uint16, 1024)
+	hr, _, _ := syscall.SyscallN(
+		vt.GetPath,
+		uintptr(unsafe.Pointer(linkObj)),
+		uintptr(unsafe.Pointer(&buf[0])),
+		uintptr(len(buf)),
+		0,
+		flags,
+	)
+	if int32(hr) < 0 {
+		return "", int32(hr)
+	}
+	return strings.TrimSpace(windows.UTF16ToString(buf)), int32(hr)
+}
+
+// ReadShortcutTarget 通过纯 Go COM（IPersistFile::Load + IShellLinkW::GetPath）读取 .lnk 快捷方式的目标路径。
+func ReadShortcutTarget(lnkPath string) (string, error) {
+	if strings.TrimSpace(lnkPath) == "" {
+		return "", fmt.Errorf("快捷方式路径不能为空")
+	}
+
+	type readResult struct {
+		target string
+		err    error
+	}
+	resCh := make(chan readResult, 1)
+	go func() {
+		runtime.LockOSThread()
+		defer runtime.UnlockOSThread()
+
+		hr, _, _ := procTaskbarCoInitializeEx.Call(0, coinitApartmentThreaded)
+		// S_OK (0) 或 S_FALSE (1) 表示当前 STA 已就绪，需配对 CoUninitialize
+		needUninit := int32(hr) == 0 || int32(hr) == 1
+		if int32(hr) < 0 && uint32(hr) != 0x80010106 {
+			resCh <- readResult{err: fmt.Errorf("CoInitializeEx 失败: 0x%08x", uint32(hr))}
+			return
+		}
+		if needUninit {
+			defer procTaskbarCoUninitialize.Call()
+		}
+
+		var linkObj *comObj
+		hr, _, _ = procTaskbarCoCreateInstance.Call(
+			uintptr(unsafe.Pointer(&clsidShellLink)),
+			0,
+			clsctxInprocServer,
+			uintptr(unsafe.Pointer(&iidIShellLinkW)),
+			uintptr(unsafe.Pointer(&linkObj)),
+		)
+		if int32(hr) < 0 || linkObj == nil {
+			resCh <- readResult{err: fmt.Errorf("CoCreateInstance(ShellLink) 失败: 0x%08x", uint32(hr))}
+			return
+		}
+		defer comRelease(linkObj)
+
+		pfObj, hrPF := comQueryInterface(linkObj, &iidIPersistFile)
+		if hrPF < 0 || pfObj == nil {
+			resCh <- readResult{err: fmt.Errorf("QueryInterface(IPersistFile) 失败: 0x%08x", uint32(hrPF))}
+			return
+		}
+		defer comRelease(pfObj)
+
+		pfVt := (*iPersistFileVtbl)(unsafe.Pointer(pfObj.vtbl))
+		linkPtr, err := windows.UTF16PtrFromString(lnkPath)
+		if err != nil {
+			resCh <- readResult{err: err}
+			return
+		}
+		if hrLoad, _, _ := syscall.SyscallN(
+			pfVt.Load,
+			uintptr(unsafe.Pointer(pfObj)),
+			uintptr(unsafe.Pointer(linkPtr)),
+			shortcutStgmRead,
+		); int32(hrLoad) < 0 {
+			resCh <- readResult{err: fmt.Errorf("加载快捷方式失败: 0x%08x", uint32(hrLoad))}
+			return
+		}
+
+		vt := (*iShellLinkWVtbl)(unsafe.Pointer(linkObj.vtbl))
+		target, hrGet := queryShortcutPath(vt, linkObj, shortcutSlgpRawPath)
+		if hrGet < 0 || target == "" {
+			target, hrGet = queryShortcutPath(vt, linkObj, 0)
+			if hrGet < 0 {
+				resCh <- readResult{err: fmt.Errorf("读取快捷方式目标失败: 0x%08x", uint32(hrGet))}
+				return
+			}
+		}
+
+		resCh <- readResult{target: target}
+	}()
+
+	res := <-resCh
+	return res.target, res.err
 }

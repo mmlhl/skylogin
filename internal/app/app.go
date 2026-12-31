@@ -307,13 +307,16 @@ func RunUI(title string) error {
 		GetBuild:                 func() int { return buildNumber() },
 		SetReleaseState:          setReleaseState,
 		GetProvenance: CurrentProvenanceInfo,
-		UpdateInstallMode: func(mode, olderAction, newerAction *string, resetRemembered, migrateNow bool) (map[string]any, error) {
+		UpdateInstallMode: func(req web.InstallModeUpdate) (map[string]any, error) {
 			return UpdateInstallMode(InstallModeUpdate{
-				Mode:            mode,
-				OlderAction:     olderAction,
-				NewerAction:     newerAction,
-				ResetRemembered: resetRemembered,
-				MigrateNow:      migrateNow,
+				Mode:            req.Mode,
+				OlderAction:     req.OlderAction,
+				NewerAction:     req.NewerAction,
+				ResetRemembered: req.ResetRemembered,
+				MigrateNow:      req.MigrateNow,
+				LaunchMigrated:  req.LaunchMigrated,
+				UpdateShortcut:  req.UpdateShortcut,
+				CleanManaged:    req.CleanManaged,
 			})
 		},
 		StartReleaseDownload: StartAppUpdateDownload,

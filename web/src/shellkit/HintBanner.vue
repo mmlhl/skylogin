@@ -111,7 +111,8 @@ function refreshOne(it: AuthHintItem) {
   --acc: var(--demo-acc, #d8b47c);
   --warn: #e08d7c;
   position: fixed;
-  top: 8px;
+  /* 避开顶部 36px 自绘标题栏，避免与标题栏文字或按钮重叠 */
+  top: 46px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 45;

@@ -91,8 +91,8 @@ type Hooks struct {
 	SetReleaseState func(annSeen, dismissedBuild, pendingBuild int) error
 	// GetProvenance 查询当前可执行文件的官方正版构建溯源状态。
 	GetProvenance func(refresh bool) map[string]any
-	// UpdateInstallMode 更新运行模式偏好（固定位置/绿色）、版本冲突处理策略或重置冲突记住动作。
-	UpdateInstallMode func(mode, olderAction, newerAction *string, resetRemembered, migrateNow bool) (map[string]any, error)
+	// UpdateInstallMode 更新运行模式偏好（固定位置/绿色）、版本冲突处理策略、迁移重启或清理旧固定副本。
+	UpdateInstallMode func(InstallModeUpdate) (map[string]any, error)
 	// StartReleaseDownload 启动应用内更新包的后台下载与校验。
 	StartReleaseDownload func(req release.Latest) (release.DownloadState, error)
 	// GetReleaseDownloadStatus 查询应用内更新下载任务的进度与状态。
@@ -223,6 +223,18 @@ type Hooks struct {
 	DockCmd func(dockID string, cmd json.RawMessage) error
 	// StopAll 停掉全部客户端，给 --ctl stop。
 	StopAll func() error
+}
+
+// InstallModeUpdate 描述运行模式、冲突策略、迁移切换及清理旧固定副本的 HTTP 请求体。
+type InstallModeUpdate struct {
+	Mode            *string `json:"mode"`
+	OlderAction     *string `json:"olderAction"`
+	NewerAction     *string `json:"newerAction"`
+	ResetRemembered bool    `json:"resetRemembered"`
+	MigrateNow      bool    `json:"migrateNow"`
+	LaunchMigrated  bool    `json:"launchMigrated"`
+	UpdateShortcut  bool    `json:"updateShortcut"`
+	CleanManaged    bool    `json:"cleanManaged"`
 }
 
 // GroupSlotPayload / GroupPayload 是启动组的传输结构。
@@ -1341,18 +1353,34 @@ func (s *Server) Handler() http.Handler {
 			writeJSON(w, map[string]any{"ok": false, "message": "运行模式设置不可用"})
 			return
 		}
-		var body struct {
-			Mode            *string `json:"mode"`
-			OlderAction     *string `json:"olderAction"`
-			NewerAction     *string `json:"newerAction"`
-			ResetRemembered bool    `json:"resetRemembered"`
-			MigrateNow      bool    `json:"migrateNow"`
-		}
+		var body InstallModeUpdate
 		if err := json.NewDecoder(io.LimitReader(r.Body, 1<<10)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
 			writeJSON(w, map[string]any{"ok": false, "message": "请求格式有误"})
 			return
 		}
-		info, err := s.hooks.UpdateInstallMode(body.Mode, body.OlderAction, body.NewerAction, body.ResetRemembered, body.MigrateNow)
+		info, err := s.hooks.UpdateInstallMode(body)
+		if err != nil {
+			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
+			return
+		}
+		out := make(map[string]any, len(info)+1)
+		for k, v := range info {
+			out[k] = v
+		}
+		out["ok"] = true
+		writeJSON(w, out)
+	})
+
+	mux.HandleFunc("/api/install/clean-managed", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST 请求"})
+			return
+		}
+		if s.hooks.UpdateInstallMode == nil {
+			writeJSON(w, map[string]any{"ok": false, "message": "清理固定位置副本功能不可用"})
+			return
+		}
+		info, err := s.hooks.UpdateInstallMode(InstallModeUpdate{CleanManaged: true})
 		if err != nil {
 			writeJSON(w, map[string]any{"ok": false, "message": err.Error()})
 			return

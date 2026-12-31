@@ -20,6 +20,7 @@
 import { computed, onMounted, ref, watch } from "vue";
 import {
   AlertTriangle,
+  ArrowRightLeft,
   Check,
   Copy,
   Download,
@@ -86,9 +87,15 @@ const currentTabMeta = computed(
 watch(
   () => props.show,
   (visible) => {
-    if (visible && !devMode && activeTab.value === "dev") {
+    if (!visible) {
+      confirmCleanManaged.value = false;
+      return;
+    }
+    confirmCleanManaged.value = false;
+    if (!devMode && activeTab.value === "dev") {
       activeTab.value = "general";
     }
+    void loadProvenance(false);
   },
 );
 
@@ -313,34 +320,51 @@ async function checkUpdate() {
 const provenanceInfo = ref<ProvenanceInfo | null>(null);
 const refreshingProvenance = ref(false);
 const savingInstallMode = ref(false);
+const migratingToManaged = ref(false);
+const confirmCleanManaged = ref(false);
 const creatingLauncherShortcut = ref(false);
 
 const launcherShortcutDesc = computed(() => {
   const info = provenanceInfo.value;
   if (!info) return "为启动器本体在桌面创建快捷方式，双击即可打开主界面";
+  if (info.launcherShortcutExists && info.launcherShortcutStale) {
+    return "桌面快捷方式当前指向与当前运行方式期望目标不一致，点击右侧按钮一键修复";
+  }
   if (info.launcherShortcutExists) {
-    return "已检测到桌面快捷方式（升级后自动保持有效）";
+    return "已检测到桌面快捷方式且目标路径有效（固定位置升级后自动保持有效）";
   }
   return "桌面尚未检测到启动器快捷方式，点击右侧按钮一键发送到桌面";
+});
+
+const launcherShortcutBtnLabel = computed(() => {
+  const info = provenanceInfo.value;
+  if (creatingLauncherShortcut.value) {
+    return info?.launcherShortcutStale ? "修复中…" : "创建中…";
+  }
+  if (info?.launcherShortcutExists && info.launcherShortcutStale) {
+    return "修复桌面快捷方式";
+  }
+  return info?.launcherShortcutExists ? "重新发送到桌面" : "发送到桌面";
 });
 
 async function sendLauncherShortcutToDesktop() {
   if (creatingLauncherShortcut.value) return;
   creatingLauncherShortcut.value = true;
+  const wasStale = Boolean(provenanceInfo.value?.launcherShortcutStale);
   try {
     const r = await api.createLauncherShortcut();
     if (r.ok === false) {
       message.error(r.message || "创建启动器桌面快捷方式失败");
       return;
     }
-    if (provenanceInfo.value) {
-      provenanceInfo.value = {
-        ...provenanceInfo.value,
-        launcherShortcutExists: r.exists ?? true,
-        launcherShortcutPath: r.path || provenanceInfo.value.launcherShortcutPath,
-      };
-    }
-    message.success(r.path ? `已发送到桌面：${r.path}` : r.message || "已创建启动器桌面快捷方式");
+    await loadProvenance(false);
+    message.success(
+      wasStale
+        ? "已修复桌面快捷方式指向目标"
+        : r.path
+          ? `已发送到桌面：${r.path}`
+          : r.message || "已创建启动器桌面快捷方式",
+    );
   } catch (e) {
     message.error(e instanceof Error ? e.message : "创建启动器桌面快捷方式失败");
   } finally {
@@ -354,26 +378,52 @@ const isManagedMode = computed(() => {
   return info.installMode === "managed" || (info.installMode !== "portable" && info.isManaged);
 });
 
+const showVolatileWarning = computed(() => {
+  const info = provenanceInfo.value;
+  return Boolean(info && info.inVolatileDir && !info.isManaged);
+});
+
+const showMigrateAction = computed(() => {
+  const info = provenanceInfo.value;
+  if (!info || info.isDevBuild || info.isManaged) return false;
+  return isManagedMode.value || Boolean(info.inVolatileDir);
+});
+
+const showCleanManagedAction = computed(() => {
+  const info = provenanceInfo.value;
+  if (!info) return false;
+  return info.installMode === "portable" && Boolean(info.managedCopyExists) && !info.isManaged;
+});
+
 const installModeDesc = computed(() => {
   const info = provenanceInfo.value;
   if (info?.isDevBuild) {
     return "当前为本地编译版本，默认原地绿色运行（不影响固定位置中的正式版启动器）";
   }
   if (info?.installMode === "portable") {
-    return "当前为纯绿色原地运行模式（不复制启动器，应用内更新时原地替换）";
+    return info.isManaged
+      ? "当前已切换为绿色原地运行，但本次进程仍在固定目录运行中；将程序放到其他目录打开即可清理旧固定副本"
+      : "当前为纯绿色原地运行模式（不复制启动器，应用内更新时原地替换）";
   }
-  return "当前为固定位置运行模式（升级后桌面快捷方式无需重建）";
+  return info?.isManaged
+    ? "当前已运行在固定位置（升级后桌面快捷方式无需重建）"
+    : "已设为固定位置运行模式，当前进程仍从外部目录启动，可立即迁移并切换运行";
 });
 
 async function setInstallMode(mode: "managed" | "portable") {
-  if (savingInstallMode.value) return;
+  if (savingInstallMode.value || migratingToManaged.value) return;
   const info = provenanceInfo.value;
   if (mode === "managed" && info?.installMode === "managed") return;
   if (mode === "portable" && info?.installMode === "portable") return;
   savingInstallMode.value = true;
+  confirmCleanManaged.value = false;
   try {
     const migrateNow = mode === "managed" && !info?.isManaged && !info?.isDevBuild;
-    const r = await api.releaseSetInstallMode({ mode, migrateNow });
+    const r = await api.releaseSetInstallMode({
+      mode,
+      migrateNow,
+      updateShortcut: mode === "managed" && Boolean(info?.launcherShortcutExists),
+    });
     if (r.ok === false) {
       message.error(r.message || "切换运行模式失败");
       return;
@@ -382,8 +432,47 @@ async function setInstallMode(mode: "managed" | "portable") {
     if (mode === "managed") {
       message.success("已切换为固定位置运行模式，新建快捷方式将指向固定路径");
     } else {
-      message.success("已切换为当前位置绿色运行模式，后续启动将直接从当前位置运行");
+      message.success("已切换为当前位置绿色运行模式，已清空冲突记忆");
     }
+  } finally {
+    savingInstallMode.value = false;
+  }
+}
+
+async function migrateAndLaunchManaged() {
+  if (savingInstallMode.value || migratingToManaged.value) return;
+  migratingToManaged.value = true;
+  confirmCleanManaged.value = false;
+  try {
+    const r = await api.releaseSetInstallMode({
+      mode: "managed",
+      migrateNow: true,
+      launchMigrated: true,
+      updateShortcut: Boolean(provenanceInfo.value?.launcherShortcutExists),
+    });
+    if (r.ok === false) {
+      message.error(r.message || "迁移到固定位置失败");
+      return;
+    }
+    provenanceInfo.value = r;
+    message.success("已复制到固定位置并同步快捷方式，正在切换运行…");
+  } finally {
+    migratingToManaged.value = false;
+  }
+}
+
+async function cleanManagedCopy() {
+  if (savingInstallMode.value || migratingToManaged.value) return;
+  savingInstallMode.value = true;
+  try {
+    const r = await api.cleanManagedCopy();
+    if (r.ok === false) {
+      message.error(r.message || "清理旧固定副本失败");
+      return;
+    }
+    provenanceInfo.value = r;
+    confirmCleanManaged.value = false;
+    message.success("已清理旧固定副本");
   } finally {
     savingInstallMode.value = false;
   }
@@ -879,13 +968,22 @@ async function doImport() {
                         {{ provenanceInfo.currentExe }}
                       </span>
                     </div>
+                    <div
+                      v-if="provenanceInfo?.managedCopyExists && !provenanceInfo?.isManaged && provenanceInfo?.managedPath"
+                      class="srow-desc"
+                    >
+                      <span>固定位置副本：</span>
+                      <span class="mono-pill ellipsis" :title="provenanceInfo.managedPath">
+                        {{ provenanceInfo.managedPath }}
+                      </span>
+                    </div>
                   </div>
-                  <div class="srow-ctrl">
+                  <div class="srow-ctrl srow-ctrl-wrap">
                     <div class="segs">
                       <button
                         type="button"
                         :class="{ on: isManagedMode }"
-                        :disabled="savingInstallMode"
+                        :disabled="savingInstallMode || migratingToManaged"
                         @click="setInstallMode('managed')"
                       >
                         固定位置运行
@@ -893,13 +991,68 @@ async function doImport() {
                       <button
                         type="button"
                         :class="{ on: provenanceInfo?.installMode === 'portable' }"
-                        :disabled="savingInstallMode"
+                        :disabled="savingInstallMode || migratingToManaged"
                         @click="setInstallMode('portable')"
                       >
                         当前位置绿色运行
                       </button>
                     </div>
+                    <button
+                      v-if="showMigrateAction"
+                      type="button"
+                      class="primary-btn sm"
+                      :disabled="savingInstallMode || migratingToManaged"
+                      @click="migrateAndLaunchManaged"
+                    >
+                      <ArrowRightLeft :size="13" />
+                      <span>{{ migratingToManaged ? "迁移切换中…" : "迁移并立即切换运行" }}</span>
+                    </button>
+                    <template v-if="showCleanManagedAction">
+                      <template v-if="confirmCleanManaged">
+                        <button
+                          type="button"
+                          class="ctrl-btn"
+                          :disabled="savingInstallMode"
+                          @click="confirmCleanManaged = false"
+                        >
+                          取消
+                        </button>
+                        <button
+                          type="button"
+                          class="ctrl-btn danger"
+                          :disabled="savingInstallMode"
+                          @click="cleanManagedCopy"
+                        >
+                          确认清理
+                        </button>
+                      </template>
+                      <button
+                        v-else
+                        type="button"
+                        class="ctrl-btn danger"
+                        :disabled="savingInstallMode"
+                        @click="confirmCleanManaged = true"
+                      >
+                        <Trash2 :size="13" />
+                        <span>清理旧固定副本</span>
+                      </button>
+                    </template>
                   </div>
+                </div>
+
+                <div v-if="showVolatileWarning" class="warn-banner">
+                  <AlertTriangle :size="15" class="warn-ico" />
+                  <span>
+                    当前正从易被清理的临时/下载目录运行（桌面快捷方式或程序文件可能随时丢失），建议点击上方「迁移并立即切换运行」迁至固定位置
+                    <template v-if="provenanceInfo?.launcherShortcutExists">（将同步更新桌面快捷方式）</template>。
+                  </span>
+                </div>
+
+                <div v-if="confirmCleanManaged" class="warn-banner">
+                  <AlertTriangle :size="15" class="warn-ico" />
+                  <span>
+                    将删除固定位置中的旧版副本（{{ provenanceInfo?.managedPath }}），不会影响账号、启动组与配置数据。请点击右侧「确认清理」继续。
+                  </span>
                 </div>
 
                 <div class="srow srow-wrap">
@@ -908,35 +1061,51 @@ async function doImport() {
                       <span>启动器桌面快捷方式</span>
                       <span
                         v-if="provenanceInfo?.launcherShortcutExists"
-                        class="mode-badge"
+                        :class="provenanceInfo.launcherShortcutStale ? 'stale-badge' : 'mode-badge'"
                       >
-                        已创建
+                        {{ provenanceInfo.launcherShortcutStale ? "目标已失效" : "已创建" }}
                       </span>
                     </div>
                     <div class="srow-desc">{{ launcherShortcutDesc }}</div>
                     <div v-if="provenanceInfo?.launcherShortcutPath" class="srow-desc">
+                      <span>快捷方式：</span>
                       <span class="mono-pill ellipsis" :title="provenanceInfo.launcherShortcutPath">
                         {{ provenanceInfo.launcherShortcutPath }}
                       </span>
+                    </div>
+                    <div
+                      v-if="provenanceInfo?.launcherShortcutExists && provenanceInfo?.launcherShortcutStale"
+                      class="srow-desc shortcut-diff"
+                    >
+                      <div>
+                        <span>当前指向：</span>
+                        <span
+                          class="mono-pill ellipsis"
+                          :title="provenanceInfo.launcherShortcutTarget || '未知或已损坏'"
+                        >
+                          {{ provenanceInfo.launcherShortcutTarget || "未知或已损坏" }}
+                        </span>
+                      </div>
+                      <div>
+                        <span>期望路径：</span>
+                        <span
+                          class="mono-pill ellipsis"
+                          :title="provenanceInfo.expectedShortcutTarget || provenanceInfo.currentExe || '—'"
+                        >
+                          {{ provenanceInfo.expectedShortcutTarget || provenanceInfo.currentExe || "—" }}
+                        </span>
+                      </div>
                     </div>
                   </div>
                   <div class="srow-ctrl">
                     <button
                       type="button"
-                      class="ctrl-btn"
+                      :class="provenanceInfo?.launcherShortcutStale ? 'primary-btn sm' : 'ctrl-btn'"
                       :disabled="creatingLauncherShortcut"
                       @click="sendLauncherShortcutToDesktop"
                     >
                       <ExternalLink :size="13" />
-                      <span>
-                        {{
-                          creatingLauncherShortcut
-                            ? "创建中…"
-                            : provenanceInfo?.launcherShortcutExists
-                              ? "重新发送到桌面"
-                              : "发送到桌面"
-                        }}
-                      </span>
+                      <span>{{ launcherShortcutBtnLabel }}</span>
                     </button>
                   </div>
                 </div>
@@ -967,45 +1136,6 @@ async function doImport() {
                         自动替换（仅正版）
                       </button>
                     </div>
-                  </div>
-                </div>
-
-                <div class="srow srow-wrap">
-                  <div class="srow-meta">
-                    <div class="srow-title">
-                      <span>启动器桌面快捷方式</span>
-                      <span
-                        v-if="provenanceInfo?.launcherShortcutExists"
-                        class="mode-badge"
-                      >
-                        已创建
-                      </span>
-                    </div>
-                    <div class="srow-desc">{{ launcherShortcutDesc }}</div>
-                    <div v-if="provenanceInfo?.launcherShortcutPath" class="srow-desc">
-                      <span class="mono-pill ellipsis" :title="provenanceInfo.launcherShortcutPath">
-                        {{ provenanceInfo.launcherShortcutPath }}
-                      </span>
-                    </div>
-                  </div>
-                  <div class="srow-ctrl">
-                    <button
-                      type="button"
-                      class="ctrl-btn"
-                      :disabled="creatingLauncherShortcut"
-                      @click="sendLauncherShortcutToDesktop"
-                    >
-                      <ExternalLink :size="13" />
-                      <span>
-                        {{
-                          creatingLauncherShortcut
-                            ? "创建中…"
-                            : provenanceInfo?.launcherShortcutExists
-                              ? "重新发送到桌面"
-                              : "发送到桌面"
-                        }}
-                      </span>
-                    </button>
                   </div>
                 </div>
 
@@ -1715,6 +1845,18 @@ async function doImport() {
   gap: 8px;
 }
 
+.srow-ctrl-wrap {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.shortcut-diff {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
 .ctrl-grow {
   flex: 1 1 240px;
 }
@@ -1770,6 +1912,16 @@ async function doImport() {
   font-size: 11px;
   font-weight: 500;
   color: var(--acc-text);
+}
+
+.stale-badge {
+  padding: 1px 7px;
+  border-radius: 99px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid rgba(245, 158, 11, 0.42);
+  font-size: 11px;
+  font-weight: 500;
+  color: #fbbf24;
 }
 
 /* 跨磁盘警告条 */

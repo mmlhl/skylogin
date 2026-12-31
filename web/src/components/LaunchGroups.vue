@@ -45,6 +45,7 @@ import {
   layoutLabel,
 } from "../shellkit/contract";
 import { demoUi } from "../shellkit/ui";
+import { refresh } from "../composables/useAppState";
 import { useLayoutPlan } from "../composables/useLayoutPlan";
 import { maskName } from "../composables/useMask";
 import {
@@ -594,10 +595,18 @@ function onDocKeyDown(e: KeyboardEvent) {
     gridHover.value = null;
   }
 }
+/** 页面重新获得焦点或切回前台时，自动刷新启动组列表以同步容器回写的新布局 */
+function syncGroupsOnFocus() {
+  if (document.visibilityState === "hidden") return;
+  if (dirty.value || busy.value === "save" || !!busy.value) return;
+  void refresh();
+}
 onMounted(() => {
   window.addEventListener("beforeunload", beforeUnload);
   window.addEventListener("pointerdown", onDocPointerDown);
   window.addEventListener("keydown", onDocKeyDown);
+  window.addEventListener("focus", syncGroupsOnFocus);
+  document.addEventListener("visibilitychange", syncGroupsOnFocus);
   void store
     .captureRects()
     .then((r) => {
@@ -610,6 +619,8 @@ onBeforeUnmount(() => {
   window.removeEventListener("beforeunload", beforeUnload);
   window.removeEventListener("pointerdown", onDocPointerDown);
   window.removeEventListener("keydown", onDocKeyDown);
+  window.removeEventListener("focus", syncGroupsOnFocus);
+  document.removeEventListener("visibilitychange", syncGroupsOnFocus);
   onBlockUp();
 });
 function failure(e: unknown) {

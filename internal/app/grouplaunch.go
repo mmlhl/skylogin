@@ -4,6 +4,7 @@ package app
 // 位置记录必须沿用记录时的物理屏幕基准，不能被普通保存操作刷新。
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -325,15 +326,24 @@ func executeGroupBatchWithSkip(plan groupLaunchPlan, ops groupBatchOps, skipFail
 
 	var started []Account
 	var failed []string
+	var breakerErr error
 	for i, a := range picked {
 		if i > 0 && stagger > 0 {
 			time.Sleep(stagger)
 		}
 		if err := ops.start(a, paths[i], tickets[i], channels[i], orderBase+int64(i)); err != nil {
 			failed = append(failed, fmt.Sprintf("%s：%v", displayName(a), err))
+			if errors.Is(err, ErrLaunchCircuitOpen) {
+				breakerErr = err
+				setLaunchAlert("已触发多开失败熔断保护", err.Error())
+				break
+			}
 			continue
 		}
 		started = append(started, a)
+	}
+	if breakerErr != nil {
+		return started, fmt.Errorf("%d/%d 个客户端启动成功；%w", len(started), len(picked), breakerErr)
 	}
 	if len(failed) > 0 {
 		return started, fmt.Errorf("%d/%d 个客户端启动成功；启动失败：%s", len(started), len(picked), strings.Join(failed, "；"))

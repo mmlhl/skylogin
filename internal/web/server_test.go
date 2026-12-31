@@ -550,3 +550,79 @@ func TestLaunchPartialConfirmAndSkipFailed(t *testing.T) {
 		t.Fatalf("多开确认跳过应成功: %v", outM2)
 	}
 }
+
+func TestInstallModeAndCleanManagedRoutes(t *testing.T) {
+	var gotReq InstallModeUpdate
+	rejectClean := false
+	srv := New(Hooks{
+		GetProvenance: func(refresh bool) map[string]any {
+			return map[string]any{
+				"inVolatileDir":          true,
+				"launcherShortcutExists": true,
+				"launcherShortcutTarget": `C:\Old\skylogin.exe`,
+				"launcherShortcutStale":  true,
+				"expectedShortcutTarget": `C:\AppData\SkyLogin\bin\skylogin.exe`,
+				"managedCopyExists":      true,
+			}
+		},
+		UpdateInstallMode: func(req InstallModeUpdate) (map[string]any, error) {
+			gotReq = req
+			if req.CleanManaged && rejectClean {
+				return nil, errors.New("当前正在固定位置运行，无法直接删除正在运行中的程序")
+			}
+			return map[string]any{
+				"installMode":            "portable",
+				"managedCopyExists":      !req.CleanManaged,
+				"launcherShortcutStale":  false,
+				"inVolatileDir":          false,
+				"expectedShortcutTarget": `D:\Portable\skylogin.exe`,
+			}, nil
+		},
+	})
+
+	// 1. GET /api/release/provenance 返回扩展状态字段
+	recProv := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recProv, httptest.NewRequest(http.MethodGet, "/api/release/provenance", nil))
+	var outProv map[string]any
+	if err := json.Unmarshal(recProv.Body.Bytes(), &outProv); err != nil {
+		t.Fatalf("provenance JSON 解析失败: %v", err)
+	}
+	if outProv["ok"] != true || outProv["inVolatileDir"] != true || outProv["launcherShortcutStale"] != true || outProv["managedCopyExists"] != true {
+		t.Fatalf("provenance 返回字段不完整: %v", outProv)
+	}
+
+	// 2. POST /api/release/install-mode 透传迁移与快捷方式同步参数
+	recMode := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recMode, httptest.NewRequest(http.MethodPost, "/api/release/install-mode",
+		strings.NewReader(`{"mode":"managed","migrateNow":true,"launchMigrated":true,"updateShortcut":true}`)))
+	var outMode map[string]any
+	if err := json.Unmarshal(recMode.Body.Bytes(), &outMode); err != nil {
+		t.Fatalf("install-mode JSON 解析失败: %v", err)
+	}
+	if outMode["ok"] != true || !gotReq.MigrateNow || !gotReq.LaunchMigrated || !gotReq.UpdateShortcut {
+		t.Fatalf("install-mode 参数未正确透传: req=%+v out=%v", gotReq, outMode)
+	}
+
+	// 3. POST /api/install/clean-managed 正常清理返回 ok=true 与 managedCopyExists=false
+	recClean := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recClean, httptest.NewRequest(http.MethodPost, "/api/install/clean-managed", nil))
+	var outClean map[string]any
+	if err := json.Unmarshal(recClean.Body.Bytes(), &outClean); err != nil {
+		t.Fatalf("clean-managed JSON 解析失败: %v", err)
+	}
+	if outClean["ok"] != true || !gotReq.CleanManaged || outClean["managedCopyExists"] != false {
+		t.Fatalf("clean-managed 正常分支返回异常: req=%+v out=%v", gotReq, outClean)
+	}
+
+	// 4. POST /api/install/clean-managed 在固定目录运行时返回保护错误
+	rejectClean = true
+	recReject := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(recReject, httptest.NewRequest(http.MethodPost, "/api/install/clean-managed", nil))
+	var outReject map[string]any
+	if err := json.Unmarshal(recReject.Body.Bytes(), &outReject); err != nil {
+		t.Fatalf("clean-managed 错误响应非 JSON: %v", err)
+	}
+	if outReject["ok"] != false || !strings.Contains(outReject["message"].(string), "固定位置") {
+		t.Fatalf("clean-managed 保护拦截异常: %v", outReject)
+	}
+}

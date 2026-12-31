@@ -9,6 +9,7 @@ package app
 //   - 全部客户端退出后，宿主窗口也一起关掉
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -104,7 +105,11 @@ func reapDeadClients() bool {
 			exited = true
 		}
 	}
+	noAlive := len(runningByAccount) == 0 && len(clients) == 0
 	clientsMu.Unlock()
+	if noAlive {
+		launchBreaker.Reset()
+	}
 	for _, s := range reaped {
 		onClientExited(s, true)
 	}
@@ -377,6 +382,7 @@ func handleTicket(h *fever.Host, req fever.TicketRequest) bool {
 		clientsMu.Unlock()
 		logf("票据已发送（%s），等待游戏进入", displayName(*slot.acc))
 		if firstTicket {
+			launchBreaker.RecordSuccess()
 			scheduleAutoEnter(req.ProcessID, *slot.acc, multi, "平台签票成功")
 		}
 	}()
@@ -455,8 +461,9 @@ func routeJanitor() {
 			onClientExited(s, true)
 		}
 
-		// 客户端都退了：宿主窗口也关掉，彻底释放
+		// 客户端都退了：宿主窗口也关掉，彻底释放并解除多开熔断
 		if empty && !anyAlive {
+			launchBreaker.Reset()
 			host.Stop()
 			host = nil
 			clientsMu.Lock()
@@ -564,6 +571,10 @@ func startClient(acc Account, dev *device.ClientProfile, ticket, channel string)
 // 由 registerClient 按注册顺序补；multi 表示这一轮是多开（决定自动进入
 // 读哪个默认开关：账号自己的 > 多开默认 > 单开默认）。
 func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe string, ovMode string, ovFps int, order int64, multi bool) (string, error) {
+	if err := checkLaunchBreaker(); err != nil {
+		logf("多开熔断拦截（%s）: %v", displayName(acc), err)
+		return "", err
+	}
 	acc = wallLaunchSettings(acc, ovMode, ovFps)
 
 	// 拉起新进程前同步清扫桌面上任何仍叫「光·遇」的 TgcMainWindow，彻底避免触发单实例拦截。
@@ -599,6 +610,7 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			}
 			return fmt.Sprintf("已启动光遇\n游戏路径: %s", launchExe), nil
 		}
+		launchBreaker.RecordFailure(0, err.Error())
 		return "", fmt.Errorf("启动光遇失败: %w", err)
 	}
 	pid = uint32(p.Pid)
@@ -674,8 +686,13 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			// 发过票说明凭证链路是通的，再启一次会把这个账号顶掉，比不启更糟；
 			// 用户点「停止」之后更不能再把它拉起来。
 			retry := mayRetryCrash(slot.stopped, !slot.ticketSent.IsZero(), slot.retried, multi)
-			quickSingleExit := !multi && !slot.stopped && slot.ticketSent.IsZero() && lived < 15*time.Second
+			startupFailed := !slot.stopped && slot.ticketSent.IsZero()
+			quickSingleExit := !multi && startupFailed && lived < 15*time.Second
 			clientsMu.Unlock()
+			if startupFailed {
+				nFail := launchBreaker.RecordFailure(pid, exitCodeDetail(code, ok))
+				logf("多开熔断记账：%s（pid=%d）启动期未完成登录即退出，当前连续失败 %d 次", name, pid, nFail)
+			}
 			onClientExited(slot, true)
 			if quickSingleExit {
 				detail := exitCodeDetail(code, ok)
@@ -892,15 +909,27 @@ func makeIndependentPrefs(srcExe, mirrorRoot string, acc Account, ovMode string,
 	rel := filepath.Join("data", "ThatGameCompany", "com.netease.sky", "preferences.sav")
 	p := filepath.Join(mirrorRoot, rel)
 	b, err := os.ReadFile(p)
+	existed := true
 	if err != nil {
-		return // 镜像里没有这个文件就算了
+		if !errors.Is(err, os.ErrNotExist) {
+			logf("镜像设置读取失败: %v", err)
+			return
+		}
+		// 首次运行尚无 preferences.sav：使用合法空 PREF v2 模板初始化并预写
+		b = prefs.EmptyPrefBlob()
+		existed = false
 	}
-	if err := os.Remove(p); err != nil {
-		logf("镜像设置断链失败: %v", err)
-		return
-	}
-	if err := os.WriteFile(p, b, 0o644); err != nil {
-		logf("镜像设置独立副本写入失败: %v", err)
+	if existed {
+		if err := os.Remove(p); err != nil {
+			logf("镜像设置断链失败: %v", err)
+			return
+		}
+		if err := os.WriteFile(p, b, 0o644); err != nil {
+			logf("镜像设置独立副本写入失败: %v", err)
+			return
+		}
+	} else if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		logf("镜像设置目录创建失败: %v", err)
 		return
 	}
 
@@ -910,6 +939,7 @@ func makeIndependentPrefs(srcExe, mirrorRoot string, acc Account, ovMode string,
 	// 显示方式单独处理：多开时一律听多开弹窗的（平铺 / 堆叠 / 自由小窗都必须
 	// 窗口模式，否则窗口排不动）；只有"副本单开"这种非多开批次才用账号自己的设置。
 	mode, fps := effectiveQuality(acc, ovMode, ovFps)
+	mode = prefs.NormalizeQualityMode(mode)
 	fullscreen := nextFullscreen.Load()
 	if !inMultiBatch.Load() && acc.DisplayMode != "" {
 		fullscreen = acc.DisplayMode == "fullscreen"
@@ -991,7 +1021,7 @@ func effectiveQuality(acc Account, ovMode string, ovFps int) (string, int) {
 	if ovMode != "" || ovFps > 0 {
 		mode, fps = ovMode, ovFps
 	}
-	return mode, fps
+	return prefs.NormalizeQualityMode(mode), fps
 }
 
 // stopAccount 结束某个账号正在运行的游戏（连同它的子进程）。
@@ -1026,6 +1056,7 @@ func stopAccount(accountID string) error {
 		fellback = nil
 	}
 	clientsMu.Unlock()
+	launchBreaker.Reset()
 	onClientExited(stoppedSlot, true)
 	return nil
 }

@@ -60,6 +60,12 @@ var (
 	provMu            sync.Mutex
 	cachedProv        *release.ProvenanceResult
 	cachedProvChecked bool
+
+	osExecutableFn          = os.Executable
+	installLaunchDetachedFn = win.LaunchDetached
+	installReleaseLockFn    = win.ReleaseSingleInstance
+	installExitFn           = os.Exit
+	installAfterFuncFn      = time.AfterFunc
 )
 
 func managedBinDir() string {
@@ -129,6 +135,62 @@ func normalizeFilePath(p string) string {
 		p = abs
 	}
 	return filepath.Clean(p)
+}
+
+// IsVolatileLaunchDir 判断启动目录（或可执行文件路径）是否位于易被清理的临时/下载目录。
+func IsVolatileLaunchDir(dir string) bool {
+	p := strings.TrimSpace(dir)
+	if p == "" || p == "." {
+		return false
+	}
+	if strings.HasSuffix(strings.ToLower(p), ".exe") {
+		p = filepath.Dir(p)
+	}
+	p = filepath.Clean(p)
+	if p == "" || p == "." {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(p, "/", `\`))
+
+	// 检查系统 Temp 目录（含 8.3 短路径解析后的路径）前缀
+	if rawTmp := strings.TrimSpace(os.TempDir()); rawTmp != "" {
+		tmpNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(rawTmp), "/", `\`))
+		if tmpNorm != "" && (norm == tmpNorm || strings.HasPrefix(norm, strings.TrimRight(tmpNorm, `\`)+`\`)) {
+			return true
+		}
+		if resolvedTmp, err := filepath.EvalSymlinks(rawTmp); err == nil {
+			rtNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(resolvedTmp), "/", `\`))
+			if rtNorm != "" && (norm == rtNorm || strings.HasPrefix(norm, strings.TrimRight(rtNorm, `\`)+`\`)) {
+				return true
+			}
+		}
+	}
+
+	candidates := []string{norm}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		rNorm := strings.ToLower(strings.ReplaceAll(filepath.Clean(resolved), "/", `\`))
+		if rNorm != norm {
+			candidates = append(candidates, rNorm)
+		}
+	}
+
+	volatileTokens := []string{
+		`\appdata\local\temp`,
+		`\windows\temp`,
+		`\downloads`,
+		`\rar$`,
+		`\7zo`,
+		`\bz_temp`,
+		`\inetcache`,
+	}
+	for _, cand := range candidates {
+		for _, tok := range volatileTokens {
+			if strings.Contains(cand, tok) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // PrintVersionJSON 输出当前可执行文件的版本与构建元信息 JSON 到标准输出（供外部版本探测使用）。
@@ -808,27 +870,52 @@ func ensureLauncherShortcutWithVerify(targetExe string) bool {
 
 func buildProvenanceInfoMap(prov release.ProvenanceResult, managed, curExe string, isManaged bool) map[string]any {
 	prefs := readInstallPrefs()
-	shortcutPath, shortcutExists := launcherDesktopShortcutStatus()
+	curExeClean := strings.TrimSpace(curExe)
+	if curExeClean != "" {
+		curExeClean = filepath.Clean(curExeClean)
+	}
+	expectedTarget, err := shortcutExeFn()
+	if err != nil || strings.TrimSpace(expectedTarget) == "" {
+		expectedTarget = curExeClean
+	} else {
+		expectedTarget = filepath.Clean(expectedTarget)
+	}
+
+	shortcutPath, shortcutExists, shortcutTarget := launcherDesktopShortcutInfo()
+	shortcutStale := false
+	if shortcutExists && expectedTarget != "" {
+		if shortcutTarget == "" || !sameFilePath(shortcutTarget, expectedTarget) || !fileExists(shortcutTarget) {
+			shortcutStale = true
+		}
+	}
+
+	inVolatileDir := !isManaged && curExeClean != "" && IsVolatileLaunchDir(filepath.Dir(curExeClean))
+
 	return map[string]any{
 		"provenance":             prov,
 		"provenanceEnabled":      release.ProvenanceEnabled(),
 		"trustedRepo":            release.TrustedRepo,
 		"managedPath":            managed,
 		"isManaged":              isManaged,
+		"managedCopyExists":      fileExists(managed),
 		"wasOfficialOrigin":      isCurrentOriginOfficial(),
 		"installMode":            prefs.Mode,
 		"olderAction":            prefs.OlderAction,
 		"newerAction":            prefs.NewerAction,
-		"currentExe":             curExe,
+		"currentExe":             curExeClean,
 		"isDevBuild":             buildNumber() <= 0,
+		"inVolatileDir":          inVolatileDir,
 		"launcherShortcutExists": shortcutExists,
 		"launcherShortcutPath":   shortcutPath,
+		"launcherShortcutTarget": shortcutTarget,
+		"launcherShortcutStale":  shortcutStale,
+		"expectedShortcutTarget": expectedTarget,
 	}
 }
 
 // CurrentProvenanceInfo 查询（或返回缓存的）当前可执行文件的构建溯源状态信息。
 func CurrentProvenanceInfo(refresh bool) map[string]any {
-	curExe, exeErr := os.Executable()
+	curExe, exeErr := osExecutableFn()
 	managed := managedExePath()
 	isManaged := exeErr == nil && sameFilePath(curExe, managed)
 
@@ -895,9 +982,12 @@ type InstallModeUpdate struct {
 	NewerAction     *string `json:"newerAction,omitempty"`
 	ResetRemembered bool    `json:"resetRemembered,omitempty"`
 	MigrateNow      bool    `json:"migrateNow,omitempty"`
+	LaunchMigrated  bool    `json:"launchMigrated,omitempty"`
+	UpdateShortcut  bool    `json:"updateShortcut,omitempty"`
+	CleanManaged    bool    `json:"cleanManaged,omitempty"`
 }
 
-// UpdateInstallMode 更新运行模式偏好、版本冲突处理策略、重置冲突记住动作，或立即将当前外部启动器复制到固定位置。
+// UpdateInstallMode 更新运行模式偏好、版本冲突处理策略、重置冲突记住动作，支持迁移并重启到固定目录及清理旧固定副本。
 func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 	prefs := readInstallPrefs()
 	if req.Mode != nil {
@@ -906,6 +996,11 @@ func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 			return nil, fmt.Errorf("不支持的运行模式：%s", mode)
 		}
 		prefs.Mode = mode
+		// 切回纯绿色原地运行模式时清空冲突记忆，避免再次触发固定目录版本冲突规则
+		if mode == InstallModePortable {
+			prefs.OlderAction = ConflictActionAsk
+			prefs.NewerAction = ConflictActionAsk
+		}
 	}
 	if req.OlderAction != nil {
 		older := strings.TrimSpace(*req.OlderAction)
@@ -926,12 +1021,23 @@ func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 		prefs.NewerAction = ConflictActionAsk
 	}
 
-	if req.MigrateNow {
-		curExe, err := os.Executable()
-		if err != nil {
-			return nil, fmt.Errorf("定位当前可执行文件失败：%w", err)
+	curExe, exeErr := osExecutableFn()
+	managed := managedExePath()
+
+	if req.CleanManaged {
+		if exeErr == nil && sameFilePath(curExe, managed) {
+			return nil, errors.New("当前正在固定位置运行，无法直接删除正在运行中的程序；请将启动器放到其他目录运行后再清理")
 		}
-		managed := managedExePath()
+		for _, p := range []string{managed, managed + ".old", managedBundlePath(), managedMetaPath()} {
+			_ = os.Remove(p)
+		}
+	}
+
+	needLaunchManaged := false
+	if req.MigrateNow {
+		if exeErr != nil {
+			return nil, fmt.Errorf("定位当前可执行文件失败：%w", exeErr)
+		}
 		if sameFilePath(curExe, managed) {
 			syncManagedInstallMeta(curExe)
 		} else {
@@ -990,6 +1096,9 @@ func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 				provMu.Unlock()
 			}
 			_ = writeInstallMeta(meta)
+			if req.LaunchMigrated {
+				needLaunchManaged = true
+			}
 		}
 		prefs.Mode = InstallModeManaged
 	}
@@ -997,7 +1106,30 @@ func UpdateInstallMode(req InstallModeUpdate) (map[string]any, error) {
 	if err := writeInstallPrefs(prefs); err != nil {
 		return nil, fmt.Errorf("保存运行模式偏好失败：%w", err)
 	}
-	return CurrentProvenanceInfo(false), nil
+
+	if req.UpdateShortcut {
+		if target, err := shortcutExeFn(); err == nil && strings.TrimSpace(target) != "" {
+			if _, err := createLauncherDesktopShortcutFor(target); err != nil {
+				logf("更新启动器桌面快捷方式失败: %v", err)
+			}
+		}
+	}
+
+	view := CurrentProvenanceInfo(false)
+	if needLaunchManaged {
+		// 延迟触发进程切换，确保 HTTP JSON 响应先完整写回前端再释放锁并拉起固定位置新进程
+		installAfterFuncFn(250*time.Millisecond, func() {
+			removeCtlFile()
+			win.UnwrapAll()
+			win.CleanupWallBackgroundPreview()
+			installReleaseLockFn()
+			if err := installLaunchDetachedFn(managed, nil, managedBinDir()); err != nil {
+				logf("迁移后拉起固定目录程序失败: %v", err)
+			}
+			installExitFn(0)
+		})
+	}
+	return view, nil
 }
 
 func updateInstallMetaVerified(curExe string, prov release.ProvenanceResult) {

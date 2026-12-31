@@ -32,19 +32,25 @@ func KillLauncher() error {
 		return nil
 	}
 	name := processName(pid)
-	switch strings.ToLower(name) {
-	case "fevergamesinstaller.exe", "fevergameslauncher.exe", "fevergamesweb.exe", "fevergamesupdate.exe":
-		// ok
-	default:
+	launcherImages := []string{
+		"fevergamesinstaller.exe",
+		"fevergameslauncher.exe",
+		"fevergamesweb.exe",
+		"fevergamesupdate.exe",
+	}
+	if !isImageBaseMatch(name, launcherImages...) {
 		return fmt.Errorf("IPC 窗口被 %s (pid=%d) 占用，请先手动关闭它再启动游戏", name, pid)
 	}
-	h, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+	okKilled, err := terminateIfImage(pid, launcherImages...)
 	if err != nil {
-		return fmt.Errorf("打开发烧平台进程失败(pid=%d): %w", pid, err)
-	}
-	defer windows.CloseHandle(h)
-	if err := windows.TerminateProcess(h, 1); err != nil {
 		return fmt.Errorf("结束发烧平台失败(pid=%d): %w", pid, err)
+	}
+	if !okKilled {
+		// 若在校验瞬间 PID 已退出或被其它进程复用，不强杀；确认宿主窗口已消失即可放行
+		if _, still := Existing(); !still {
+			return nil
+		}
+		return fmt.Errorf("发烧平台进程已变更或无法终止(pid=%d)", pid)
 	}
 	for i := 0; i < 40; i++ {
 		time.Sleep(100 * time.Millisecond)
@@ -57,17 +63,11 @@ func KillLauncher() error {
 
 // processName 取进程可执行文件名。
 func processName(pid uint32) string {
-	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
+	p := queryProcessImagePath(pid)
+	if p == "" {
 		return "?"
 	}
-	defer windows.CloseHandle(h)
-	buf := make([]uint16, 1024)
-	size := uint32(len(buf))
-	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
-		return "?"
-	}
-	return filepath.Base(windows.UTF16ToString(buf[:size]))
+	return filepath.Base(p)
 }
 
 // StartSky 启动光遇，返回进程句柄。

@@ -294,3 +294,96 @@ func TestAddPairRejectsBrokenFile(t *testing.T) {
 		t.Fatalf("已有键就地改应当允许: %v", err)
 	}
 }
+
+func TestEmptyPrefBlob(t *testing.T) {
+	blob := EmptyPrefBlob()
+	if len(blob) != entries {
+		t.Fatalf("空 PREF 模板长度应为 %d，got %d", entries, len(blob))
+	}
+	if string(blob[:4]) != magic {
+		t.Fatalf("魔数应为 %q，got %q", magic, string(blob[:4]))
+	}
+	if ver := u32(blob, 4); ver != prefVersion {
+		t.Fatalf("版本号应为 %d，got %d", prefVersion, ver)
+	}
+	if c := counts(blob); c != ([kindCount]uint32{0, 0, 0, 0}) {
+		t.Fatalf("四段计数应全为 0，got %v", c)
+	}
+	if base := int(u32(blob, stringsBase)); base != entries {
+		t.Fatalf("stringsBase 应为 %d，got %d", entries, base)
+	}
+	if err := Validate(blob); err != nil {
+		t.Fatalf("空模板应当通过 Validate: %v", err)
+	}
+
+	// 从空模板依次写入 bool / int / string 并校验回环
+	out, err := EnsureValue(blob, KeyFullscreen, KindBool, 0)
+	if err != nil {
+		t.Fatalf("写入 bool 失败: %v", err)
+	}
+	out, err = EnsureValue(out, KeyQualityFps, KindInt, 60)
+	if err != nil {
+		t.Fatalf("写入 int 失败: %v", err)
+	}
+	out, err = EnsureString(out, KeyQualityMode, "HighQuality")
+	if err != nil {
+		t.Fatalf("写入 string 失败: %v", err)
+	}
+	if err := Validate(out); err != nil {
+		t.Fatalf("写入后应当自洽: %v", err)
+	}
+	if v, err := ReadValue(out, KeyFullscreen); err != nil || v != 0 {
+		t.Fatalf("回读 Fullscreen 失败: v=%d err=%v", v, err)
+	}
+	if v, err := ReadValue(out, KeyQualityFps); err != nil || v != 60 {
+		t.Fatalf("回读 QualityFps 失败: v=%d err=%v", v, err)
+	}
+	if s, err := ReadString(out, KeyQualityMode); err != nil || s != "HighQuality" {
+		t.Fatalf("回读 QualityMode 失败: s=%q err=%v", s, err)
+	}
+
+	// ApplyMultiDefaults 直接作用于空模板并归一化别名
+	applied, err := ApplyMultiDefaults(EmptyPrefBlob(), false, "ultra", 120)
+	if err != nil {
+		t.Fatalf("ApplyMultiDefaults(EmptyPrefBlob) 失败: %v", err)
+	}
+	if err := Validate(applied); err != nil {
+		t.Fatalf("ApplyMultiDefaults 后应当自洽: %v", err)
+	}
+	if s, err := ReadString(applied, KeyQualityMode); err != nil || s != "Presentation" {
+		t.Fatalf("别名 ultra 应归一化为 Presentation，got %q err=%v", s, err)
+	}
+}
+
+func TestNormalizeQualityMode(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"", ""},
+		{"   ", ""},
+		{"low", "LowPower"},
+		{" LOW ", "LowPower"},
+		{"performance", "LowPower"},
+		{"lowpower", "LowPower"},
+		{"LowPower", "LowPower"},
+		{"balanced", "Default"},
+		{" BALANCED ", "Default"},
+		{"default", "Default"},
+		{"Default", "Default"},
+		{"high", "HighQuality"},
+		{"HIGH", "HighQuality"},
+		{"highquality", "HighQuality"},
+		{"HighQuality", "HighQuality"},
+		{"ultra", "Presentation"},
+		{" Ultra ", "Presentation"},
+		{"presentation", "Presentation"},
+		{"Presentation", "Presentation"},
+		{" Custom ", "Custom"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeQualityMode(tc.in); got != tc.want {
+			t.Errorf("NormalizeQualityMode(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}

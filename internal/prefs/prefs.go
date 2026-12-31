@@ -32,6 +32,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"strings"
 )
 
 // 游戏设置里我们关心的键（键名就是文件里的 ASCII 明文）。
@@ -43,6 +44,7 @@ const (
 
 const (
 	magic       = "PREF"
+	prefVersion = 2
 	countsBase  = 8  // 四个"各段条目数"所在偏移（8/12/16/20）
 	stringsBase = 24 // u32：字符串区起点
 	entries     = 28 // 键值对区起点
@@ -195,7 +197,7 @@ func Validate(data []byte) error {
 		return errors.New("不是 PREF 格式")
 	}
 	base := int(u32(data, stringsBase))
-	if base < entries || base > len(data) {
+	if base < entries || base > len(data) || (base-entries)%pairSize != 0 {
 		return fmt.Errorf("字符串区起点异常: %d", base)
 	}
 	c := counts(data)
@@ -277,6 +279,37 @@ func EnsureString(data []byte, key, value string) ([]byte, error) {
 	return out, nil
 }
 
+// EmptyPrefBlob 构造合法的空 PREF v2 二进制块（含魔数 PREF、版本 2、四段 0 计数与字符串区起点），
+// 供首次启动尚无 preferences.sav 时作为预写初始模板。
+func EmptyPrefBlob() []byte {
+	b := make([]byte, 0, entries)
+	b = append(b, magic...)
+	for _, v := range []uint32{prefVersion, 0, 0, 0, 0, entries} {
+		b = binary.LittleEndian.AppendUint32(b, v)
+	}
+	return b
+}
+
+// NormalizeQualityMode 将历史或前端别名规范化为游戏引擎实际识别的画质档位枚举。
+func NormalizeQualityMode(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	switch strings.ToLower(s) {
+	case "lowpower", "low", "performance":
+		return "LowPower"
+	case "default", "balanced":
+		return "Default"
+	case "highquality", "high":
+		return "HighQuality"
+	case "presentation", "ultra":
+		return "Presentation"
+	default:
+		return s
+	}
+}
+
 // ApplyMultiDefaults 按多开默认值改写设置：显示模式 + 可选画质 / 帧率。
 // fullscreen=false 写窗口模式（网格排列的前提），true 写全屏（全屏堆叠用）。
 // qualityMode 传空 = 跟随游戏；qualityFps <= 0 = 跟随游戏。
@@ -288,6 +321,7 @@ func EnsureString(data []byte, key, value string) ([]byte, error) {
 // 2026-11-11 之前这里是"任何一项失败就整体放弃"，于是老模板（只有 34 个键、
 // 没有 quality_*）上连全屏都写不进去，用户看到的是"窗口化也不生效"。
 func ApplyMultiDefaults(data []byte, fullscreen bool, qualityMode string, qualityFps int) ([]byte, error) {
+	qualityMode = NormalizeQualityMode(qualityMode)
 	mode := uint32(0) // 0 = 窗口模式，实测 1 = 全屏
 	if fullscreen {
 		mode = 1

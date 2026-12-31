@@ -5,11 +5,13 @@
  */
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import {
-  Flame, LayoutGrid, Monitor, Settings, Eye, EyeOff, Plus, Pencil, Play, Square,
+  LayoutGrid, Monitor, Settings, Eye, EyeOff, Plus, Pencil, Play, Square,
   Layers, RefreshCw, CopyPlus, SlidersHorizontal, ChevronDown,
   // 视图切换是文字分段（.vseg），不用图标——图标表意实测失败
   ArrowUpDown, ArrowUp, ArrowDown, GripVertical, Search, X, Check, LayoutDashboard, ExternalLink,
 } from "lucide-vue-next";
+import AppLogo from "../../components/AppLogo.vue";
+import ChannelIcon from "../../components/ChannelIcon.vue";
 import type { Account, LauncherStore } from "../contract";
 import { orderedAccountTags, tagIdentity, replaceAccountSubsequence, matchesAccount, accountTimeBucket, type AccountListView, type AccountSection, type AccountSort } from "../accountList";
 import LaunchGroups from "../../components/LaunchGroups.vue";
@@ -114,7 +116,6 @@ const sortLabel = computed(() => listView.value === "flat" ? SORTS.find((s) => s
 const tagOrderDraft = ref<string[] | null>(null);
 const groupOrder = computed(() => orderedAccountTags(store.accounts, tagOrderDraft.value ?? store.tagOrder ?? []));
 const visibleAccounts = computed(() => store.accounts.filter((a) => matchesAccount(a, search.value, channelLabel)));
-const selectedCount = computed(() => store.accounts.filter((a) => store.selectedIds.includes(a.id)).length);
 const CHANNEL_ORDER = ["华为渠道", "网易官方", "B站渠道", "4399渠道", "vivo渠道"];
 const TIME_ORDER = ["最近 7 天", "8–30 天", "30 天以上"];
 const displayName = (a: Account) => store.maskAll ? a.maskedName : a.name;
@@ -183,7 +184,6 @@ function toggleSelectSec(sec: AccountSection) {
   const target = !secSelectedAll(sec);
   for (const a of sec.rows) if (store.selectedIds.includes(a.id) !== target) store.toggleSelect(a.id);
 }
-function clearSelection() { for (const id of [...store.selectedIds]) store.toggleSelect(id); }
 async function moveTagGroup(sec: AccountSection, delta: number) {
   if (!sec.tag || listBusy.value || search.value.trim()) return;
   const next = [...groupOrder.value];
@@ -454,7 +454,7 @@ const lastCheckText = computed(() => {
 <template>
   <div class="win">
     <div class="rail">
-      <span class="rlogo"><Flame /></span>
+      <span class="rlogo"><AppLogo :size="18" variant="mark" /></span>
       <button class="rico" :class="{ on: view === 'accounts' }" title="账号" @click="view = 'accounts'"><LayoutGrid /></button>
       <button class="rico" :class="{ on: view === 'groups' }" title="启动组" @click="view = 'groups'"><Monitor /></button>
       <button class="rico" title="监控墙（实时小窗）" @click="store.toggleWall()"><LayoutDashboard /></button>
@@ -515,7 +515,6 @@ const lastCheckText = computed(() => {
         <button v-if="search" class="searchclear" aria-label="清空搜索" @click="search = ''"><X /></button>
       </div>
       <div class="listcontext" :class="{ error: listError && !!listMessage }" role="status" :title="listHint"><span>{{ listHint }}</span></div>
-      <div v-if="selectedCount" class="listselection"><span>已勾选 {{ selectedCount }} 个账号</span><button @click="clearSelection">清空勾选</button></div>
       <p v-if="!store.accounts.length" class="lempty">还没有账号，添加后即可开始</p>
       <div v-else-if="!visibleAccounts.length" class="lempty search-empty"><span>没有匹配的账号</span><button @click="search = ''">清空搜索</button></div>
       <div v-else ref="listScroll" class="rows" :class="{ busy: listBusy }" :aria-busy="listBusy">
@@ -581,7 +580,7 @@ const lastCheckText = computed(() => {
                     <em v-else class="dot ok" />
                     <span v-if="a.running" class="sv run">运行中</span>
                     <span v-else-if="a.cred === 'expired'" class="sv exp">凭证过期</span>
-                    <span v-else class="sv">就绪</span><template v-if="a.running"> · {{ fmtRun(a.runSeconds) }}</template><template v-if="listView !== 'channel'"> · {{ channelLabel(a.channel) }}</template>
+                    <span v-else class="sv">就绪</span><template v-if="a.running"> · {{ fmtRun(a.runSeconds) }}</template><span v-if="listView !== 'channel'" class="st-ch">· <ChannelIcon :channel="a.channel" :size="11" tinted class="st-ch-ico" /><span>{{ channelLabel(a.channel) }}</span></span>
                   </span>
                 </span>
               </span>
@@ -595,10 +594,13 @@ const lastCheckText = computed(() => {
     <!-- 拖动调节账号列表宽度 -->
     <div class="splitter" :class="{ dragging }" tabindex="0" role="separator" aria-label="账号列表宽度" aria-orientation="vertical" :aria-valuenow="railWidth" :aria-valuemin="220" :aria-valuemax="520" title="拖动调整列表宽度，双击还原" @mousedown="onDividerDown" @dblclick="resetRail" @keydown.left.prevent="resizeRail(-12)" @keydown.right.prevent="resizeRail(12)"></div>
 
-    <div v-if="cur" class="det">
+    <div v-if="cur" class="det" :class="{ 'has-batch': store.selectedIds.length > 0 }">
       <div class="dhead">
         <div>
-          <p class="deyebrow">{{ channelLabel(cur.channel) }}</p>
+          <p class="deyebrow">
+            <ChannelIcon :channel="cur.channel" :size="13" tinted class="eyebrow-ico" />
+            <span>{{ channelLabel(cur.channel) }}</span>
+          </p>
           <div class="dtitle">
             <h3>{{ store.maskAll ? cur.maskedName : cur.name }}</h3>
             <button class="ico" title="游戏设置（画质 / 帧率）" @click="demoUi.openQuality(cur.id)"><SlidersHorizontal /></button>
@@ -612,7 +614,7 @@ const lastCheckText = computed(() => {
 
       <div class="dinfo">
         <div><span>账号 ID</span><b class="mono">{{ store.maskAll ? cur.maskedId : cur.fullId }}</b></div>
-        <div><span>渠道</span><b>{{ channelLabel(cur.channel) }}</b></div>
+        <div><span>渠道</span><b class="dch"><ChannelIcon :channel="cur.channel" :size="13" tinted /><span>{{ channelLabel(cur.channel) }}</span></b></div>
         <div><span>添加时间</span><b class="mono">{{ cur.created || "—" }}</b></div>
         <div><span>最后登录</span><b class="mono">{{ cur.lastLogin || "—" }}</b></div>
       </div>
@@ -1065,18 +1067,20 @@ const lastCheckText = computed(() => {
 .rl-move {
   transition: transform 0.16s ease-out;
 }
-.sel {
+.lrow .sel {
   flex: none;
   width: 15px;
   height: 15px;
   margin: 0;
   accent-color: var(--acc);
   cursor: pointer;
-  opacity: 0;
+  /* 未选中行内复选框保持柔和可见，避免与选中态冲突 */
+  opacity: 0.36;
   transition: opacity 0.15s ease-out;
 }
 .lrow:hover .sel,
-.sel:checked {
+.lrow:focus-within .sel,
+.lrow .sel:checked {
   opacity: 1;
 }
 .ltxt {
@@ -1127,6 +1131,22 @@ const lastCheckText = computed(() => {
   width: 5px;
   height: 5px;
 }
+/* 列表副行内嵌渠道图标：保持紧凑与省略截断，避免窄列下撑破行高 */
+.st-ch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  overflow: hidden;
+}
+.st-ch-ico {
+  opacity: 0.82;
+}
+.st-ch > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
 /* 状态词跟着圆点着色：绿=在跑、红=要处理；
    就绪是多数态，用"比渠道亮一档"的中性色——不抢运行/过期的戏，
    但要能和后面的渠道灰区分开 */
@@ -1173,19 +1193,44 @@ const lastCheckText = computed(() => {
 .det {
   flex: 1;
   min-width: 0;
-  padding: 26px 32px;
+  padding: 0 32px 26px;
   overflow-y: auto;
 }
+/* 存在多选底部批量栏时预留底部空间，防止遮挡运行中客户端列表和按钮 */
+.det.has-batch {
+  padding-bottom: 92px;
+}
+/* 账号详情头部吸顶，使用主题不透明底色避免滚动透字 */
 .dhead {
+  position: sticky;
+  top: 0;
+  z-index: 6;
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  margin: 0 -32px;
+  padding: 26px 32px 12px;
+  background: var(--bg);
+}
+.dhead + .dinfo {
+  margin-top: 10px;
 }
 .deyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
   margin: 0;
   font-size: 11.5px;
   letter-spacing: 0.04em;
   color: var(--faint);
+}
+.eyebrow-ico {
+  opacity: 0.9;
+}
+.dch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .dtitle {
   display: flex;
@@ -1557,7 +1602,7 @@ const lastCheckText = computed(() => {
 /* 控件保留稳定位置，长名字优先占用空间，辅助操作在悬停或键盘聚焦时显露。 */
 .lname { white-space: nowrap; color: var(--dim); font-size: 12px; letter-spacing: 0; }
 .lname em { margin-left: 4px; font-size: 11px; font-style: normal; color: var(--faint); font-variant-numeric: tabular-nums; }
-.lhead, .vseg, .listsearch, .listcontext, .listselection, .ladd { flex-shrink: 0; }
+.lhead, .vseg, .listsearch, .listcontext, .ladd { flex-shrink: 0; }
 .sortmenu { min-width: 128px; }
 .sortmenu button { display: flex; align-items: center; justify-content: space-between; gap: 12px; height: 30px; }
 .sortmenu button svg { width: 13px; height: 13px; }
@@ -1571,9 +1616,8 @@ const lastCheckText = computed(() => {
 .listcontext { display: flex; align-items: center; min-height: 29px; padding: 3px 12px; box-sizing: border-box; color: var(--faint); font-size: 11px; }
 .listcontext span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .listcontext.error, .tagfeedback.error { color: var(--bad); }
-.listselection { display: flex; align-items: center; justify-content: space-between; gap: 5px; padding: 5px 12px; border-top: 1px solid var(--line); background: color-mix(in srgb, var(--acc) 7%, var(--s1)); color: var(--acc); font-size: 11px; }
-.listselection button, .search-empty button { padding: 0; border: 0; background: transparent; color: var(--dim); font: inherit; cursor: pointer; }
-.listselection button:hover, .search-empty button:hover { color: var(--acc); }
+.search-empty button { padding: 0; border: 0; background: transparent; color: var(--dim); font: inherit; cursor: pointer; }
+.search-empty button:hover { color: var(--acc); }
 .lempty { flex: 1; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 10px; margin: 15px; min-height: 80px; line-height: 1.6; }
 .rowgrip { display: grid; place-items: center; flex: none; width: 14px; height: 28px; padding: 0; margin: 0; border: 0; border-radius: 3px; background: transparent; color: var(--faint); opacity: 0.42; cursor: grab; touch-action: none; }
 .rowgrip svg { width: 13px; height: 13px; }
@@ -1581,7 +1625,6 @@ const lastCheckText = computed(() => {
 .rowgrip:disabled { cursor: wait; opacity: 0.25; }
 .lrow:hover .rowgrip, .rowgrip:focus-visible { opacity: 1; }
 .lrow:focus-visible { outline: 1px solid var(--acc); outline-offset: -2px; }
-.lrow:focus-within .sel, .rows:has(.sel:checked) .sel { opacity: 1; }
 .lrow.picked:not(.on) { background: color-mix(in srgb, var(--acc) 5%, var(--s1)); }
 .shead { gap: 5px; min-width: 0; height: 32px; padding-right: 8px; }
 .chevbtn, .shead em { flex-shrink: 0; }
