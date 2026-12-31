@@ -9,9 +9,7 @@ import (
 	"testing"
 )
 
-// lastPinPCores 记录测试里最后一次保存的"启动期绑 P 核"开关（路由链路验证用）。
 var (
-	lastPinPCores           *bool
 	lastAutoSaveScreenshots *bool
 	lastScreenshotDir       *string
 	lastPickFolderTitle     string
@@ -30,8 +28,7 @@ func newTestServer() *Server {
 		Rename:   func(string, string) error { return nil },
 		Delete:   func(string) error { return nil },
 		Settings: func() map[string]any { return map[string]any{"version": "test"} },
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
-			lastPinPCores = pinPCores
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
 			lastAutoSaveScreenshots = autoSaveScreenshots
 			lastScreenshotDir = screenshotDir
 			return nil
@@ -174,38 +171,6 @@ func TestDeviceCustomEndpoint(t *testing.T) {
 	}
 	if out["ok"] != true {
 		t.Errorf("ok = %v", out["ok"])
-	}
-}
-
-// TestGameSettingsRoute 守住"/api/accounts/gamesettings"这条路由。
-//
-// 之前前端调 /api/accounts/quality，后端压根没注册路由，请求落到单页兜底
-// 返回 HTML，前端解析失败又没人 catch —— 用户看到的就是"设了没反应、
-// 关掉窗口再打开又变回去"。这条测试就是防止再出现"前端在调、后端没这回事"。
-// 设置页的"启动期绑 P 核"开关必须能从 /api/settings 传进 app 层。
-func TestSettingsPinPCoresRoute(t *testing.T) {
-	srv := httptest.NewServer(newTestServer().Handler())
-	defer srv.Close()
-
-	lastPinPCores = nil
-	resp, err := http.Post(srv.URL+"/api/settings", "application/json",
-		strings.NewReader(`{"pinPCores":false}`))
-	if err != nil {
-		t.Fatalf("请求失败: %v", err)
-	}
-	defer resp.Body.Close()
-	var body map[string]any
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		t.Fatalf("响应不是 JSON: %v", err)
-	}
-	if body["ok"] != true {
-		t.Fatalf("期望 ok=true，得到 %v", body)
-	}
-	if lastPinPCores == nil {
-		t.Fatal("SaveSettings 没收到 pinPCores")
-	}
-	if *lastPinPCores != false {
-		t.Fatalf("期望传下 false，得到 %v", *lastPinPCores)
 	}
 }
 

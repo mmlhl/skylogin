@@ -263,15 +263,25 @@ func watchLaunchCrashes(originalCells []win.ClientCell, generation uint64) {
 		return
 	}
 	nameByPID := make(map[uint32]string, len(originalCells))
+	keyByPID := make(map[uint32]string, len(originalCells))
 	batch := make([]uint32, 0, len(originalCells))
+	clientsMu.Lock()
 	for _, c := range originalCells {
 		if c.PID == 0 {
 			continue
 		}
 		nameByPID[c.PID] = c.Label
+		if s := clients[c.PID]; s != nil && s.acc != nil {
+			keyByPID[c.PID] = accountKey(*s.acc)
+		}
 		batch = append(batch, c.PID)
 	}
-	var crashed []string
+	clientsMu.Unlock()
+	type crashedItem struct {
+		name string
+		key  string
+	}
+	var crashed []crashedItem
 	softDeadline := time.Now().Add(45 * time.Second)
 	for time.Now().Before(softDeadline) {
 		time.Sleep(500 * time.Millisecond)
@@ -296,7 +306,7 @@ func watchLaunchCrashes(originalCells []win.ClientCell, generation uint64) {
 					name = nameByPID[c.PID]
 				}
 				if name != "" {
-					crashed = append(crashed, name)
+					crashed = append(crashed, crashedItem{name: name, key: keyByPID[c.PID]})
 				}
 			}
 		}
@@ -306,10 +316,21 @@ func watchLaunchCrashes(originalCells []win.ClientCell, generation uint64) {
 		}
 	}
 	if len(crashed) > 0 && groupLaunchGeneration.Load() == generation {
-		setLaunchAlert("有客户端闪退",
-			fmt.Sprintf("以下客户端在启动期间退出了：%s。常见原因：游戏单实例拦截、镜像被占用或凭证问题。"+
-				"游戏是全局单实例：只要还有客户端在运行，这些号就补不进去；等本轮全部退出后（或点「停止运行」后）再单独启动它们。",
-				strings.Join(dedupeStrings(crashed), "、")))
+		// 给原地自动补启（retryDelay=3s）留出恢复时间，已成功补回的账号不误报闪退弹窗。
+		time.Sleep(retryDelay + 2*time.Second)
+		var stillDown []string
+		for _, item := range crashed {
+			if item.key != "" && accountRunning(item.key) {
+				continue
+			}
+			stillDown = append(stillDown, item.name)
+		}
+		if len(stillDown) > 0 && groupLaunchGeneration.Load() == generation {
+			setLaunchAlert("有客户端闪退",
+				fmt.Sprintf("以下客户端在启动期间退出了：%s。系统已尝试原地补启但仍未存活，可能因镜像被占用、显存不足或凭证异常。"+
+					"你可以直接单独重新启动这些账号，无需停止其他正在运行的客户端。",
+					strings.Join(dedupeStrings(stillDown), "、")))
+		}
 	}
 }
 

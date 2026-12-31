@@ -326,7 +326,6 @@ function fakeState(): AppState {
         mode: "fingerprint",
       },
       closeLauncher: true,
-      pinPCores: true,
       multiQualityMode: "",
       multiQualityFps: 0,
       mouseArbiter: true,
@@ -527,9 +526,6 @@ export function installMock() {
       }
       if (typeof body.closeLauncher === "boolean") {
         mockState.settings.closeLauncher = body.closeLauncher;
-      }
-      if (typeof body.pinPCores === "boolean") {
-        mockState.settings.pinPCores = body.pinPCores;
       }
       return json({ ok: true });
     }

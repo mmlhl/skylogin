@@ -91,10 +91,10 @@ type Config struct {
 	MouseArbiterEnabled bool `json:"mouse_arbiter_enabled,omitempty"`
 	MouseArbiterMin     int  `json:"mouse_arbiter_min,omitempty"`
 
-	// PinPCores 启动时把客户端绑到性能核（P 核），30 秒后解绑。
-	// 默认开：混合架构上 E 核吞吐只有 P 核四成，会把游戏启动阶段拖到超时
-	// （掉号），详见 .ai/19。现场出问题可在 config.json 写 "pin_pcores": false 关掉。
-	PinPCores *bool `json:"pin_pcores,omitempty"`
+	// LaunchStaggerMs 多开/启动组顺序拉起相邻客户端的错峰间隔（毫秒）。
+	// 0 = 默认 800ms（配合启动期标题守卫，平滑摊平 CPU/磁盘/Vulkan 启动峰值）；
+	// 负数 = 关闭错峰（0ms）；正数自动钳制在 100~5000ms。
+	LaunchStaggerMs int `json:"launch_stagger_ms,omitempty"`
 
 	// 自动进入：平台签票（op14 发出）后的 10 秒内，替用户点一下登录界面上的
 	// 播放按钮。两个默认值分别管单开和多开；账号上还有一份单独的覆盖
@@ -182,12 +182,23 @@ func (c Config) MultiAutoEnterEnabled() bool {
 	return *c.MultiAutoEnter
 }
 
-// PinPCoresEnabled 启动期绑 P 核的开关，默认开。
-func (c Config) PinPCoresEnabled() bool {
-	if c.PinPCores == nil {
-		return true
+// LaunchStagger 返回多开顺序拉起相邻客户端的错峰间隔。
+// 0 = 默认 800ms；负数 = 0（关闭错峰）；正数钳制在 100ms~5000ms。
+func (c Config) LaunchStagger() time.Duration {
+	if c.LaunchStaggerMs < 0 {
+		return 0
 	}
-	return *c.PinPCores
+	if c.LaunchStaggerMs == 0 {
+		return defaultLaunchStagger
+	}
+	ms := c.LaunchStaggerMs
+	if ms < 100 {
+		ms = 100
+	}
+	if ms > 5000 {
+		ms = 5000
+	}
+	return time.Duration(ms) * time.Millisecond
 }
 
 // AutoSaveScreenshotsEnabled 自动保存游戏截图与录屏的开关，未设置时默认开启。

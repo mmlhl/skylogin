@@ -1997,7 +1997,7 @@ function applyEditorResult(payload: {
           {{
             draft.stopFirst
               ? "启动前会停掉所有现有游戏实例（包括组外账号），再启动这组。"
-              : "未开启先停后启：有其他游戏实例运行时，需要先停止它们。"
+              : "未开启先停后启：保留已在运行的其他游戏实例，直接追加启动这组（已在运行的组员会自动跳过）。"
           }}
         </p>
         <div
@@ -2052,7 +2052,7 @@ function applyEditorResult(payload: {
                 >
               </div>
               <p class="settinghint">
-                成员单独设置优先；选择“跟随组”时使用组默认，再跟随账号设置。多开账号会同时启动。
+                成员单独设置优先；选择“跟随组”时使用组默认，再跟随账号设置。多开账号会自动平滑错峰启动，并实时保护窗口标题防互拦。
               </p>
             </div>
             <section class="position">

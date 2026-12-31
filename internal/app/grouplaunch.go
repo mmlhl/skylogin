@@ -141,13 +141,13 @@ func stopGroupClients(ids map[string]uint32, stop func(string) error, alive func
 		}
 		if !pending {
 			if len(ids) > 0 {
-				sleep(1200 * time.Millisecond)
+				sleep(200 * time.Millisecond)
 			}
 			return nil
 		}
 		sleep(250 * time.Millisecond)
 	}
-	return fmt.Errorf("还有客户端没退出，稍等一下再启动（游戏是单实例，抢不过）")
+	return fmt.Errorf("还有旧客户端未能及时退出，请稍等一下再重试")
 }
 
 func stopAllClients() error {
@@ -316,26 +316,21 @@ func executeGroupBatchWithSkip(plan groupLaunchPlan, ops groupBatchOps, skipFail
 		}
 		paths[i] = p
 	}
-	// 启动期绑 P 核：登记本批数量（launchAt 据此分配物理核），并记一行日志。见 .ai/19。
-	logAffinityPlan(len(picked), true)
-
-	// 必须先建齐镜像再同时启动：串行建镜像会触发游戏全局单实例检测；
-	// 进程启动阶段 0ms 同时直启，不再使用挂起冻结或人工错峰。
-	errs := make([]error, len(picked))
-	var wg sync.WaitGroup
-	for i := range picked {
-		wg.Add(1)
-		go func(i int) {
-			defer wg.Done()
-			errs[i] = ops.start(picked[i], paths[i], tickets[i], channels[i], int64(i))
-		}(i)
+	// 启动期按需标题守卫 + 平滑错峰顺序拉起，避免瞬时资源洪峰。
+	orderBase := allocLaunchOrders(len(picked))
+	stagger := launchStaggerFn()
+	if len(picked) > 1 {
+		logf("启动组：按 %v 错峰顺序拉起 %d 个客户端", stagger, len(picked))
 	}
-	wg.Wait()
+
 	var started []Account
 	var failed []string
 	for i, a := range picked {
-		if errs[i] != nil {
-			failed = append(failed, fmt.Sprintf("%s：%v", displayName(a), errs[i]))
+		if i > 0 && stagger > 0 {
+			time.Sleep(stagger)
+		}
+		if err := ops.start(a, paths[i], tickets[i], channels[i], orderBase+int64(i)); err != nil {
+			failed = append(failed, fmt.Sprintf("%s：%v", displayName(a), err))
 			continue
 		}
 		started = append(started, a)
@@ -757,6 +752,31 @@ func validateGroupPlan(g LaunchGroup, p groupLaunchPlan) error {
 	return nil
 }
 
+// filterRunningFromGroupPlan 在「不先停现有实例」模式下过滤掉自身已在运行的组员，
+// 保持剩余成员与 rects/zorders 对齐，避免重复启动同一账号。
+func filterRunningFromGroupPlan(p groupLaunchPlan, isRunning func(string) bool) (groupLaunchPlan, []string) {
+	if isRunning == nil || len(p.picked) == 0 {
+		return p, nil
+	}
+	filtered := p
+	filtered.picked = make([]Account, 0, len(p.picked))
+	if len(p.rects) == len(p.picked) {
+		filtered.rects = make([]win.TargetRect, 0, len(p.rects))
+	}
+	var skipped []string
+	for i, a := range p.picked {
+		if isRunning(accountKey(a)) {
+			skipped = append(skipped, displayName(a))
+			continue
+		}
+		filtered.picked = append(filtered.picked, a)
+		if len(p.rects) == len(p.picked) {
+			filtered.rects = append(filtered.rects, p.rects[i])
+		}
+	}
+	return filtered, skipped
+}
+
 func launchGroup(id string) (string, error) {
 	return launchGroupWithOptions(id, false)
 }
@@ -806,6 +826,7 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	// 留着会把下一次单开/副本也当成容器模式。
 	defer nextContainerFullscreen.Store(false)
 
+	reapDeadClients()
 	exe := resolveSkyPath()
 	if exe == "" {
 		return "", fmt.Errorf("没有找到光遇主程序，请在设置里手动选择 sky.exe")
@@ -813,8 +834,16 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	if _, err := os.Stat(exe); err != nil {
 		return "", fmt.Errorf("找不到光遇主程序: %s", exe)
 	}
-	if !g.StopFirst && liveClients() > 0 {
-		return "", fmt.Errorf("已经有客户端在运行。这套组设成了不先停，请先手动停止")
+	// 未开启「启动前停止全部实例」时，直接保留现有运行中的客户端并追加启动组内未运行的成员。
+	var skippedRunning []string
+	if !g.StopFirst {
+		plan, skippedRunning = filterRunningFromGroupPlan(plan, accountRunning)
+		if len(plan.picked) == 0 {
+			return "", fmt.Errorf("这套组里启用的账号都已经在运行中（%s）", strings.Join(skippedRunning, "、"))
+		}
+		if len(skippedRunning) > 0 {
+			logf("启动组「%s」：未开启先停后启，跳过已在运行中的账号：%s", g.Name, strings.Join(skippedRunning, "、"))
+		}
 	}
 	dev, err := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
 	if err != nil {
@@ -839,9 +868,6 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 		before: func() error {
 			hostMu.Lock()
 			hostLocked = true
-			if !g.StopFirst && liveClients() > 0 {
-				return fmt.Errorf("已经有客户端在运行。这套组设成了不先停，请先手动停止")
-			}
 			if g.StopFirst {
 				if err := stopAllClients(); err != nil {
 					return err
@@ -908,8 +934,11 @@ func launchGroupWithOptions(id string, skipFailed bool) (string, error) {
 	if plan.disabled > 0 {
 		msg += fmt.Sprintf("（%d 个这轮禁用）", plan.disabled)
 	}
+	if len(skippedRunning) > 0 {
+		msg += fmt.Sprintf("（%d 个已在运行，已跳过）", len(skippedRunning))
+	}
 	if legacyGap {
-		msg += "（多开需同时启动，已忽略旧启动间隔）"
+		msg += "（已自动使用平滑错峰启动）"
 	}
 	if plan.useRects {
 		msg += "（窗口按这套记录的位置摆放）"

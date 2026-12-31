@@ -29,6 +29,9 @@ import (
 )
 
 const (
+	// defaultLaunchStagger 多开/启动组顺序拉起相邻客户端的默认错峰间隔。
+	// 有实时标题守卫消除单实例竞态后，适当错峰可摊平 CPU / 磁盘 / Vulkan 着色器与提交内存峰值。
+	defaultLaunchStagger = 800 * time.Millisecond
 	// defaultReplyBurst / defaultReplyWindow 发票节流：每 window 最多 burst 个，
 	// 其余排队。默认 3 个 / 150ms（即使 14 开也约 0.6s 放完，兼顾错峰与防超时）。
 	defaultReplyBurst  = 3
@@ -39,12 +42,11 @@ const (
 	// routeSweep 多久检查一次
 	routeSweep = 5 * time.Second
 	// crashWindow 启动观察期：这段时间里进程消失算"启动期闪退"，
-	// 会记退出码并在多开时补启一次。游戏从拉起（10~20s 不等）
+	// 会记退出码并在多开时原地补启一次。游戏从拉起（10~20s 不等）
 	// 到真正要票可能隔几十秒，窗口开太短会漏掉。
 	crashWindow = 60 * time.Second
-	// retryDelay 补启前的等待：给同批其他客户端一点时间站稳，
-	// 别让"补启"变成第二波并发高峰。
-	retryDelay = 8 * time.Second
+	// retryDelay 补启前的短暂等待：给刚退出的进程句柄收尾时间，再原地重新拉起。
+	retryDelay = 3 * time.Second
 )
 
 var (
@@ -72,20 +74,12 @@ var (
 	// preparingMirrors > 0 表示当前有批次正在准备镜像或拉起客户端，
 	// 期间 watchMirrors 不得清理目录，防止 StopFirst 空窗期误删新镜像。
 	preparingMirrors atomic.Int32
-	// lastClientExitAt 记录最近一次客户端退出的时间戳（UnixNano），用于单开快速重开时的冷却避让。
-	lastClientExitAt atomic.Int64
-	// singleRelaunchCooldown 单实例退出后等待互斥锁完全释放的冷却时长（测试可覆盖）。
-	singleRelaunchCooldown = 1200 * time.Millisecond
+	// launchStaggerFn 返回多开顺序拉起相邻客户端的错峰间隔（测试可覆盖为 0）。
+	launchStaggerFn = func() time.Duration { return loadConfig().LaunchStagger() }
 )
 
-// noteClientExited 记录客户端刚刚退出，供单开重开时短暂避让单实例锁释放窗口。
-func noteClientExited() {
-	lastClientExitAt.Store(time.Now().UnixNano())
-}
-
-// reapDeadClients 主动回收已退出的旧客户端路由并记下退出时间：
-// 运行超 60 秒的游戏关闭后若玩家立刻再点启动，routeJanitor（5s 周期）可能还没扫到，
-// 先主动回收才能让 waitSingleRelaunchCooldown 准确触发、避让游戏单实例锁释放窗口。
+// reapDeadClients 主动回收已退出的旧客户端路由：
+// 运行超 60 秒的游戏关闭后若玩家立刻再点启动，routeJanitor（5s 周期）可能还没扫到。
 func reapDeadClients() bool {
 	clientsMu.Lock()
 	exited := false
@@ -97,6 +91,7 @@ func reapDeadClients() bool {
 		logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
 		reaped = append(reaped, slot)
 		delete(clients, pid)
+		win.ForgetSkyWindowTitle(pid)
 		forgetPowerState(pid)
 		if fellback == slot {
 			fellback = nil
@@ -110,30 +105,66 @@ func reapDeadClients() bool {
 		}
 	}
 	clientsMu.Unlock()
-	if exited {
-		noteClientExited()
-	}
 	for _, s := range reaped {
 		onClientExited(s, true)
 	}
 	return exited
 }
 
-// waitSingleRelaunchCooldown 若距离上次客户端退出不足 singleRelaunchCooldown，则睡满剩余时长。
-func waitSingleRelaunchCooldown() {
-	if singleRelaunchCooldown <= 0 {
-		return
+// titleForPID 为已有客户端进程生成不会触发单实例检测的窗口标题（与排列编号一致）。
+func titleForPID(pid uint32) string {
+	clientsMu.Lock()
+	slot := clients[pid]
+	var label string
+	var seq int64
+	if slot != nil && slot.acc != nil {
+		label = displayLabelOf(*slot.acc)
+		seq = slot.seq
 	}
-	last := lastClientExitAt.Load()
-	if last <= 0 {
-		return
+	clientsMu.Unlock()
+	if label != "" {
+		return win.FormatClientWindowTitle(label, int(seq)+1)
 	}
-	remain := singleRelaunchCooldown - time.Since(time.Unix(0, last))
-	if remain > 0 {
-		logf("距上次游戏退出不足 %.1f 秒，等待 %.0fms 让系统释放单实例锁…",
-			singleRelaunchCooldown.Seconds(), float64(remain.Milliseconds()))
-		time.Sleep(remain)
+	return fmt.Sprintf("Sky · %d", pid)
+}
+
+// ensureExistingSkyTitlesSafe 在拉起任何新光遇进程前同步扫查桌面上的 TgcMainWindow，
+// 确保没有任何运行中的实例仍使用默认标题「光·遇」。
+func ensureExistingSkyTitlesSafe() {
+	if n := win.EnsureAllSkyTitlesRenamed(titleForPID); n > 0 {
+		logf("标题守卫：启动前已将 %d 个默认标题窗口改名，防止触发单实例拦截", n)
 	}
+}
+
+// allocLaunchOrders 为一批待启动客户端分配单调递增且不与现有运行实例冲突的启动顺序号。
+// 当场上已无存活客户端时自动归零，保证新开一批从 1 号槽位开始编号；
+// 运行中追加启动时紧接已有最大序号继续递增，防止与现有窗口排序和标题编号撞车。
+func allocLaunchOrders(n int) int64 {
+	if n <= 0 {
+		return 0
+	}
+	clientsMu.Lock()
+	defer clientsMu.Unlock()
+	maxSeq := int64(-1)
+	aliveAny := false
+	for pid, slot := range clients {
+		if pid != 0 && fever.ProcessAlive(pid) {
+			aliveAny = true
+			if slot != nil && slot.seq > maxSeq {
+				maxSeq = slot.seq
+			}
+		}
+	}
+	if !aliveAny {
+		launchSeq = int64(n)
+		return 0
+	}
+	base := launchSeq
+	if maxSeq+1 > base {
+		base = maxSeq + 1
+	}
+	launchSeq = base + int64(n)
+	return base
 }
 
 // ensureHostLocked 保证宿主窗口存在。调用方必须持有 hostMu。
@@ -362,12 +393,16 @@ func registerClient(pid uint32, slot *multiSlot) {
 	if slot.seq < 0 {
 		slot.seq = launchSeq
 		launchSeq++
+	} else if slot.seq >= launchSeq {
+		launchSeq = slot.seq + 1
 	}
 	slot.createdAt = time.Now()
 	clients[pid] = slot
 	runningByAccount[accountKey(*slot.acc)] = pid
 	if len(clients) == 1 {
-		fellback = slot // 单实例时兜底（有些启动方式拿不到 pid）
+		fellback = slot // 仅唯一客户端时兜底（提权拿不到 pid 的旧路径）
+	} else {
+		fellback = nil // 多客户端共存时清空兜底指针，防止未知 PID 误发他人票据
 	}
 	clientsMu.Unlock()
 	logf("路由已建立: %s（pid=%d）", displayName(*slot.acc), pid)
@@ -393,7 +428,6 @@ func routeJanitor() {
 		}
 
 		clientsMu.Lock()
-		exited := false
 		var reaped []*multiSlot
 		for pid, slot := range clients {
 			if fever.ProcessAlive(pid) {
@@ -402,21 +436,17 @@ func routeJanitor() {
 			logf("路由回收: %s（pid=%d）客户端已退出", displayName(*slot.acc), pid)
 			reaped = append(reaped, slot)
 			delete(clients, pid)
+			win.ForgetSkyWindowTitle(pid)
 			forgetPowerState(pid)
 			if fellback == slot {
 				fellback = nil
 			}
-			exited = true
 		}
 		// 清掉已经退出的进程的"运行中"标记
 		for accID, pid := range runningByAccount {
 			if !fever.ProcessAlive(pid) {
 				delete(runningByAccount, accID)
-				exited = true
 			}
-		}
-		if exited {
-			noteClientExited()
 		}
 		empty := len(clients) == 0
 		anyAlive := len(runningByAccount) > 0
@@ -517,7 +547,6 @@ func startClient(acc Account, dev *device.ClientProfile, ticket, channel string)
 	if accountRunning(accountKey(acc)) {
 		return "", fmt.Errorf("这个账号已经在运行了，不能重复启动")
 	}
-	launchBatchSize.Store(1) // 单开：绑"全部 P 核"（只排除 E 核）
 	launchExe, err := chooseInstall(exe, acc, "", 0)
 	if err != nil {
 		return "", err
@@ -530,140 +559,6 @@ func startClient(acc Account, dev *device.ClientProfile, ticket, channel string)
 	return launchAt(acc, dev, ticket, channel, launchExe, "", 0, -1, false)
 }
 
-// ── 多开：挂起批量创建 + 统一放行 ────────────────────────────────
-//
-// 实测（tools/insttest，见 .ai/04 #82）：启动之间每个插 650ms 延迟，
-// 10 开只活 2 个；改成 CREATE_SUSPENDED 先全部建好、再统一 ResumeThread，
-// 同样 650ms 的创建开销下 10/10 全活。
-//
-// 原理：游戏的单实例检查是"先检查再创建互斥对象"，成败只取决于**所有
-// CreateProcess 是否都赶在第一个进程执行到检查点之前**。挂起创建让所有
-// 进程在放行前一行代码都没跑，检查点天然对齐；慢机器/杀软扫描只是让
-// "创建"变慢，不再吃掉竞态窗口。
-type suspendBatch struct {
-	mu     sync.Mutex
-	want   int
-	held   int
-	open   chan struct{}
-	closed bool
-}
-
-var (
-	suspendMu sync.Mutex
-	suspend   *suspendBatch
-)
-
-// beginSuspendBatch 在拉起这一批之前调用；n <= 1 不启用（单开不用竞态）。
-func beginSuspendBatch(n int) {
-	if n <= 1 {
-		return
-	}
-	b := &suspendBatch{want: n, open: make(chan struct{})}
-	suspendMu.Lock()
-	suspend = b
-	suspendMu.Unlock()
-	// 兜底：慢机器或杀软扫描下创建 10~15 个挂起进程可能超过 4 秒，
-	// 按数量给足 6~15 秒上限，避免前面的进程提前放行把后面的单实例拦掉。
-	grace := time.Duration(n) * time.Second
-	if grace < 6*time.Second {
-		grace = 6 * time.Second
-	}
-	if grace > 15*time.Second {
-		grace = 15 * time.Second
-	}
-	time.AfterFunc(grace, b.release)
-}
-
-func currentSuspendBatch() *suspendBatch {
-	suspendMu.Lock()
-	defer suspendMu.Unlock()
-	return suspend
-}
-
-// endSuspendBatch 收尾：清掉批次并保证放行（重复调用安全）。
-func endSuspendBatch() {
-	suspendMu.Lock()
-	b := suspend
-	suspend = nil
-	suspendMu.Unlock()
-	if b != nil {
-		b.release()
-	}
-}
-
-func (b *suspendBatch) add() {
-	b.mu.Lock()
-	b.held++
-	if b.held >= b.want {
-		b.closeLocked()
-	}
-	b.mu.Unlock()
-}
-
-func (b *suspendBatch) release() {
-	b.mu.Lock()
-	b.closeLocked()
-	b.mu.Unlock()
-}
-
-func (b *suspendBatch) closeLocked() {
-	if b.closed {
-		return
-	}
-	b.closed = true
-	close(b.open)
-}
-
-func (b *suspendBatch) wait(d time.Duration) {
-	select {
-	case <-b.open:
-	case <-time.After(d):
-	}
-}
-
-// staggerDelay 计算多开挂起放行时每个槽位的错峰延迟。
-//
-// 实测 15 开时总跨度过大会叠加调度抖动，导致尾部槽位（11~15）被先启动的进程
-// 单实例拦截（9~10 秒退出）；把总跨度收紧到 150ms（单步上限 20ms），尽量压窄
-// 放行窗口，为 15+ 开留足单实例竞态安全余量。
-func staggerDelay(order int64, total int) time.Duration {
-	if order <= 0 || total <= 1 {
-		return 0
-	}
-	const maxSpread = 150 * time.Millisecond
-	const maxStep = 20 * time.Millisecond
-	step := maxSpread / time.Duration(total-1)
-	if step > maxStep {
-		step = maxStep
-	}
-	d := time.Duration(order) * step
-	if d > maxSpread {
-		return maxSpread
-	}
-	return d
-}
-
-// plainStaggerDelay 返回无挂起多开时各槽位的启动错峰间隔：已改为 0ms 同时拉起，
-// 避免人工错峰把尾部客户端拖过游戏单实例检测窗口。
-func plainStaggerDelay(order int64) time.Duration {
-	return 0
-}
-
-// wavePriorityDelay 计算多开分波启动时的优先级恢复延迟。
-//
-// 5 开及以上时按每波 4 个客户端划分：首波（0..3）保持正常优先级全力完成 CEF/DX/SDK
-// 初始化，后续波次先降为 BELOW_NORMAL，分别等待 8s/16s/24s（封顶 24s）再恢复正常优先级。
-func wavePriorityDelay(order int64, total int) time.Duration {
-	if total <= 4 || order < 4 {
-		return 0
-	}
-	d := time.Duration(order/4) * 8 * time.Second
-	if d > 24*time.Second {
-		return 24 * time.Second
-	}
-	return d
-}
-
 // launchAt 用指定目录启动并登记（多开时目录已提前建好，这里只管拉进程）。
 // order 是窗口排列用的顺序号（多开按用户勾选的先后传入），-1 表示不指定、
 // 由 registerClient 按注册顺序补；multi 表示这一轮是多开（决定自动进入
@@ -671,12 +566,8 @@ func wavePriorityDelay(order int64, total int) time.Duration {
 func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe string, ovMode string, ovFps int, order int64, multi bool) (string, error) {
 	acc = wallLaunchSettings(acc, ovMode, ovFps)
 
-	// 多开不再使用 CREATE_SUSPENDED 批量冻结、降优先级或人工错峰：全部客户端 0ms 同时拉起。
-	if multi && currentSuspendBatch() == nil {
-		if d := plainStaggerDelay(order); d > 0 {
-			time.Sleep(d)
-		}
-	}
+	// 拉起新进程前同步清扫桌面上任何仍叫「光·遇」的 TgcMainWindow，彻底避免触发单实例拦截。
+	ensureExistingSkyTitlesSafe()
 
 	installDir := filepath.Dir(launchExe)
 	isMirror := isOurMirror(installDir)
@@ -712,10 +603,6 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 	}
 	pid = uint32(p.Pid)
 
-	// 启动期绑 P 核：混合架构上 E 核会把"登记 + 1.1GB 加载"拖到超时后退出
-	// （实测 2 开里绑 E 核的那个 6.6 秒就死）。详见 .ai/19。
-	pinClientAffinity(pid, order, multi)
-
 	slot := &multiSlot{
 		acc: &acc, dev: dev, ticket: ticket, channel: channel,
 		seq: order, multi: multi,
@@ -727,6 +614,8 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 		slot.ready = make(chan struct{})
 	}
 	registerClient(pid, slot)
+	// 仅在启动期盯住该 PID 的 TgcMainWindow，建窗改名后立即退出协程（运行期零常驻开销）。
+	win.WatchSkyWindowTitleOnce(pid, win.FormatClientWindowTitle(displayLabelOf(acc), int(slot.seq)+1))
 	startErrorDialogWatch(pid, displayName(acc), logf)
 
 	if slot.ready != nil {
@@ -772,9 +661,9 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			lived := time.Since(slot.createdAt)
 			code, ok := fever.ExitCodeOf(pid)
 			logClientExit(slot, name, pid, lived, code, ok)
-			noteClientExited()
 			clientsMu.Lock()
 			delete(clients, pid)
+			win.ForgetSkyWindowTitle(pid)
 			if cur, ok := runningByAccount[accID]; ok && cur == pid {
 				delete(runningByAccount, accID)
 			}
@@ -791,7 +680,7 @@ func launchAt(acc Account, dev *device.ClientProfile, ticket, channel, launchExe
 			if quickSingleExit {
 				detail := exitCodeDetail(code, ok)
 				setLaunchAlert("游戏启动后很快退出",
-					fmt.Sprintf("「%s」在启动后 %.1f 秒就退出了（%s）。常见原因：上一个游戏进程尚未完全释放单实例锁，稍等 2 秒再点「启动光遇」即可。",
+					fmt.Sprintf("「%s」在启动后 %.1f 秒就退出了（%s）。可直接重新点「启动光遇」再试一次。",
 						name, lived.Seconds(), detail))
 			}
 			if retry {
@@ -860,31 +749,24 @@ func exitHint(code uint32) string {
 	return "异常退出"
 }
 
-// retryCrashedClient 在一个启动期闪退的客户端上再试一次（每批每号最多一次）。
+// retryCrashedClient 在一个启动期闪退的客户端上原地补启一次（每批每号最多一次）。
 //
-// 前提很硬：**游戏是全局单实例**，只要本轮还有别的客户端在跑，新拉的进程
-// 一定过不了启动检查，补启只会白跑一趟。所以这里先看 liveClients()：
-// 只有"本轮已经全空了"（所有客户端都退出）才真的补；否则只记一行日志说明
-// 为什么没补——比让用户点一次"启动"再被拦一次强。
-//
-// 补启串行 + 有延迟，避免几个补启又形成一波并发。
+// 实时标题守卫已经消除了游戏的默认标题单实例拦截，因此即使当前仍有其他客户端在运行，
+// 也可以直接原地单独重拉这个闪退的号，无需停止整批重开。
+// 补启串行 + 有短暂延迟，避免多个补启同时冲击资源。
 func retryCrashedClient(slot *multiSlot, name, ovMode string, ovFps int) {
 	retryMu.Lock()
 	defer retryMu.Unlock()
 	time.Sleep(retryDelay)
 
-	if n := liveClients(); n > 0 {
-		logf("闪退补启（%s）：还有 %d 个客户端在跑，游戏全局单实例，这时候补不进去；本轮全部退出后再单独启动它", name, n)
-		return
-	}
-
-	// 只补"还没发过票"的：发过票说明凭证链路通，再启一次会把这个号顶掉。
+	// 只补"还没发过票、且非用户手动停止"的：发过票说明凭证链路已通，再拉一次会顶掉号。
 	clientsMu.Lock()
+	stopped := slot.stopped
 	ticket, channel := slot.ticket, slot.channel
 	acc := *slot.acc
 	order := slot.seq
 	clientsMu.Unlock()
-	if accountRunning(accountKey(acc)) {
+	if stopped || accountRunning(accountKey(acc)) {
 		return
 	}
 
@@ -892,6 +774,17 @@ func retryCrashedClient(slot *multiSlot, name, ovMode string, ovFps int) {
 	if exe == "" {
 		return
 	}
+	// 若同批其他客户端也全部退出了，routeJanitor 可能已经关掉 IPC 宿主，补启前先确保宿主存活。
+	hostMu.Lock()
+	herr := ensureHostLocked()
+	hostMu.Unlock()
+	if herr != nil {
+		logf("闪退补启（%s）：重建 IPC 宿主失败: %v", name, herr)
+		return
+	}
+
+	// 补启前再次清扫运行中窗口标题，确保无默认标题「光·遇」阻挡。
+	ensureExistingSkyTitlesSafe()
 	// 原镜像可能已经被清理协程删掉，重建一套最稳（硬链接镜像只要几十毫秒）。
 	m, err := prepareMirror(exe, acc, ovMode, ovFps)
 	if err != nil {
@@ -909,7 +802,7 @@ func retryCrashedClient(slot *multiSlot, name, ovMode string, ovFps int) {
 		}
 	}
 	clientsMu.Unlock()
-	logf("闪退补启：已单独重新拉起 %s（每批每号只补一次）", name)
+	logf("闪退补启：已原地重新拉起 %s（当前运行中 %d 个客户端，每批每号最多补一次）", name, liveClients())
 }
 
 // chooseInstall 决定这次用哪个安装目录。//
@@ -1121,10 +1014,10 @@ func stopAccount(accountID string) error {
 	// 直接终止，没有正常的退出流程），留着框窗就变成一个关不掉的孤儿窗格。
 	win.DropFrameByPID(pid)
 	_ = fever.KillProcessTree(pid)
-	noteClientExited()
 	clientsMu.Lock()
 	stoppedSlot := clients[pid]
 	delete(clients, pid)
+	win.ForgetSkyWindowTitle(pid)
 	forgetPowerState(pid)
 	if cur, ok := runningByAccount[accountID]; ok && cur == pid {
 		delete(runningByAccount, accountID)
@@ -1188,6 +1081,7 @@ func dropStaleRoute(pid uint32) {
 		dropped.stopped = true
 	}
 	delete(clients, pid)
+	win.ForgetSkyWindowTitle(pid)
 	forgetPowerState(pid)
 	for id, p := range runningByAccount {
 		if p == pid {

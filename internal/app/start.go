@@ -87,9 +87,10 @@ func launchAccount(acc Account) (msg string, err error) {
 	}
 	defer releaseLaunch()
 
-	// 游戏是全局单实例：已经有客户端在跑时，单开必然被拦，直接说清楚
-	if n := liveClients(); n > 0 {
-		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次，请先点「停止运行」", n)
+	// 同一账号已在运行时直接拦截，避免顶掉自己；不同账号允许在已有客户端运行时直接追加启动。
+	reapDeadClients()
+	if accountRunning(accountKey(acc)) {
+		return "", fmt.Errorf("账号 %s 已经在运行了，不能重复启动", displayName(acc))
 	}
 	dev, derr := device.LoadOrCreateClient(filepath.Join(dataDir(), "sdk_device.json"))
 	if derr != nil {
@@ -228,16 +229,16 @@ func launchAccount(acc Account) (msg string, err error) {
 		chName = opChannel(acc)
 	}
 
-	// 若上一局刚退出且 routeJanitor 尚未扫到，先主动回收并短暂避让游戏单实例锁释放窗口（不占 hostMu）
+	// 主动回收已退出路由并确保场上所有运行中窗口的默认标题均已改名（不占 hostMu）
 	reapDeadClients()
-	waitSingleRelaunchCooldown()
+	ensureExistingSkyTitlesSafe()
 
 	// 网络预检与取票全部完成后再加 hostMu，避免阻塞 routeJanitor 与并发操作
 	hostMu.Lock()
 	defer hostMu.Unlock()
 
-	if n := liveClients(); n > 0 {
-		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次，请先点「停止运行」", n)
+	if accountRunning(accountKey(acc)) {
+		return "", fmt.Errorf("账号 %s 已经在运行了，不能重复启动", displayName(acc))
 	}
 
 	// 已经有一个有效宿主窗口在跑时，不要关闭发烧平台或破坏它的 IPC
@@ -265,6 +266,9 @@ func launchAccount(acc Account) (msg string, err error) {
 	}
 	// 票据发出去 = 这个号真的登了一次，记下时间（详情页要显示"最后登录"）
 	markAccountLaunched(accountKey(acc), "")
+	if liveClients() >= 2 {
+		ArmMouseArbiter()
+	}
 	if ticketErr != nil {
 		return "已启动光遇，但票据获取失败，可能需要手动登录", nil
 	}
@@ -346,18 +350,14 @@ func refreshNetEaseTicketTime(a Account) {
 	}
 }
 
-// ── 多开 ──────────────────────────────────────────────────────────
+// ── 多开与运行中追加 ────────────────────────────────────────────────
 //
-// 光遇本身有单实例限制，但那是"启动时检查再创建互斥对象"的写法，
-// 两个进程几乎同时启动时都能通过检查（实测：同时 Start 两次，两个都活着）。
-//
-// 所以多开的关键不是绕过游戏，而是：
-//   1. 把 N 个 sky.exe 在极短时间内依次拉起
-//   2. 每个客户端都会向平台窗口发 op13 取票，请求里带自己的 ProcessID
-//   3. 我们按 ProcessID 把"这个客户端该用哪个账号的票"发回去
-//
-// 这也是为什么必须用 pid 路由：默认为第一个客户端发第一张票，
-// 第二个客户端就会拿到别人的票，直接登录失败。
+// 实测确认光遇 PC 的单实例检测是 FindWindowW("TgcMainWindow", "光·遇")。
+// 通过实时标题守卫（internal/win/titleguard.go）在每个窗口创建瞬间改掉默认标题，
+// 既无需 0ms 硬拼竞态，也解除「已有客户端在跑时禁止再启动」的旧限制：
+//   1. 为每个新客户端建独立硬链接镜像并按顺序温和错峰拉起（默认 800ms），摊平资源峰值
+//   2. 每个客户端向平台窗口发 op13 取票，携带各自的 ProcessID
+//   3. 按 ProcessID 精确路由，把对应账号的票回给对应客户端
 
 // multiSlot 一个待启动的客户端：账号 + 预先取好的票据
 type multiSlot struct {
@@ -412,41 +412,51 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 	}
 	defer releaseLaunch()
 
-	if n := liveClients(); n > 0 {
-		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次：请先全部停止，再用多开一起启动", n)
-	}
+	reapDeadClients()
 	all, aerr := loadAccounts()
 	if aerr != nil || len(all) == 0 {
 		return "", fmt.Errorf("还没有已保存的账号")
 	}
 	if len(ids) == 0 {
 		for i := range all {
+			if accountRunning(accountKey(all[i])) {
+				continue
+			}
 			ids = append(ids, accountKey(all[i]))
 			if len(ids) >= 2 {
 				break
 			}
 		}
 	}
-	if len(ids) < 2 {
+	if len(ids) < 1 {
+		return "", fmt.Errorf("没有可启动的空闲账号")
+	}
+	if len(ids) < 2 && liveClients() == 0 {
 		return "", fmt.Errorf("至少选两个账号才能多开")
 	}
 
 	var picked []Account
+	var skippedRunning []string
 	for _, id := range ids {
 		for i := range all {
 			if accountKey(all[i]) == id {
-				picked = append(picked, all[i])
+				if accountRunning(id) {
+					skippedRunning = append(skippedRunning, displayName(all[i]))
+				} else {
+					picked = append(picked, all[i])
+				}
 				break
 			}
 		}
 	}
 	if len(picked) < 1 {
+		if len(skippedRunning) > 0 {
+			return "", fmt.Errorf("所选账号都已经在运行中（%s）", strings.Join(skippedRunning, "、"))
+		}
 		return "", fmt.Errorf("没有选中可用账号")
 	}
-	for _, a := range picked {
-		if accountRunning(accountKey(a)) {
-			return "", fmt.Errorf("账号 %s 已经在运行了，请先停止它再开多开", displayName(a))
-		}
+	if len(skippedRunning) > 0 {
+		logf("多开：跳过已在运行中的账号：%s", strings.Join(skippedRunning, "、"))
 	}
 
 	exe := resolveSkyPath()
@@ -496,8 +506,22 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 	hostMu.Lock()
 	defer hostMu.Unlock()
 
-	if n := liveClients(); n > 0 {
-		return "", fmt.Errorf("已经有 %d 个客户端在运行。游戏只能同时启动一次：请先全部停止，再用多开一起启动", n)
+	// 预检期间若其中某个账号已被单独启动，跳过它避免重复拉起
+	if len(picked) > 0 {
+		var filteredAcc []Account
+		var filteredTk, filteredCh []string
+		for i, a := range picked {
+			if accountRunning(accountKey(a)) {
+				continue
+			}
+			filteredAcc = append(filteredAcc, a)
+			filteredTk = append(filteredTk, tickets[i])
+			filteredCh = append(filteredCh, channels[i])
+		}
+		picked, tickets, channels = filteredAcc, filteredTk, filteredCh
+		if len(picked) == 0 {
+			return "", fmt.Errorf("所选账号都已经在运行中")
+		}
 	}
 
 	// 发烧平台会抢 IPC 窗口；只在还没有有效宿主窗口时去关（否则会误杀自己的窗口）
@@ -512,11 +536,11 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 		return "", err
 	}
 
-	// 先把所有安装目录准备好（每个客户端各一套独立镜像，第一个也用镜像：
-	// 这样启动前预写的窗口模式 / 画质 / 帧率才能覆盖到所有客户端），
-	// 再几乎同时把游戏拉起来：建目录要几十毫秒，夹在启动之间会让
-	// 第一个客户端的窗口先弹出来，后面的就被单实例检测拦下。
-	// 本次显示方式用于镜像与运行路由，不改账号文件；单成员也使用同一路径。
+	// 保护整批建镜像与错峰拉起过程不被 watchMirrors 误清理。
+	preparingMirrors.Add(1)
+	defer preparingMirrors.Add(-1)
+
+	// 先把所有安装目录准备好（每个客户端各一套独立镜像，以便预写各自窗口模式 / 画质 / 帧率与独立浏览器壳）。
 	for i := range picked {
 		picked[i].DisplayMode = "windowed"
 		if nextFullscreen.Load() {
@@ -536,40 +560,25 @@ func launchManyWithSkip(ids []string, ovMode string, ovFps int, skipFailed bool)
 	}
 	inMultiBatch.Store(false)
 
-	type launchResult struct {
-		name string
-		err  error
+	// 启动期按需标题守卫 + 平滑错峰顺序拉起，避免 CPU / 硬盘 / Vulkan 瞬时洪峰。
+	orderBase := allocLaunchOrders(len(picked))
+	stagger := launchStaggerFn()
+	if len(picked) > 1 {
+		logf("多开：按 %v 错峰顺序拉起 %d 个客户端", stagger, len(picked))
 	}
-	// 启动期绑 P 核：先把本批数量登记给 launchAt（它据此决定独占物理核还是绑全部 P 核），
-	// 并记一行日志方便现场确认。见 .ai/19。
-	logAffinityPlan(len(picked), true)
-
-	// 直接 0ms 并行同时拉起，不再使用挂起冻结或人工错峰。
-	out := make(chan launchResult, len(picked))
-	var wg sync.WaitGroup
-	for i, acc := range picked {
-		wg.Add(1)
-		go func(acc Account, path, tk, ch string, order int64) {
-			defer wg.Done()
-			// order 用勾选顺序（picked 的顺序），不用进程启动完成的先后：
-			// 并发拉起时谁先注册是不确定的，同样的账号组合每次排出来都不一样
-			_, err := launchAt(acc, dev, tk, ch, path, ovMode, ovFps, order, true)
-			if err == nil {
-				markAccountLaunched(accountKey(acc), "")
-			}
-			out <- launchResult{name: displayName(acc), err: err}
-		}(acc, installs[i], tickets[i], channels[i], int64(i))
-	}
-	wg.Wait()
-	close(out)
 
 	names := make([]string, 0, len(picked))
-	for r := range out {
-		if r.err != nil {
-			logf("多开：启动 %s 失败: %v", r.name, r.err)
+	for i, acc := range picked {
+		if i > 0 && stagger > 0 {
+			time.Sleep(stagger)
+		}
+		_, err := launchAt(acc, dev, tickets[i], channels[i], installs[i], ovMode, ovFps, orderBase+int64(i), true)
+		if err != nil {
+			logf("多开：启动 %s 失败: %v", displayName(acc), err)
 			continue
 		}
-		names = append(names, r.name)
+		markAccountLaunched(accountKey(acc), "")
+		names = append(names, displayName(acc))
 	}
 	if len(names) < 1 {
 		return "", fmt.Errorf("没有账号启动成功（启动失败）")

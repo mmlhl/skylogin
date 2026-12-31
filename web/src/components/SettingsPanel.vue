@@ -14,7 +14,7 @@
  *   /api/settings/pick-path        选游戏 exe（Go 弹系统文件框）
  *   /api/settings/pick-folder      选多开镜像目录 / 截图与录屏保存目录
  *   /api/settings/open-screenshot-dir 打开截图与录屏保存目录
- *   /api/settings { closeLauncher / mirrorDir / autoSaveScreenshots / screenshotDir / pinPCores }
+ *   /api/settings { closeLauncher / mirrorDir / autoSaveScreenshots / screenshotDir }
  *   /api/open-logs、/api/cleanup
  */
 import { computed, onMounted, ref, watch } from "vue";
@@ -272,13 +272,6 @@ async function resetScreenshotDir() {
 async function toggleLauncher(v: boolean) {
   const r = await api.saveSettings({ closeLauncher: v });
   if (r.ok === false) message.error(r.message || "保存失败");
-}
-
-// 启动期绑 P 核：下一批客户端生效（混合架构上防止启动阶段被 E 核拖到超时）
-async function togglePinPCores(v: boolean) {
-  const r = await api.saveSettings({ pinPCores: v });
-  if (r.ok === false) message.error(r.message || "保存失败");
-  else message.success(v ? "已开启启动期绑 P 核（下一批生效）" : "已关闭绑核，按系统默认调度");
 }
 
 /* ---- 更新与关于 ---- */
@@ -861,29 +854,6 @@ async function doImport() {
                     >
                       <span>恢复默认</span>
                     </button>
-                  </div>
-                </div>
-
-                <div class="srow">
-                  <div class="srow-meta">
-                    <div class="srow-title">
-                      <span>启动期绑 P 核</span>
-                      <span
-                        class="tip-dot"
-                        title="混合架构 CPU（12 代以后的 Intel）里，E 核单线程吞吐只有 P 核的四成。游戏启动阶段（登记 + 一次约 1.1GB 的加载）有内部时限，被排到 E 核上的实例会拖到超时后自己退出——现场表现就是「多开掉几个」。开启后：启动瞬间把每个客户端绑到 P 核（实例多时每实例独占一个线程），30 秒后自动解绑，进游戏后照常用满所有核。关闭则完全按系统默认调度（排查问题时可关掉做对照）。"
-                      >
-                        ?
-                      </span>
-                    </div>
-                    <div class="srow-desc">混合架构防掉号，启动 30 秒后自动解绑</div>
-                  </div>
-                  <div class="srow-ctrl">
-                    <input
-                      type="checkbox"
-                      class="switch"
-                      :checked="s.pinPCores"
-                      @change="togglePinPCores(($event.target as HTMLInputElement).checked)"
-                    />
                   </div>
                 </div>
               </div>

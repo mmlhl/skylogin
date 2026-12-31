@@ -179,7 +179,7 @@ func normalizeGroup(g LaunchGroup) LaunchGroup {
 	if !validDisplays[g.DefDisp] {
 		g.DefDisp = ""
 	}
-	// 游戏的全局单实例要求多开同时拉起；旧界面的间隔从未生效，新保存统一清除。
+	// 旧版组级间隔字段统一清空，由全局平滑错峰与标题守卫自动协调。
 	g.GapSec = 0
 	if g.ScreenW <= 0 || g.ScreenH <= 0 {
 		g.ScreenW, g.ScreenH = 0, 0

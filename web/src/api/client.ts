@@ -722,8 +722,6 @@ export const api = {
     smallWindowMinH?: number;
     /** 容器边框：登录器提供标题栏，拖动/缩放不触发引擎限制 */
     containerFrame?: boolean;
-    /** 启动期绑 P 核（混合架构防掉号），默认开 */
-    pinPCores?: boolean;
     /** 自动保存游戏截图与录屏 */
     autoSaveScreenshots?: boolean;
     /** 截图与录屏保存根目录（传空串恢复默认） */

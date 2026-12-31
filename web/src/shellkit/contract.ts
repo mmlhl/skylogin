@@ -363,7 +363,7 @@ export interface CapturedRect {
   readonly launchingId?: string;
 
   select(id: string): void;
-  /** 启动一个账号（缺省 = 当前账号）。游戏单实例时会被拒绝并 toast。 */
+  /** 启动一个账号（缺省 = 当前账号）。支持运行中直接追加启动其他账号（仅拦截同一账号重复启动）。 */
   launch(id?: string): void;
   stop(id: string): void;
   refreshCred(id: string): void;
@@ -418,7 +418,7 @@ export interface CapturedRect {
   bulkRemove(): void;
 
   /**
-   * 多开：绕过单实例限制，一次启动多个。
+   * 多开：平滑错峰启动多个账号（支持在已有客户端运行时直接追加）。
    * layout 为排列方案（缺省自动推荐）；size 为自定义窗口尺寸（缺省铺满格子）；
    * display："tile" 窗口平铺（默认）/ "cascade[:方案]" 堆叠 / "fullscreen" 全屏；
    * ovMode/ovFps 为本次多开的画质/帧率覆盖（空/0 = 按各账号自己的配置）；

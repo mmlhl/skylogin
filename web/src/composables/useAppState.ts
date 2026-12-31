@@ -25,7 +25,6 @@ function emptyState(): AppState {
       deviceIdSource: "",
       deviceInfo: { fingerprint: "", uniqueId: "", hasKey: false, mode: "" },
       closeLauncher: true,
-      pinPCores: true,
       multiQualityMode: "",
       multiQualityFps: 0,
   mouseArbiter: false,

@@ -324,8 +324,8 @@ func RunUI(title string) error {
 			return exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
 		},
 		Settings: settingsView,
-		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, pinPCores *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
-			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs, smallWindow, smallMinW, smallMinH, containerFrame, pinPCores, autoSaveScreenshots, screenshotDir)
+		SaveSettings: func(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, multiQuality *string, multiFps *int, mouseArbiter *bool, arbiterMin *int, autoEnterPlay *bool, multiAutoEnter *bool, autoEnterSlotMs *int, smallWindow *bool, smallMinW, smallMinH *int, containerFrame *bool, autoSaveScreenshots *bool, screenshotDir *string) error {
+			return applySettings(skyExe, deviceID, mirrorDir, closeLauncher, multiQuality, multiFps, mouseArbiter, arbiterMin, autoEnterPlay, multiAutoEnter, autoEnterSlotMs, smallWindow, smallMinW, smallMinH, containerFrame, autoSaveScreenshots, screenshotDir)
 		},
 		MpayChannelStart: StartChannelScanLogin,
 		ChannelScanInfo:  ChannelScanInfo,
@@ -648,6 +648,8 @@ func toStr(v any) string {
 // 退出路径有三条（关窗口、托盘退出、正常返回），都走这里，
 // 保证即使目录删不掉，也不会在磁盘上留下一个被换过的浏览器。
 func cleanupOnExit() {
+	// 停掉全局游戏主窗标题守卫（释放 WinEventHook 与后台线程）。
+	win.StopTitleGuard()
 	// 删掉 ctl.json：RunUI 的 defer 在 os.Exit(0) 之前不会执行，两条退出路径
 	// （窗口关闭 / 托盘退出）都走这里，删干净了 --ctl 才不会打到不存在的端口上。
 	removeCtlFile()
