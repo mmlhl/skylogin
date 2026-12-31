@@ -97,3 +97,14 @@ func TestLoginConfirmRejected(t *testing.T) {
 		t.Fatalf("错误信息应指明 confirm: %v", err)
 	}
 }
+
+func TestClassifyAuthCodes(t *testing.T) {
+	for _, code := range []int{1306, 1311} {
+		if !IsAuth(&TicketError{Code: code, Reason: "失效"}) {
+			t.Fatalf("错误码 %d 应归类为 KindAuth", code)
+		}
+	}
+	if IsAuth(&TicketError{Code: 6008, Reason: "未命中记住槽"}) {
+		t.Fatal("6008 不应归类为 KindAuth")
+	}
+}

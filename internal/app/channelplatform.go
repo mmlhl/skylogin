@@ -193,12 +193,12 @@ func mintTicketByPlatform(acc Account, dev *device.ClientProfile) (string, strin
 	c := mpay.New()
 	c.AppChannel = "netease"
 
-	// ④ 建码用 a50 平台设备（托管码链路），换票也用它；与 token 设备无关。
-	platformDev := acc.DeviceID
-	if d, derr := ensureA50DeviceID(); derr == nil {
-		platformDev = d
-	} else {
-		logf("%s：a50 设备登记失败，沿用账号设备号: %v", displayName(acc), derr)
+	// ④ 建码用 a50 平台设备（托管码链路），换票也用它；**严禁与 confirm 的 acc.DeviceID 相同**。
+	//    2026-12-31 实测：若 platformDev == acc.DeviceID（同设备建码并自确认），
+	//    confirm_login 后服务端会立即将该 token 置为 1311（临时失效约 2~3 分钟），导致游戏拒票。
+	platformDev, derr := ensureHostedMintDeviceID(acc.DeviceID)
+	if derr != nil {
+		return "", "", fmt.Errorf("准备托管签票设备失败: %w", derr)
 	}
 
 	uuid, _, err := c.CreateLoginHostedFull(platformDev, profile.HostedGameID,

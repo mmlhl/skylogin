@@ -130,6 +130,56 @@ func ensureA50DeviceID() (string, error) {
 	return id, nil
 }
 
+// ensureHostedMintDeviceID 返回用于托管码渠道签发（create_login / ExchangeTicket）的
+// a50 设备号，并保证它**绝不等于** excludeDev（即 confirm_login 用的账号设备号）。
+//
+// 2026-12-31 实测：MPay 服务端对「同设备自扫」（create_login.device_id == confirm_login.device_id）
+// 会在 confirm_login 后立即把该 token 标为 1311（用户登录已失效，约 2~3 分钟后恢复），
+// 导致游戏收到票后 1 秒内拒票重索，且重试时误报凭证过期。
+// 历史短信登录账号曾误用 A50DeviceID 落盘为 acc.DeviceID，遇到这种冲突时登记并持久化
+// 一台独立的备用 a50 设备（A50AltDeviceID），只注册一次、长期复用，不刷爆账号登录设备列表。
+func ensureHostedMintDeviceID(excludeDev string) (string, error) {
+	primary, err := ensureA50DeviceID()
+	if err != nil {
+		return "", err
+	}
+	if excludeDev == "" || primary != excludeDev {
+		return primary, nil
+	}
+
+	if c := loadConfig(); c.A50AltDeviceID != "" && c.A50AltDeviceID != excludeDev {
+		return c.A50AltDeviceID, nil
+	}
+	deviceMu.Lock()
+	defer deviceMu.Unlock()
+	c := loadConfig()
+	if c.A50AltDeviceID != "" && c.A50AltDeviceID != excludeDev {
+		return c.A50AltDeviceID, nil
+	}
+
+	logf("当前账号设备号与默认 a50 设备冲突（%s），正在登记独立备用 a50 签票设备…", excludeDev)
+	id, key, err := mpay.New().RegisterDevice(a50Long, a50Short, mpay.DeviceInfo{
+		Name:       hostName(),
+		Mac:        primaryMac(),
+		Resolution: win.ScreenResolution(),
+		UniqueID:   randomHex(16),
+		ProcessID:  os.Getpid(),
+	})
+	if err != nil {
+		return "", err
+	}
+	if id == "" || id == excludeDev {
+		return "", fmt.Errorf("未能取得与账号设备不同的 a50 签票设备")
+	}
+	c.A50AltDeviceID = id
+	c.A50AltDeviceKey = key
+	if err := saveConfig(c); err != nil {
+		logf("保存备用 a50 签票设备失败: %v", err)
+	}
+	logf("已登记备用 a50 签票设备: %s", id)
+	return id, nil
+}
+
 // registerFreshA50Device 登记一台**新的** a50 设备（不写回 config）。
 //
 // 诊断用：验证"服务端的记住状态是按设备存的"——每个账号用自己的设备，

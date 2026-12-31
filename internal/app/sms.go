@@ -27,17 +27,29 @@ import (
 	"skylogin/internal/profile"
 )
 
+// smsDeviceID 返回与当前短信登录上下文匹配的设备号：
+//   - 默认游戏上下文（ma75）：用 ma75 设备号（ensureDeviceID），与 SendSMS / FinishSMS
+//     上下文一致，且天然区别于托管签票用的 a50 设备号，避免后续渠道签发触发同设备自扫 1311；
+//   - 仅调试切到 a50 上下文时（SKYLOGIN_SMS_GAME=a50）：用 a50 设备号。
+func smsDeviceID(c *mpay.Client) (string, error) {
+	if c != nil && c.SMSGameID != "" {
+		return ensureDeviceID()
+	}
+	return ensureA50DeviceID()
+}
+
 // SendSMS 发验证码。
 func SendSMS(mobile string) error {
 	mobile = strings.TrimSpace(mobile)
 	if len(mobile) != 11 {
 		return fmt.Errorf("手机号要 11 位")
 	}
-	dev, derr := ensureDeviceID()
+	c := smsClient()
+	dev, derr := smsDeviceID(c)
 	if derr != nil {
 		return derr
 	}
-	if _, err := smsClient().SendSMS(mobile, dev); err != nil {
+	if _, err := c.SendSMS(mobile, dev); err != nil {
 		return fmt.Errorf("发送验证码失败: %w", err)
 	}
 	logf("已向 %s 发送登录验证码", maskMobile(mobile))
@@ -70,16 +82,16 @@ func CompleteSMSLogin(mobile, code, targetUserID string) error {
 		return fmt.Errorf("验证码是 6 位数字")
 	}
 
-	dev, derr := ensureA50DeviceID()
+	c := smsClient()
+	dev, derr := smsDeviceID(c)
 	if derr != nil {
 		return derr
 	}
-	ticket, _, err := smsClient().VerifySMS(mobile, code, dev)
+	ticket, _, err := c.VerifySMS(mobile, code, dev)
 	if err != nil {
 		return fmt.Errorf("验证码校验失败: %w", err)
 	}
 	logf("验证码校验通过，拿到票据（%s）", maskTicket(ticket))
-	c := smsClient()
 	// 票据换登录态：优先 mobile/finish（账号级 token，长期有效），
 	// 失败退回 login/ticket（会话级，老行为兜底）。见 exchangeSMSLoginTicket。
 	out, err := exchangeSMSLoginTicket(c, ticket, dev)

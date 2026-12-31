@@ -27,12 +27,14 @@ func TestCredErrFromNetworkIsUnverified(t *testing.T) {
 }
 
 func TestCredErrFromAuthIsExpired(t *testing.T) {
-	err := credErrFrom(&mpay.TicketError{Code: 1306})
-	if !credExpired(err) {
-		t.Fatal("1306 应判为凭证已失效")
-	}
-	if credUnverified(err) {
-		t.Fatal("1306 不该同时是暂时无法确认")
+	for _, code := range []int{1306, 1311} {
+		err := credErrFrom(&mpay.TicketError{Code: code})
+		if !credExpired(err) {
+			t.Fatalf("%d 应判为凭证已失效", code)
+		}
+		if credUnverified(err) {
+			t.Fatalf("%d 不该同时是暂时无法确认", code)
+		}
 	}
 }
 

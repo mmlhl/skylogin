@@ -48,6 +48,7 @@ func (k Kind) String() string {
 // 只放经过实测确认的码：
 //
 //	1306 用户登录失效 —— 拿不匹配的上下文签票、token 过期都会回它
+//	1311 用户登录已失效 —— 同上下文同设备下会话失效（如旧版同设备自扫或会话被踢）
 //
 // 特别注意**不要**把 6008 放进来。6008 出现在加载湾的
 // third_party_account/ticket（"当前槽没有记住这个账号"），是"记住槽没命中"
@@ -55,6 +56,7 @@ func (k Kind) String() string {
 // 会把所有这类账号一次性误标成过期。
 var authCodes = map[int]bool{
 	1306: true,
+	1311: true,
 }
 
 // Classify 判断一个错误属于哪一类。

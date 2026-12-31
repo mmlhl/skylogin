@@ -141,6 +141,12 @@ type Config struct {
 	A50DeviceID  string `json:"a50_device_id,omitempty"`
 	A50DeviceKey string `json:"a50_device_key,omitempty"`
 
+	// 备用 a50 签票设备号：供历史短信账号等 acc.DeviceID 恰好等于 A50DeviceID
+	// 的账号在渠道签发（create_login/confirm_login）时避开同设备自扫。
+	// 同设备 confirm_login 会立刻触发 MPay 1311（临时失效约 2~3 分钟）并导致游戏拒票。
+	A50AltDeviceID  string `json:"a50_alt_device_id,omitempty"`
+	A50AltDeviceKey string `json:"a50_alt_device_key,omitempty"`
+
 	// AgreementAcceptedVersion 用户已同意的协议版本号；< CurrentAgreementVersion 时首次启动弹窗确认。
 	AgreementAcceptedVersion int `json:"agreement_accepted_version,omitempty"`
 }
