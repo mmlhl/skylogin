@@ -135,6 +135,9 @@ func ProbeUILess(o UILessOptions) Result {
 	// list 模式下账号列表走的是"指针参数"，认不出内容时得看原始字节
 	dumpArgs = o.Action == ActionList
 	buildCallbacksLogged()
+	// 事件槽（25）默认只记日志；换成会解析 login_finish 等事件的回调
+	// （见 uiless_event.go），UILess 登录失败时才能立刻拿到真实原因。
+	installUILessEventHook()
 
 	game, _ := syscall.BytePtrFromString(o.GameID)
 	channel := o.Ch
@@ -189,6 +192,9 @@ func ProbeUILess(o UILessOptions) Result {
 			logf("没有 SetDeviceInfo: %v", err)
 		}
 	}
+
+	// 本次调用的回调状态归零（同一子进程里只跑一个动作，但别依赖这个）
+	resetUILessEventState()
 
 	// 按选择的动作调用对应接口
 	switch o.Action {
@@ -268,6 +274,9 @@ func ProbeUILess(o UILessOptions) Result {
 			u, _ := syscall.BytePtrFromString(o.UID)
 			p, _ := syscall.BytePtrFromString(passText)
 			e, _ := syscall.BytePtrFromString("")
+			mu.Lock()
+			ursLoginUID = o.UID
+			mu.Unlock()
 			logf("调用 UILessUrsLogin(user=%d字符, pass=%d字符, \"\", true)", len(o.UID), len(passText))
 			proc.Call(inst,
 				uintptr(unsafe.Pointer(u)),
@@ -302,7 +311,7 @@ func ProbeUILess(o UILessOptions) Result {
 	if proc, err := dll.FindProc("?GetUserTicket@CMpay_Interface@Mpay@@QEAAXXZ"); err == nil {
 		proc.Call(inst)
 		if res, ok := waitResult(10); ok {
-			return res
+			return fixTicketlessResult(res)
 		}
 	}
 
