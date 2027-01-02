@@ -229,6 +229,7 @@ function close() {
   <ScanDialogShell
     :show="show"
     :width="444"
+    :qr-size="152"
     title="网易账号 · 扫码登录"
     :qr="scan.qr"
     :step="step"
@@ -270,6 +271,7 @@ function close() {
       <div v-if="hostMode === 'host' && hasHosts" class="host-pick">
         <span class="pick-label">选择宿主</span>
         <n-select
+          class="pick-select"
           :value="selectedHostId"
           size="small"
           :disabled="choiceLocked"
@@ -285,9 +287,9 @@ function close() {
       <div class="host-guide">
         <div class="guide-title">什么是寄宿？</div>
         <ul class="guide-list">
-          <li><b>作用</b>：扫码拿到的是临时凭证，放久了会过期；寄宿后可借用「账号密码登录」网易号的记住槽，过期自动免扫续期，进游戏免选区。</li>
-          <li><b>规则</b>：1 个账密宿主只能带 1 个扫码号（一对一）；选已占槽会替换原号，选「不寄宿」不影响任何已有账号。</li>
-          <li><b>安全</b>：只借用记住槽位，不互通角色数据，也不影响宿主账号正常游玩。</li>
+          <li><b>作用</b>：扫码为临时凭证，放久易过期；寄宿借账密号记住槽，过期免扫续期、进游戏免选区。</li>
+          <li><b>规则</b>：1 个账密宿主带 1 个扫码号（一对一）；选已占槽会替换原号，选「不寄宿」不影响已有账号。</li>
+          <li><b>安全</b>：仅借用记住槽位，不互通游戏数据，不影响宿主正常游玩。</li>
         </ul>
       </div>
     </div>
@@ -298,8 +300,10 @@ function close() {
 .host-box {
   display: flex;
   flex-direction: column;
-  gap: 12px;
-  padding-top: 16px;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
+  padding-top: 12px;
   border-top: 1px solid var(--line, rgba(255, 255, 255, 0.08));
 }
 
@@ -307,7 +311,10 @@ function close() {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 8px;
+  width: 100%;
+  min-width: 0;
 }
 
 .host-title {
@@ -318,6 +325,7 @@ function close() {
 
 .seg {
   display: inline-flex;
+  max-width: 100%;
   padding: 2px;
   border-radius: var(--r-sm, 6px);
   border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
@@ -333,6 +341,7 @@ function close() {
   color: var(--dim, #a5a29c);
   font-family: inherit;
   font-size: 12px;
+  white-space: nowrap;
   cursor: pointer;
   transition: background-color 0.15s ease-out, color 0.15s ease-out, opacity 0.15s ease-out;
 }
@@ -356,19 +365,28 @@ function close() {
   display: flex;
   align-items: center;
   gap: 8px;
+  width: 100%;
+  min-width: 0;
 }
 
 .pick-label {
+  flex-shrink: 0;
   font-size: 12px;
   color: var(--dim, #a5a29c);
   white-space: nowrap;
 }
 
+.pick-select {
+  flex: 1;
+  min-width: 0;
+}
+
 .host-summary {
   margin: 0;
   font-size: 12px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--dim, #a5a29c);
+  overflow-wrap: anywhere;
 }
 
 .host-summary.warn {
@@ -376,14 +394,16 @@ function close() {
 }
 
 .host-guide {
-  padding: 10px 12px;
+  width: 100%;
+  min-width: 0;
+  padding: 8px 10px;
   border-radius: var(--r-sm, 6px);
   border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
   background: rgba(255, 255, 255, 0.02);
 }
 
 .guide-title {
-  margin-bottom: 6px;
+  margin-bottom: 4px;
   font-size: 12px;
   font-weight: 600;
   color: var(--text, #f4f2ef);
@@ -394,10 +414,11 @@ function close() {
   padding-left: 16px;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
   font-size: 11.5px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--dim, #a5a29c);
+  overflow-wrap: anywhere;
 }
 
 .guide-list b {

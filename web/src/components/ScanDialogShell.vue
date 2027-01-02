@@ -38,6 +38,8 @@ const props = defineProps<{
   expireAt?: number;
   /** 弹窗宽度（px，默认 400） */
   width?: number;
+  /** 二维码框尺寸（px，默认 208；底部带扩展配置区时可略缩紧凑） */
+  qrSize?: number;
 }>();
 
 const emit = defineEmits<{
@@ -97,15 +99,25 @@ onBeforeUnmount(() => {
     :show="show"
     preset="card"
     :title="title"
-    :style="{ width: `${width || 400}px` }"
+    :style="{
+      width: `${width || 400}px`,
+      maxWidth: 'calc(100vw - 32px)',
+      maxHeight: 'calc(100vh - 32px)',
+    }"
+    :content-style="{
+      overflowY: 'auto',
+      overflowX: 'hidden',
+      maxHeight: 'calc(100vh - 96px)',
+    }"
     :bordered="false"
     :close-on-esc="false"
     display-directive="if"
     @update:show="(v: boolean) => emit('update:show', v)"
   >
-    <div class="body">
+    <div class="body" :class="{ compact: Boolean($slots.default) }">
       <div
         class="qr"
+        :style="qrSize ? { width: `${qrSize}px`, height: `${qrSize}px` } : undefined"
         :class="{
           empty: !qr && !done && !scanned,
           finished: done,
@@ -173,6 +185,11 @@ onBeforeUnmount(() => {
   flex-direction: column;
   align-items: center;
   gap: 20px;
+  min-width: 0;
+}
+
+.body.compact {
+  gap: 12px;
 }
 
 /* 二维码区：出码时白底留静区；空态用极淡虚线框，避免一块死白 */
@@ -298,6 +315,7 @@ onBeforeUnmount(() => {
 
 .extra {
   width: 100%;
+  min-width: 0;
 }
 </style>
 

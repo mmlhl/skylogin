@@ -368,6 +368,26 @@ function fakeState(): AppState {
       mpayDebug: { dll: "game", game: "a50", skipLogout: false, dataPath: "" },
     },
     authHint: {},
+    loginChannels: {
+      entries: [
+        {
+          id: "netease",
+          action: "netease",
+          category: "official",
+          label: "网易账号",
+          hint: "扫码 / 账号密码 / 手机验证码",
+          summary: "官服支持自选安卓/iOS区并可创建独立副本。",
+          badges: ["官服", "支持选区"],
+          initial: "网",
+          group: true,
+          methods: [
+            { kind: "scan", label: "扫码登录", hint: "用光遇手游扫码登录" },
+            { kind: "password", label: "账号密码登录", hint: "长期有效" },
+            { kind: "sms", label: "手机号登录", hint: "短信验证码" },
+          ],
+        },
+      ],
+    },
     launchAlert: null,
     gameUpdate: {
       checked: false,
@@ -506,6 +526,56 @@ export function installMock() {
       return json({ ok: true });
     }
     const pathname = new URL(url, window.location.href).pathname;
+    // 预览扫码登录弹窗与寄宿槽选择器
+    if (pathname === "/api/hosts") {
+      return json({
+        ok: true,
+        pool: {
+          canHost: 2,
+          freeSlots: 1,
+          hosts: [
+            {
+              accountId: "mock-1",
+              name: "abc***@163.com",
+              canHost: true,
+              available: true,
+              checked: true,
+            },
+            {
+              accountId: "mock-2",
+              name: "示例长邮箱宿主账号@example.com",
+              canHost: true,
+              available: false,
+              hostedId: "mock-3",
+              hostedName: "云端小号",
+              checked: true,
+            },
+          ],
+        },
+      });
+    }
+    if (pathname === "/api/scan/start") {
+      mockState.scan = {
+        status: "waiting",
+        message: "用光遇手游或网易大神扫一扫",
+        qr:
+          "data:image/svg+xml;utf8," +
+          encodeURIComponent(
+            '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 120 120"><rect width="120" height="120" fill="#fff"/><rect x="12" y="12" width="32" height="32" fill="#111"/><rect x="76" y="12" width="32" height="32" fill="#111"/><rect x="12" y="76" width="32" height="32" fill="#111"/><rect x="52" y="52" width="16" height="16" fill="#111"/><rect x="76" y="76" width="16" height="16" fill="#111"/></svg>',
+          ),
+        channel: "",
+        uuid: "mock-qr-1",
+        expireAt: Date.now() + 180_000,
+      };
+      return json({ ok: true, scan: mockState.scan });
+    }
+    if (pathname === "/api/scan/host") {
+      return json({ ok: true });
+    }
+    if (pathname === "/api/scan/stop") {
+      mockState.scan.status = "idle";
+      return json({ ok: true });
+    }
     if (pathname === "/api/settings") {
       const body = typeof init?.body === "string" ? JSON.parse(init.body) : {};
       if (typeof body.autoSaveScreenshots === "boolean") {
