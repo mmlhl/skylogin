@@ -171,3 +171,54 @@ func TestExecuteGroupBatchStaggeredOrder(t *testing.T) {
 		t.Fatalf("3 个实例 × 20ms 错峰至少应耗时 ~40ms，实际=%v", elapsed)
 	}
 }
+
+func TestPlanGroupLaunchAutoEnterOverridesGlobalMultiOff(t *testing.T) {
+	a1 := Account{Channel: "netease", PlayerID: "p1", UserID: "u1", NickName: "默认勾选号"}
+	a2 := Account{Channel: "netease", PlayerID: "p2", UserID: "u2", NickName: "手动取消号"}
+	a3 := Account{Channel: "netease", PlayerID: "p3", UserID: "u3", NickName: "显式开启号"}
+	byKey := map[string]Account{
+		accountKey(a1): a1,
+		accountKey(a2): a2,
+		accountKey(a3): a3,
+	}
+	f := false
+	tr := true
+	globalMultiOff := Config{MultiAutoEnter: &f}
+
+	// 启动组总开关开启（AutoEnterOff=false），且全局多开自动进入关闭时：
+	// - 成员 s.AutoEnter == nil（界面默认打勾）应明确开启自动进入；
+	// - 成员 s.AutoEnter == false 仍应关闭；
+	// - 成员 s.AutoEnter == true 应开启。
+	gOn := LaunchGroup{
+		Name:         "测试组",
+		AutoEnterOff: false,
+		Slots: []GroupSlot{
+			{AccountKey: accountKey(a1), AutoEnter: nil},
+			{AccountKey: accountKey(a2), AutoEnter: &f},
+			{AccountKey: accountKey(a3), AutoEnter: &tr},
+		},
+	}
+	planOn := planGroupLaunch(gOn, byKey, 0, 0)
+	if len(planOn.picked) != 3 {
+		t.Fatalf("期望选中 3 个账号，实际 %d", len(planOn.picked))
+	}
+	if !autoEnterDecision(planOn.picked[0], true, globalMultiOff) {
+		t.Fatalf("启动组总开关开启且成员默认勾选(nil)时，不应回退全局 multiAutoEnter=false")
+	}
+	if autoEnterDecision(planOn.picked[1], true, globalMultiOff) {
+		t.Fatalf("启动组内显式关闭(false)的成员不应开启自动进入")
+	}
+	if !autoEnterDecision(planOn.picked[2], true, globalMultiOff) {
+		t.Fatalf("启动组内显式开启(true)的成员应开启自动进入")
+	}
+
+	// 组总开关关闭（AutoEnterOff=true）时，所有成员（含显式 true）一律关闭。
+	gOff := gOn
+	gOff.AutoEnterOff = true
+	planOff := planGroupLaunch(gOff, byKey, 0, 0)
+	for i, acc := range planOff.picked {
+		if autoEnterDecision(acc, true, Config{MultiAutoEnter: &tr}) {
+			t.Fatalf("组总开关关闭时，第 %d 个成员不应开启自动进入", i)
+		}
+	}
+}

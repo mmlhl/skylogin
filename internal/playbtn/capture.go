@@ -26,6 +26,7 @@ var (
 	procGetWindowThreadPID   = user32.NewProc("GetWindowThreadProcessId")
 	procAttachThreadInput    = user32.NewProc("AttachThreadInput")
 	procSetForegroundWindow  = user32.NewProc("SetForegroundWindow")
+	procSetFocus             = user32.NewProc("SetFocus")
 	procBringWindowToTop     = user32.NewProc("BringWindowToTop")
 	procSetWindowPos         = user32.NewProc("SetWindowPos")
 	procSetCursorPos         = user32.NewProc("SetCursorPos")
@@ -188,6 +189,7 @@ func activate(hwnd uintptr) {
 		procSetWindowPos.Call(hwnd, 0, 0, 0, 0, 0, swpNoMove|swpNoSize|swpShowWindow)
 		procBringWindowToTop.Call(hwnd)
 		procSetForegroundWindow.Call(hwnd)
+		procSetFocus.Call(hwnd)
 		time.Sleep(120 * time.Millisecond)
 	})
 }
@@ -238,9 +240,11 @@ func moveCursorOff(hwnd uintptr) {
 }
 
 // click 在窗口内 (x,y) 处点一次左键。
+// 先悬停 40ms 让按钮响应悬停态，落下前再贴回一次坐标，防止刚进大厅的后台游戏瞬间把光标拉偏。
 func click(hwnd uintptr, x, y int) {
 	moveCursor(hwnd, x, y)
 	time.Sleep(40 * time.Millisecond)
+	moveCursor(hwnd, x, y)
 	procMouseEvent.Call(mouseEventLeftDown, 0, 0, 0, 0)
 	time.Sleep(40 * time.Millisecond)
 	procMouseEvent.Call(mouseEventLeftUp, 0, 0, 0, 0)
@@ -296,39 +300,66 @@ func windowFromPoint(x, y int) uintptr {
 	return h
 }
 
-// changed 判断两张画面差异是否足够大（默认 5% 像素有明显变化）。
+// regionChangedRatio 计算两帧在指定子矩形内（像素绝对差 > 25）的变化比例。
+func regionChangedRatio(a, b *image, x0, y0, x1, y1 int) float64 {
+	if a == nil || b == nil || a.w != b.w || a.h != b.h {
+		return 0
+	}
+	x0 = clampInt(x0, 0, a.w)
+	x1 = clampInt(x1, x0, a.w)
+	y0 = clampInt(y0, 0, a.h)
+	y1 = clampInt(y1, y0, a.h)
+	total := (x1 - x0) * (y1 - y0)
+	if total <= 0 {
+		return 0
+	}
+	diff := 0
+	for y := y0; y < y1; y++ {
+		row := y * a.w
+		for x := x0; x < x1; x++ {
+			i := (row + x) * 4
+			d := int(a.pix[i]) - int(b.pix[i])
+			if d < 0 {
+				d = -d
+			}
+			dn := int(a.pix[i+1]) - int(b.pix[i+1])
+			if dn < 0 {
+				dn = -dn
+			}
+			if dn > d {
+				d = dn
+			}
+			dr := int(a.pix[i+2]) - int(b.pix[i+2])
+			if dr < 0 {
+				dr = -dr
+			}
+			if dr > d {
+				d = dr
+			}
+			if d > 25 {
+				diff++
+			}
+		}
+	}
+	return float64(diff) / float64(total)
+}
+
+// leftPanelChangedRatio 计算登录准备界面左侧静态公告栏区域（X: 2%~40%, Y: 0%~90%）的变化比例。
+// 留在准备界面时，右侧 3D 预览云层/日落会动、按钮会亮白框，但左侧纯黑公告栏和顶部图标 0% 变化；
+// 真正点击进入游戏后，公告栏立刻消失，该区域变化率会跃升至 30%~95%。
+func leftPanelChangedRatio(a, b *image) float64 {
+	if a == nil || b == nil {
+		return 0
+	}
+	return regionChangedRatio(a, b, a.w*2/100, 0, a.w*40/100, a.h*90/100)
+}
+
+// changed 判断两张画面差异是否足够大（整屏变化比例 >= changeRatio）。
 func changed(a, b *image) bool {
 	if a == nil || b == nil || a.w != b.w || a.h != b.h {
 		return false
 	}
-	diff, total := 0, a.w*a.h
-	for i := 0; i < len(a.pix); i += 4 {
-		d := int(a.pix[i]) - int(b.pix[i])
-		if d < 0 {
-			d = -d
-		}
-		dn := int(a.pix[i+1]) - int(b.pix[i+1])
-		if dn < 0 {
-			dn = -dn
-		}
-		if dn > d {
-			d = dn
-		}
-		dr := int(a.pix[i+2]) - int(b.pix[i+2])
-		if dr < 0 {
-			dr = -dr
-		}
-		if dr > d {
-			d = dr
-		}
-		if d > 25 {
-			diff++
-			if float64(diff)/float64(total) >= changeRatio {
-				return true
-			}
-		}
-	}
-	return false
+	return regionChangedRatio(a, b, 0, 0, a.w, a.h) >= changeRatio
 }
 
 // windowLabel 取窗口标题，只用于日志。

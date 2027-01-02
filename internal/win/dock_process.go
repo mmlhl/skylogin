@@ -140,6 +140,21 @@ func WebDockProcessPID(dockID string) (int, bool) {
 	return cmd.Process.Pid, true
 }
 
+// IsWebDockProcessPID 判断指定 PID 是否属于当前托管中的任意 WebView2 容器子进程。
+func IsWebDockProcessPID(pid uint32) bool {
+	if pid == 0 {
+		return false
+	}
+	dockProcMu.Lock()
+	defer dockProcMu.Unlock()
+	for _, cmd := range dockProcesses {
+		if cmd != nil && cmd.Process != nil && uint32(cmd.Process.Pid) == pid {
+			return true
+		}
+	}
+	return false
+}
+
 // WebDockWindowRect 容器窗口的实测矩形（物理像素）。
 // pid → 主窗口 → 取窗口矩形；容器没在跑或窗口找不到时 ok=false。
 func WebDockWindowRect(dockID string) (TargetRect, bool) {

@@ -500,12 +500,12 @@ func (rt *dockHostRuntime) runSwapAnimLoop(seq uint64, leadHwnd uintptr) {
 	}
 	rt.mu.Unlock()
 
-	rt.syncAttachedZOrder(leadHwnd, false)
+	rt.syncAttachedZOrder(leadHwnd, dockSyncRepairInPlace)
 	if leadHwnd != 0 && frameAlive(leadHwnd) {
 		fg, _, _ := procGetForegroundW.Call()
 		if fg == 0 || ownSet[fg] {
 			if fg != leadHwnd {
-				procSetForeground.Call(leadHwnd)
+				dockActivateGameWindow(leadHwnd)
 			}
 		}
 	}

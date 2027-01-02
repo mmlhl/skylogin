@@ -27,7 +27,11 @@ const (
 	secondClickGap = 90 * time.Millisecond
 	// clickWait 点完之后等游戏切画面，再做"有没有变化"的判定。
 	clickWait = 500 * time.Millisecond
-	// changeRatio 判定"画面已经变化"的像素比例阈值（约 5%）。
+	// leftPanelChangeRatio 静态左侧公告栏的变化阈值（真正进游戏时公告栏消失，变化率通常 30%~95%）。
+	leftPanelChangeRatio = 0.08
+	// wholeScreenChangeRatio 整屏大幅切换兜底阈值（即使画面偏暗，整屏淡白/切入大厅仍显著高于云层微动）。
+	wholeScreenChangeRatio = 0.28
+	// changeRatio 兼容单开 attempt() 的默认变化阈值。
 	changeRatio = 0.05
 )
 
@@ -176,9 +180,10 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 	}
 	found = true
 
-	// 点击前先把窗口真正送到前台。并排展开互不遮挡时遮挡检查总是通过，
-	// 以前从不激活，后台窗口的第一下点击会被系统拿去激活窗口——
-	// 所以必须先激活（bounceFocus 时走焦点弹跳），再由 guardedClick 做遮挡检查与瞬时穿透。
+	// 点击前先把窗口真正送到前台并解除可能残留的全局 ClipCursor 禁锢。
+	// 并排展开互不遮挡时，后台窗口的第一下点击常只激活窗口或收不到点击——
+	// 必须先激活（bounceFocus 时走焦点弹跳），再由 guardedClick 做遮挡检查与瞬时穿透。
+	win.ReleaseCursorClipIfRestricted()
 	activateWindowFocus(hwnd, bounceFocus)
 
 	// 第 1 下：激活窗口 + 触发进入。
@@ -192,7 +197,7 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 		logf("自动进入：%s 第 1 下后抓图失败，为安全不再盲点", windowLabel(hwnd))
 		return true, true, false
 	}
-	if hasTransitioned(img, cur) {
+	if hasTransitioned(img, cur, x, y) {
 		logf("自动进入：%s 第 1 下点击后画面已切换，进入游戏", windowLabel(hwnd))
 		return true, true, true
 	}
@@ -210,13 +215,16 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 		logf("自动进入：%s 第 2 下后抓图失败，为安全不再盲点", windowLabel(hwnd))
 		return true, true, false
 	}
-	if hasTransitioned(img, cur) {
+	if hasTransitioned(img, cur, x, y) {
 		logf("自动进入：%s 第 2 下点击后画面已切换，进入游戏", windowLabel(hwnd))
 		return true, true, true
 	}
 
-	// 第 3 下：点完立刻把光标挪到安全角落——光标停在按钮上会触发游戏的
-	// 亮白悬停边框，污染后续的画面比对。
+	// 第 3 下前若连点 2 下都无效且本轮尚未做过焦点弹跳，立刻主动做一次「切到中立窗再切回」的焦点弹跳，
+	// 解决国服窗口必须先失活再激活才响应鼠标点击的问题，不等下一轮空耗。
+	if !bounceFocus {
+		activateWindowFocus(hwnd, true)
+	}
 	moveCursor(hwnd, x, y)
 	time.Sleep(secondClickGap)
 	hit3, _, yielded3 := guardedClick(hwnd, pid, x, y, logf)
@@ -225,9 +233,8 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 	}
 	moveCursorOff(hwnd)
 
-	// 在 goneWindow 内轮询画面：只有整屏真实切换（超过 changeRatio）才算
-	// 进入。仍停在准备界面（哪怕 locate 因悬停白框找不到按钮）一律返回
-	// gone=false，交由上层队列下一轮重试。
+	// 在 goneWindow 内轮询画面：严格以「按钮消失 + 左侧公告栏/整屏真实切换」为成功判据，
+	// 避免右侧 3D 云层飘动或按钮亮白悬停框被误判成“已进入游戏”。
 	deadline := time.Now().Add(goneWindow)
 	for time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
@@ -235,7 +242,7 @@ func clickLocked(pid uint32, goneWindow time.Duration, bounceFocus bool, logf Lo
 		if err != nil || cur == nil {
 			continue
 		}
-		if hasTransitioned(img, cur) {
+		if hasTransitioned(img, cur, x, y) {
 			logf("自动进入：%s 第 3 下点击后画面已切换，进入游戏", windowLabel(hwnd))
 			return true, true, true
 		}
@@ -264,13 +271,38 @@ func guardedClick(hwnd uintptr, pid uint32, x, y int, logf Logf) (hit, clicked, 
 	return true, true, false
 }
 
-// hasTransitioned 判断点击前后画面是否发生了"真实切换"。
-//
-// 只认整屏/预览区的大面积变化（>=changeRatio）；按钮四周因为悬停白框变亮
-// 属于小面积局部变化，达不到阈值，不会误判成已进入游戏。
-// 抽成独立函数是为了可以在单测里构造"只有白框变化"的画面来验证。
-func hasTransitioned(before, after *image) bool {
-	return changed(before, after)
+// hasTransitioned 判断点击前后画面是否真正离开了登录准备界面：
+//  1. 若 after 中同一位置附近依然能识别到播放三角，直接判 false（绝不把悬停白框或云层动画误判为已进入）；
+//  2. 否则要求静态左侧公告栏变化 >= 8%，或整屏变化 >= 28%，彻底杜绝小窗口右侧 3D 预览飘动导致的 5% 误报。
+func hasTransitioned(before, after *image, btnX, btnY int) bool {
+	if before == nil || after == nil || before.w != after.w || before.h != after.h {
+		return false
+	}
+	if ax, ay, ok := locate(after); ok {
+		dx := ax - btnX
+		if dx < 0 {
+			dx = -dx
+		}
+		dy := ay - btnY
+		if dy < 0 {
+			dy = -dy
+		}
+		tolX := after.w / 10
+		if tolX < 24 {
+			tolX = 24
+		}
+		tolY := after.h / 10
+		if tolY < 24 {
+			tolY = 24
+		}
+		if dx <= tolX && dy <= tolY {
+			return false
+		}
+	}
+	if leftPanelChangedRatio(before, after) >= leftPanelChangeRatio {
+		return true
+	}
+	return regionChangedRatio(before, after, 0, 0, before.w, before.h) >= wholeScreenChangeRatio
 }
 
 // attempt 做一轮"看一眼 → 有按钮就点"。
@@ -329,7 +361,7 @@ func attempt(pid uint32, logf Logf) bool {
 	if err != nil || after == nil {
 		return false
 	}
-	if changed(img, after) {
+	if hasTransitioned(img, after, x, y) {
 		logf("自动进入：%s 已进入游戏", windowLabel(hwnd))
 		return true
 	}

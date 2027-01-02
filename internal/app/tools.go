@@ -287,6 +287,9 @@ func applySettings(skyExe, deviceID, mirrorDir *string, closeLauncher *bool, mul
 		if arbiterMin != nil {
 			c.MouseArbiterMin = *arbiterMin
 		}
+		if mouseArbiter != nil || arbiterMin != nil {
+			SyncMouseGuardConfig(c.MouseArbiterEnabled, c.MouseArbiterMin)
+		}
 		if multiFps != nil {
 			if *multiFps < 0 {
 				*multiFps = 0

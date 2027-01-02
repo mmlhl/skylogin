@@ -243,13 +243,57 @@ func markAutoEnterSettled(pid uint32) {
 	if pid == 0 {
 		return
 	}
+	changed := false
 	aeSettledMu.Lock()
 	if !aeSettled[pid] {
 		aeSettled[pid] = true
+		changed = true
 		close(aeSettledCh)
 		aeSettledCh = make(chan struct{})
 	}
 	aeSettledMu.Unlock()
+	if changed {
+		maybeShortenMouseGuardAfterAllSettled()
+	}
+}
+
+// maybeShortenMouseGuardAfterAllSettled 若当前所有存活且未停止的受管客户端均已发票并完成登录/进入收尾，
+// 则通知鼠标守护在 10 秒后自动停止（全程守护模式不受影响）。
+func maybeShortenMouseGuardAfterAllSettled() {
+	if !mouseGuardOn.Load() || mouseGuardAlways.Load() || arbiterUntil.Load() == 0 {
+		return
+	}
+	clientsMu.Lock()
+	var alivePids []uint32
+	allTicketed := true
+	for pid, s := range clients {
+		if s == nil || s.stopped || pid == 0 {
+			continue
+		}
+		if !autoEnterAliveFn(pid) {
+			continue
+		}
+		alivePids = append(alivePids, pid)
+		if s.ticketSent.IsZero() {
+			allTicketed = false
+		}
+	}
+	clientsMu.Unlock()
+	if len(alivePids) == 0 || !allTicketed {
+		return
+	}
+	aeSettledMu.Lock()
+	allSettled := true
+	for _, pid := range alivePids {
+		if !aeSettled[pid] {
+			allSettled = false
+			break
+		}
+	}
+	aeSettledMu.Unlock()
+	if allSettled {
+		ShortenMouseGuardAfterEnter(arbiterPostEnterTail)
+	}
 }
 
 // markAutoEnterSettledForBatch 仅在仍处于同一批次时记录收尾，防止旧协程污染新批次的复用 PID。
@@ -800,6 +844,17 @@ func (c *clickCoordinator) processItem(item *clickQueueItem) {
 		markAutoEnterSettledForBatch(batchGen, pid)
 		c.remove(item)
 		return
+	}
+
+	// 点击当前窗口前，先释放其它已进大厅客户端可能残留的后台鼠标锁定，
+	// 防止前一个刚进游戏的窗口在 40ms 点击间隙把光标拽回它的中心。
+	for _, otherPid := range runningPids() {
+		if otherPid == 0 || otherPid == pid || !isClickClaimed(otherPid) {
+			continue
+		}
+		if oh := win.MainWindowOfPID(otherPid); oh != 0 {
+			win.NotifyInactive(oh)
+		}
 	}
 
 	clickStart := time.Now()

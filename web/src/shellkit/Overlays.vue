@@ -142,6 +142,7 @@ function previewRectStyle(r: {
 const qMode = ref("");
 const qFps = ref(0);
 const arbiterEnabled = ref(true);
+const arbiterAlways = ref(false);
 const arbiterMinText = ref("3");
 // 多开时是否自动点播放按钮（存到全局设置，账号详情里可单独覆盖）
 const autoEnterMulti = ref(true);
@@ -151,6 +152,13 @@ const autoEnterSlotOptions = [5000, 10000, 20000, 30000];
 const autoEnterSlotSec = computed(() => Math.round(autoEnterSlotMs.value / 1000));
 const arbiterMin = computed(() =>
   Math.min(60, Math.max(1, Math.round(Number(arbiterMinText.value) || 3))),
+);
+const arbiterMode = computed<"off" | "login" | "always">(() => {
+  if (!arbiterEnabled.value) return "off";
+  return arbiterAlways.value ? "always" : "login";
+});
+const effectiveArbiterMin = computed(() =>
+  arbiterAlways.value ? -1 : arbiterMin.value,
 );
 watch(
   () => demoUi.multiOpen,
@@ -171,6 +179,7 @@ watch(
     qMode.value = d.qualityMode;
     qFps.value = d.fps;
     arbiterEnabled.value = d.arbiter;
+    arbiterAlways.value = d.arbiterMin < 0;
     arbiterMinText.value = String(d.arbiterMin > 0 ? d.arbiterMin : 3);
     autoEnterMulti.value = d.autoEnter ?? true;
     autoEnterSlotMs.value = d.autoEnterSlotMs || 10000;
@@ -212,13 +221,16 @@ function pickQuality(v: string) {
 function pickFps(v: number) {
   qFps.value = v;
 }
-function pickArbiter(v: boolean) {
-  arbiterEnabled.value = v;
-  store.saveMultiDefaults("", 0, v, arbiterMin.value);
+function pickArbiterMode(mode: "off" | "login" | "always") {
+  arbiterEnabled.value = mode !== "off";
+  arbiterAlways.value = mode === "always";
+  store.saveMultiDefaults("", 0, arbiterEnabled.value, effectiveArbiterMin.value);
 }
 function pickArbiterMin() {
   arbiterMinText.value = String(arbiterMin.value);
-  store.saveMultiDefaults("", 0, arbiterEnabled.value, arbiterMin.value);
+  if (!arbiterAlways.value) {
+    store.saveMultiDefaults("", 0, arbiterEnabled.value, arbiterMin.value);
+  }
 }
 // 自动进入：每个窗口单独计时，轮到它才开始算；排队等待不计时
 function pickAutoEnterMulti(v: boolean) {
@@ -227,7 +239,7 @@ function pickAutoEnterMulti(v: boolean) {
     "",
     0,
     arbiterEnabled.value,
-    arbiterMin.value,
+    effectiveArbiterMin.value,
     v,
     autoEnterSlotMs.value,
   );
@@ -238,7 +250,7 @@ function pickAutoEnterSlot(ms: number) {
     "",
     0,
     arbiterEnabled.value,
-    arbiterMin.value,
+    effectiveArbiterMin.value,
     autoEnterMulti.value,
     ms,
   );
@@ -783,32 +795,45 @@ function confirmRename() {
       </div>
 
       <p class="mlabel">
-        鼠标仲裁<em class="mrec"
-          >多开启动后的
-          {{
-            arbiterEnabled ? arbiterMin + " 分钟内" : "——已关"
-          }}，自动释放后台客户端抢走的鼠标</em
-        >
+        鼠标守护<em class="mrec">{{
+          arbiterMode === "off"
+            ? "——已关"
+            : arbiterMode === "always"
+              ? "全程生效：按住 Alt 必释放鼠标 + 防后台抢鼠，不影响其他应用"
+              : `全部登录/进入游戏后 10 秒自动停止，最长 ${arbiterMin} 分钟上限`
+        }}</em>
       </p>
-      <div class="sizerow">
-        <label class="form-check arbiter-toggle">
-          <input
-            type="checkbox"
-            :checked="arbiterEnabled"
-            @change="pickArbiter(!arbiterEnabled)"
-          />
-          <span>进大厅后自动释放被抢走的鼠标</span>
-        </label>
+      <div class="segs">
+        <button
+          :class="{ on: arbiterMode === 'login' }"
+          @click="pickArbiterMode('login')"
+        >
+          登录期守护（推荐）
+        </button>
+        <button
+          :class="{ on: arbiterMode === 'always' }"
+          @click="pickArbiterMode('always')"
+        >
+          全程守护
+        </button>
+        <button
+          :class="{ on: arbiterMode === 'off' }"
+          @click="pickArbiterMode('off')"
+        >
+          关闭
+        </button>
+      </div>
+      <div v-if="arbiterMode === 'login'" class="sizerow">
+        <span class="sizehint">兜底最长</span>
         <input
           v-model.number="arbiterMinText"
           class="minput size"
           type="number"
           min="1"
           max="60"
-          :disabled="!arbiterEnabled"
           @change="pickArbiterMin()"
         />
-        <span class="sizehint">分钟（1~60）</span>
+        <span class="sizehint">分钟（默认 3 分钟；全部进入游戏后 10 秒提前结束）</span>
       </div>
 
       <p class="mlabel">

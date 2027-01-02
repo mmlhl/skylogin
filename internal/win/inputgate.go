@@ -16,7 +16,72 @@ import (
 
 var (
 	procGetForegroundW = user32dll.NewProc("GetForegroundWindow")
+	procGetCursorInfo  = user32dll.NewProc("GetCursorInfo")
+	procGetClipCursor  = user32dll.NewProc("GetClipCursor")
+	procClipCursor     = user32dll.NewProc("ClipCursor")
 )
+
+type cursorInfo struct {
+	cbSize      uint32
+	flags       uint32
+	hCursor     uintptr
+	ptScreenPos point
+}
+
+// CursorVisible 查询当前系统光标是否处于可见状态（CURSOR_SHOWING）。
+// 光遇锁定鼠标控制视角时会隐藏光标（flags == 0）；按住 Alt 释放鼠标后会恢复可见（flags & 1 != 0）。
+func CursorVisible() bool {
+	var ci cursorInfo
+	ci.cbSize = uint32(unsafe.Sizeof(ci))
+	if r, _, _ := procGetCursorInfo.Call(uintptr(unsafe.Pointer(&ci))); r == 0 {
+		return true
+	}
+	const cursorShowing = 0x00000001
+	return ci.flags&cursorShowing != 0
+}
+
+// AltKeyDown 判断用户当前是否正按住 Alt 键（仅只读查询按键状态，不挂键盘钩子、不拦截任何按键）。
+func AltKeyDown() bool {
+	const vkMenu = 0x12
+	r, _, _ := procGetAsyncKeyState.Call(vkMenu)
+	return r&0x8000 != 0
+}
+
+// AltComboOtherKeyDown 判断是否正在按 Alt+Tab / Alt+F4 / Alt+Enter / Alt+Esc 等系统组合键，
+// 避免在用户切窗或关窗时触发多余的释鼠逻辑。
+func AltComboOtherKeyDown() bool {
+	for _, vk := range []uintptr{0x09 /*Tab*/, 0x73 /*F4*/, 0x0D /*Enter*/, 0x1B /*Esc*/} {
+		if r, _, _ := procGetAsyncKeyState.Call(vk); r&0x8000 != 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// ReleaseCursorClipIfRestricted 若桌面全局光标被 ClipCursor 限制在局部矩形内（小于虚拟桌面尺寸），
+// 则调用 ClipCursor(NULL) 解除禁锢；未受限时不做任何操作。
+func ReleaseCursorClipIfRestricted() bool {
+	var rc windowRect
+	if r, _, _ := procGetClipCursor.Call(uintptr(unsafe.Pointer(&rc))); r == 0 {
+		return false
+	}
+	const (
+		smCxVirtualScreen = 78
+		smCyVirtualScreen = 79
+	)
+	vw, _, _ := procGetSystemMetrics.Call(smCxVirtualScreen)
+	vh, _, _ := procGetSystemMetrics.Call(smCyVirtualScreen)
+	if vw == 0 || vh == 0 {
+		return false
+	}
+	cw := rc.right - rc.left
+	ch := rc.bottom - rc.top
+	if cw <= 0 || ch <= 0 || cw >= int32(vw)-4 && ch >= int32(vh)-4 {
+		return false
+	}
+	r, _, _ := procClipCursor.Call(0)
+	return r != 0
+}
 
 // CursorPos 当前光标位置（物理像素）。
 func CursorPos() (int32, int32, bool) {
@@ -59,17 +124,37 @@ func SleepMs(ms int) { time.Sleep(time.Duration(ms) * time.Millisecond) }
 const (
 	wmActivateWin = 0x0006
 	wmActivateApp = 0x001C
+	wmCancelMode  = 0x001F
 	wmNcActivate  = 0x0086
+	wmSysKeyDown  = 0x0104
+	wmSysKeyUp    = 0x0105
 )
 
-// NotifyInactive 给窗口补发一组"你已失焦"消息。多开几乎同时启动时，
-// 后台客户端从未被激活过，等不到失活通知，会一直自认持有鼠标
-// （拉光标回中心、转视角）。发一次 WA_INACTIVE 让引擎的焦点标志归位；
+// NotifyInactive 给窗口补发一组"你已失焦"消息。多开几乎同时启动或按住 Alt 释鼠时，
+// 后台客户端可能从未收到失活通知而自认持有鼠标（拉光标回中心、转视角）。
+// 发一次 WA_INACTIVE + WM_CANCELMODE 让引擎的焦点/鼠标捕获标志归位；
 // 用户之后真正点击该窗口时，系统照常发激活消息，不影响正常游玩。
 func NotifyInactive(h uintptr) {
+	procPostMessageW.Call(h, wmCancelMode, 0, 0)
 	procPostMessageW.Call(h, wmActivateWin, 0, 0) // WA_INACTIVE
 	procPostMessageW.Call(h, wmActivateApp, 0, 0)
 	procPostMessageW.Call(h, wmNcActivate, 0, 0)
+}
+
+// PostAltKey 向指定游戏窗口补发一条左 Alt 的 WM_SYSKEYDOWN / WM_SYSKEYUP，
+// 仅在前景光遇窗口本身卡死锁鼠态、真实按住 Alt 仍不释放光标时作为兜底唤醒。
+func PostAltKey(h uintptr, down bool) {
+	if h == 0 {
+		return
+	}
+	const vkMenu = 0x12
+	if down {
+		// 扫描码 0x38（Left Alt），bit29=1（Alt 语境）
+		procPostMessageW.Call(h, wmSysKeyDown, vkMenu, 0x20380001)
+	} else {
+		// bit30=1, bit31=1（抬起）
+		procPostMessageW.Call(h, wmSysKeyUp, vkMenu, 0xC0380001)
+	}
 }
 
 // 系统焦点事件：EVENT_SYSTEM_FOREGROUND / EVENT_SYSTEM_CAPTURESTART /

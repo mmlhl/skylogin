@@ -86,8 +86,9 @@ type Config struct {
 	MultiQualityMode string `json:"multi_quality_mode,omitempty"`
 	MultiQualityFps  int    `json:"multi_quality_fps,omitempty"`
 
-	// 鼠标仲裁：多开启动后的一段时间里，防止后台客户端自认持有鼠标
-	// （进大厅后抢焦点、持续把光标拉回窗口中心）。分钟数 0 = 用默认 3。
+	// 鼠标守护：防后台客户端自认持有鼠标 + 游戏内按住 Alt 必释放鼠标（不影响其他应用）。
+	// MouseArbiterMin: 0 = 默认 3 分钟上限（并在全部登录/进入游戏后 10 秒提前结束）；
+	// >0 = 自定义上限分钟数（同样在全部登录/进入游戏后 10 秒提前结束）；<0（如 -1）= 全程守护。
 	MouseArbiterEnabled bool `json:"mouse_arbiter_enabled,omitempty"`
 	MouseArbiterMin     int  `json:"mouse_arbiter_min,omitempty"`
 

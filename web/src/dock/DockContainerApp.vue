@@ -180,9 +180,9 @@
             }"
           >
             <template v-if="!sl.empty && sl.pid">
-              <div class="slot-bar" @click="focusGame(sl.pid)">
+              <div class="slot-bar" @mousedown.prevent="focusGame(sl.pid)" @click="focusGame(sl.pid)">
                 <span class="slot-title">{{ editMode ? `#${sl.slotIndex + 1} · ${sl.label}` : sl.label }}</span>
-                <div class="slot-btns" @click.stop>
+                <div class="slot-btns" @mousedown.stop @click.stop>
                   <template v-if="editMode">
                     <button
                       class="slot-star"
@@ -298,9 +298,9 @@
           <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.top.slots.length, ws.sidebars.top.weights, placeholderCount(ws.sidebars.top))">
             <template v-for="(slot, idx) in ws.sidebars.top.slots" :key="slot.pid">
               <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
-                <div class="slot-bar" @click="focusGame(slot.pid)">
+                <div class="slot-bar" @mousedown.prevent="focusGame(slot.pid)" @click="focusGame(slot.pid)">
                   <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
-                  <div class="slot-btns" @click.stop>
+                  <div class="slot-btns" @mousedown.stop @click.stop>
                     <template v-if="editMode">
                       <button
                         class="slot-star"
@@ -400,9 +400,9 @@
             <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.left.slots.length, ws.sidebars.left.weights, placeholderCount(ws.sidebars.left))">
               <template v-for="(slot, idx) in ws.sidebars.left.slots" :key="slot.pid">
                 <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
-                  <div class="slot-bar" @click="focusGame(slot.pid)">
+                  <div class="slot-bar" @mousedown.prevent="focusGame(slot.pid)" @click="focusGame(slot.pid)">
                     <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
-                    <div class="slot-btns" @click.stop>
+                    <div class="slot-btns" @mousedown.stop @click.stop>
                       <template v-if="editMode">
                         <button
                           class="slot-star"
@@ -459,9 +459,9 @@
               class="dock-slot center-slot"
               :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }"
             >
-              <div class="slot-bar" @click="focusGame(slot.pid)">
+              <div class="slot-bar" @mousedown.prevent="focusGame(slot.pid)" @click="focusGame(slot.pid)">
                 <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
-                <div class="slot-btns" @click.stop>
+                <div class="slot-btns" @mousedown.stop @click.stop>
                   <template v-if="editMode">
                     <button
                       class="slot-star"
@@ -536,9 +536,9 @@
             <div class="sidebar-slots col-slots" :style="colGridStyle(ws.sidebars.right.slots.length, ws.sidebars.right.weights, placeholderCount(ws.sidebars.right))">
               <template v-for="(slot, idx) in ws.sidebars.right.slots" :key="slot.pid">
                 <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
-                  <div class="slot-bar" @click="focusGame(slot.pid)">
+                  <div class="slot-bar" @mousedown.prevent="focusGame(slot.pid)" @click="focusGame(slot.pid)">
                     <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
-                    <div class="slot-btns" @click.stop>
+                    <div class="slot-btns" @mousedown.stop @click.stop>
                       <template v-if="editMode">
                         <button
                           class="slot-star"
@@ -637,9 +637,9 @@
           <div class="sidebar-slots row-slots" :style="rowGridStyle(ws.sidebars.bottom.slots.length, ws.sidebars.bottom.weights, placeholderCount(ws.sidebars.bottom))">
             <template v-for="(slot, idx) in ws.sidebars.bottom.slots" :key="slot.pid">
               <div class="dock-slot" :class="{ primary: slot.isPrimary, focused: focusedPid === slot.pid }">
-                <div class="slot-bar" @click="focusGame(slot.pid)">
+                <div class="slot-bar" @mousedown.prevent="focusGame(slot.pid)" @click="focusGame(slot.pid)">
                   <span class="slot-title">{{ editMode ? `#${slotOrder(slot.pid)} · ${slot.label}` : slot.label }}</span>
-                  <div class="slot-btns" @click.stop>
+                  <div class="slot-btns" @mousedown.stop @click.stop>
                     <template v-if="editMode">
                       <button
                         class="slot-star"
@@ -2696,11 +2696,11 @@ onBeforeUnmount(() => {
 }
 
 .dock-slot.focused {
-  border-color: rgba(216, 180, 124, 0.46);
+  border-color: rgba(216, 180, 124, 0.58);
 }
 
 .dock-slot.primary {
-  border-color: rgba(216, 180, 124, 0.65);
+  /* 主位仅作为布局角色，不再使用与选中态相同的金色高亮，避免非活动时看起来像一直处于选中状态 */
 }
 
 .dock-slot.vacant-slot {
@@ -2731,14 +2731,9 @@ onBeforeUnmount(() => {
   background: #101012;
 }
 
-.dock-slot.primary .slot-bar {
-  background: #1d1912;
-  border-bottom-color: rgba(216, 180, 124, 0.35);
-}
-
 .dock-slot.focused .slot-bar {
-  background: linear-gradient(90deg, rgba(216, 180, 124, 0.22) 0%, rgba(216, 180, 124, 0.08) 100%);
-  border-bottom-color: rgba(216, 180, 124, 0.42);
+  background: linear-gradient(90deg, rgba(216, 180, 124, 0.24) 0%, rgba(216, 180, 124, 0.08) 100%);
+  border-bottom-color: rgba(216, 180, 124, 0.48);
 }
 
 .slot-title {
@@ -2760,11 +2755,6 @@ onBeforeUnmount(() => {
   border-radius: 50%;
   background: #d8b47c;
   flex-shrink: 0;
-}
-
-.dock-slot.primary .slot-title {
-  color: #d8b47c;
-  font-weight: 600;
 }
 
 .dock-slot.focused .slot-title {

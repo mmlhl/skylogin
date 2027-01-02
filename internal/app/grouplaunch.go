@@ -93,9 +93,14 @@ func planGroupLaunch(g LaunchGroup, byKey map[string]Account, screenW, screenH i
 		a = groupAccountSettings(a, g, s)
 		// 组总开关关掉时，成员开关与账号自己的设置全部作废：统一指向 false，
 		// scheduleAutoEnter 才会走"不允许 → 跳过"分支，不会为任何成员起自动进入。
+		// 组总开关开着且成员未显式关闭（s.AutoEnter == nil，在启动组界面显示为已勾选）时，
+		// 明确设为 true，避免回退读取全局 multiAutoEnter=false 导致启动组自动进入失效。
 		if g.AutoEnterOff {
 			off := false
 			a.AutoEnter = &off
+		} else if s.AutoEnter == nil {
+			on := true
+			a.AutoEnter = &on
 		}
 		p.picked = append(p.picked, a)
 		p.zorders[accountKey(a)] = s.ZOrder
