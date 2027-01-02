@@ -350,7 +350,7 @@ export function createRealStore(hooks: RealStoreHooks): LauncherStore {
       if (!a) return;
       const openPicker = () =>
         hooks.onRefresh?.({
-          accountId: a.id,
+          accountId: a.playerId || a.id,
           name: a.name,
           channel: a.channel,
           loginUser: a.loginUser,

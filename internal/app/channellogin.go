@@ -328,8 +328,8 @@ func watchChannelLoginTimeout(key string, cmd *exec.Cmd, outPath, targetUserID, 
 		_ = proc.Kill() // 已拿到凭证，登录窗不再需要
 	}
 
-	// 防串号：给已有账号刷新时，必须还是同一个账号
-	if targetUserID != "" && targetUserID != res.UID {
+	// 防串号：给已有账号（含副本）刷新时，必须还是同一个账号
+	if !matchRefreshTarget(targetUserID, res.UID) {
 		fail(fmt.Sprintf("登录的账号与要刷新的账号不一致（期望 %s，实际 %s）", targetUserID, res.UID))
 		return
 	}

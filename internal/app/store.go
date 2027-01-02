@@ -96,12 +96,21 @@ func loadAccounts() ([]Account, error) {
 			fixed = true
 		}
 	}
+	// 历史副本凭证自愈：早期 saveAccount 只把 MpayToken 同步给副本，漏同步 DeviceID、
+	// A50Token、SavedPass 等配套字段，导致副本拿着新 token 配旧 device_id 必报 1306 过期。
+	// 读档时若发现网易副本与原始行共享同一 PlayerID，自动把缺失或错配的凭证配套字段补齐。
+	repairedCopies := repairNetEaseCopyCreds(list)
+	if repairedCopies {
+		fixed = true
+	}
 	if fixed {
 		if err := saveList(list); err != nil {
 			logf("修复账号 id 失败: %v", err)
 		} else {
 			if hadLegacy {
 				logf("已把 %d 条副本记录的键转成可读格式", len(converted))
+			} else if repairedCopies {
+				logf("已自动补齐网易副本账号的配套设备号与共享凭证")
 			} else {
 				logf("已修复账号文件里的科学计数法 id")
 			}
@@ -143,6 +152,73 @@ func convertedByOldKey(converted map[int]string, legacy map[int]string, oldKey s
 		}
 	}
 	return "", false
+}
+
+// repairNetEaseCopyCreds 自愈历史遗留的网易多渠道副本凭证错配。
+//
+// 早期版本刷新凭证时只把新 MpayToken 同步给副本、漏同步 DeviceID/A50Token/SavedPass，
+// 导致副本拿着「新 token + 旧 device_id」在启动或后台体检时必报 1306，进而把原件与
+// 副本一并标成「凭证过期」。读档时以原始行（CopyKey=="" 且 RowKey==""）为权威源，
+// 把缺失或错配的配套字段补齐给同 PlayerID 的副本行。
+func repairNetEaseCopyCreds(list []Account) bool {
+	origByPID := make(map[string]Account)
+	for i := range list {
+		a := list[i]
+		if a.Channel == "netease" && a.CopyKey == "" && a.RowKey == "" && a.PlayerID != "" {
+			origByPID[a.PlayerID] = a
+		}
+	}
+	if len(origByPID) == 0 {
+		return false
+	}
+	changed := false
+	for i := range list {
+		if list[i].Channel != "netease" || list[i].CopyKey == "" || list[i].RowKey != "" {
+			continue
+		}
+		orig, ok := origByPID[list[i].PlayerID]
+		if !ok {
+			continue
+		}
+		// 仅当副本与原件持同一份 MpayToken（或副本空 token）时同步配套 DeviceID，避免误覆盖
+		if orig.MpayToken != "" && (list[i].MpayToken == "" || list[i].MpayToken == orig.MpayToken) {
+			if list[i].MpayToken != orig.MpayToken {
+				list[i].MpayToken = orig.MpayToken
+				changed = true
+			}
+			if orig.DeviceID != "" && list[i].DeviceID != orig.DeviceID {
+				list[i].DeviceID = orig.DeviceID
+				changed = true
+			}
+			if orig.Source != "" && list[i].Source != orig.Source {
+				list[i].Source = orig.Source
+				changed = true
+			}
+			if orig.LoginMethod != "" && list[i].LoginMethod != orig.LoginMethod {
+				list[i].LoginMethod = orig.LoginMethod
+				changed = true
+			}
+			if orig.CredState == "ok" && list[i].CredState == "expired" {
+				list[i].CredState = "ok"
+				list[i].LastError = ""
+				list[i].LastCheck = orig.LastCheck
+				changed = true
+			}
+		}
+		if orig.A50Token != "" && (list[i].A50Token != orig.A50Token || (orig.A50DeviceID != "" && list[i].A50DeviceID != orig.A50DeviceID)) {
+			list[i].A50Token = orig.A50Token
+			if orig.A50DeviceID != "" {
+				list[i].A50DeviceID = orig.A50DeviceID
+			}
+			changed = true
+		}
+		if orig.SavedUser != "" && orig.SavedPass != "" && (list[i].SavedUser != orig.SavedUser || list[i].SavedPass != orig.SavedPass) {
+			list[i].SavedUser = orig.SavedUser
+			list[i].SavedPass = orig.SavedPass
+			changed = true
+		}
+	}
+	return changed
 }
 
 // saveList 只负责写文件，不动"当前账号"。
@@ -213,19 +289,56 @@ func saveAccountWithOptions(a Account, makeCurrent bool) error {
 		a.fillMeta() // 新行：补上首次添加时间 / token 元信息
 		list = append(list, a)
 	}
-	// 凭证按 PlayerID 同步给同身份的所有行（token/凭证状态是身份级的）
-	if a.MpayToken != "" || a.CredState != "" {
-		for i := range list {
-			if list[i].PlayerID == a.PlayerID && accountKey(list[i]) != accountKey(a) {
-				if a.MpayToken != "" {
-					list[i].MpayToken = a.MpayToken
-				}
-				if a.CredState != "" {
-					list[i].CredState = a.CredState
-					list[i].LastError = a.LastError
-					list[i].LastCheck = a.LastCheck
-				}
+	// 凭证按 PlayerID 同步给同身份的所有行（token/device/a50/密码/凭证状态都是身份级的）。
+	// 关键：MpayToken 与 DeviceID 是一对（MPay 校验 token 绑定签发设备），只同步 token
+	// 不同步 DeviceID 会导致副本拿新 token + 旧 device_id 直接报 1306 并把原件一起标过期。
+	for i := range list {
+		if list[i].PlayerID != a.PlayerID || accountKey(list[i]) == accountKey(a) {
+			continue
+		}
+		if a.Channel != "" && list[i].Channel != "" && list[i].Channel != a.Channel {
+			continue
+		}
+		// 带独立 RowKey 的“同玩家不同来源行”（如渠道网页 vs 渠道扫码）不混同步凭证
+		if list[i].RowKey != "" && list[i].RowKey != a.RowKey {
+			continue
+		}
+		if a.MpayToken != "" {
+			list[i].MpayToken = a.MpayToken
+			if a.DeviceID != "" {
+				list[i].DeviceID = a.DeviceID
 			}
+			if a.Source != "" {
+				list[i].Source = a.Source
+			}
+			if a.LoginMethod != "" {
+				list[i].LoginMethod = a.LoginMethod
+			}
+			if a.GameID != "" {
+				list[i].GameID = a.GameID
+			}
+			if a.MpayPath != "" {
+				list[i].MpayPath = a.MpayPath
+			}
+			if a.MpayVersion != "" {
+				list[i].MpayVersion = a.MpayVersion
+			}
+			list[i].fillMeta()
+		}
+		if a.A50Token != "" {
+			list[i].A50Token = a.A50Token
+			if a.A50DeviceID != "" {
+				list[i].A50DeviceID = a.A50DeviceID
+			}
+		}
+		if a.SavedUser != "" && a.SavedPass != "" {
+			list[i].SavedUser = a.SavedUser
+			list[i].SavedPass = a.SavedPass
+		}
+		if a.CredState != "" {
+			list[i].CredState = a.CredState
+			list[i].LastError = a.LastError
+			list[i].LastCheck = a.LastCheck
 		}
 	}
 	if err := saveList(list); err != nil {

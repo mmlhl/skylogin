@@ -326,8 +326,24 @@ func handleTicket(h *fever.Host, req fever.TicketRequest) bool {
 		}
 
 		if t == "" {
+			// 重试签票前重读最新持久化凭证：同号另一个副本可能刚刚刷新/重登过，
+			// 避免继续拿启动前的旧内存快照撞接口。
+			clientsMu.Lock()
+			accSnap := *slot.acc
+			clientsMu.Unlock()
+			if fresh, ok := reloadSameAccount(accSnap); ok {
+				clientsMu.Lock()
+				slot.acc.MpayToken = fresh.MpayToken
+				slot.acc.DeviceID = fresh.DeviceID
+				slot.acc.A50Token = fresh.A50Token
+				slot.acc.A50DeviceID = fresh.A50DeviceID
+				slot.acc.SavedUser = fresh.SavedUser
+				slot.acc.SavedPass = fresh.SavedPass
+				accSnap = *slot.acc
+				clientsMu.Unlock()
+			}
 			var err error
-			t, ch, err = mintTicket(*slot.acc, slot.dev)
+			t, ch, err = mintTicket(accSnap, slot.dev)
 			if err != nil {
 				// 网络不通时不要往下走恢复链：那些链路（重开登录窗、换票）
 				// 一样过不去，还会把账号误标成"已过期"。

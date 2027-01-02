@@ -115,11 +115,8 @@ async function onPick(entry: { action: string; kind: string; method: string }) {
       return;
     }
     case "scan":
-      // 网易账号扫码：纯 Go 建码，不弹官方登录窗。
-      // 只有自己建码才拿得到 login_info.code，才能带平台会话去换票，
-      // 服务端才会把这个号写进记住槽（凭证过期后免扫出票）。
-      // 打开弹窗放到请求之后：建码失败时由弹窗里的错误态显示原因。
-      await api.startScan();
+      // 网易账号扫码：交给 ScanDialog 内部先拉取寄宿池并按用户选择的寄宿策略发起 /api/scan/start，
+      // 避免这里提前空参建码导致重复请求或绕过用户的「不寄宿/指定宿主」选择。
       showScan.value = true;
       return;
     case "channelscan":

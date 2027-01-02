@@ -135,6 +135,10 @@ func checkAllCredentials() {
 	//   - ucMasterBadPwd：同一手机号下任一小号密码失效时，同手机号其余小号本轮不再撞密码防风控。
 	vivoMasterDone := map[string]error{}
 	ucMasterBadPwd := map[string]bool{}
+	// 网易多渠道副本（如同一网易号的安卓/iOS 副本）共享同一份通行证凭证：
+	// 本轮按 PlayerID 去重，避免原件自动重登恢复后，后续副本行仍拿循环开始前的旧快照
+	// 去验活并把原件与副本一并误覆写回 expired。
+	neteaseDone := map[string]bool{}
 	for _, a := range list {
 		if shouldSkipCredCheck(a, now) {
 			skipped++
@@ -240,6 +244,12 @@ func checkAllCredentials() {
 		if a.MpayToken == "" && a.A50Token == "" {
 			continue
 		}
+		if a.PlayerID != "" {
+			if neteaseDone[a.PlayerID] {
+				continue
+			}
+			neteaseDone[a.PlayerID] = true
+		}
 		checked++
 		if terr := checkNetEaseCredential(a); terr != nil {
 			if credUnverified(terr) {
@@ -280,17 +290,13 @@ const maxReloginPerRound = 2
 func autoReloginAndVerify(acc Account, dev *device.ClientProfile) (Account, error) {
 	// 走同一套冷却：mintTicket 里已经重登过的号，这里不该再来一次。
 	// 两处都重登的话，同一个号一轮里会登录两遍，白打接口还更容易触发风控。
-	if !allowRelogin(accountKey(acc)) {
+	if !allowRelogin(reloginKey(acc)) {
 		return acc, errors.New("刚自动重登过，本轮不再重试")
 	}
 	if _, err := autoRelogin(acc); err != nil {
 		return acc, err
 	}
-	list, err := loadAccounts()
-	if err != nil {
-		return acc, err
-	}
-	fresh, ok := findAccount(list, acc.PlayerID)
+	fresh, ok := reloadSameAccount(acc)
 	if !ok {
 		return acc, errors.New("重登后账号不见了")
 	}

@@ -370,5 +370,5 @@ func saveHeadlessCred(target string, r HeadlessResult) error {
 	acc.LastError = ""
 	acc.LastCheck = time.Now().Unix()
 	acc.UpdatedAt = time.Now().Unix()
-	return saveAccount(acc)
+	return saveAccountKeepCurrent(acc)
 }

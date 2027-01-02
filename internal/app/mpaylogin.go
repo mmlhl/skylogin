@@ -355,8 +355,8 @@ func watchMpayLogin(cmd *exec.Cmd, outPath, targetUserID, tmpDataDir string) {
 		return
 	}
 
-	// 防串号：给已有账号刷新时，必须还是同一个账号
-	if targetUserID != "" && targetUserID != userID {
+	// 防串号：给已有账号（含副本）刷新时，必须还是同一个账号
+	if !matchRefreshTarget(targetUserID, userID) {
 		mpayLoginTr.set("failed",
 			fmt.Sprintf("登录的账号与要刷新的账号不一致（期望 %s，实际 %s），已取消", targetUserID, userID),
 			account, userID)

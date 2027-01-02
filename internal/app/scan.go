@@ -42,14 +42,25 @@ type pendingTicket struct {
 	at      time.Time
 }
 
+// ScanHostNone 表示用户明确选择「不寄宿」：扫码后匿名换票，不写入也不替换任何宿主槽位。
+const ScanHostNone = "none"
+
 var (
 	scanMu    sync.Mutex
 	scanGame  string // 当前扫码用的 game_id（查询时要一致）
-	scanHost  string // 本次扫码指定的宿主账号（空 = 自动挑）
+	scanHost  string // 本次扫码指定的宿主账号（"" = 自动挑，"none" = 不寄宿，其余 = 指定宿主 ID）
 	scanState = ScanState{Status: "idle"}
 	scanStop  chan struct{}
 	pending   *pendingTicket
 )
+
+// SetScanHost 在二维码已展示期间实时更新本次扫码的寄宿策略（不重刷二维码）。
+// hostUserID 取值："" = 自动挑，"none" = 不寄宿，其余 = 指定宿主账号 ID。
+func SetScanHost(hostUserID string) {
+	scanMu.Lock()
+	scanHost = strings.TrimSpace(hostUserID)
+	scanMu.Unlock()
+}
 
 func currentScan() ScanState {
 	scanMu.Lock()
@@ -74,7 +85,7 @@ func StartScanLogin(hostUserID string) (ScanState, error) {
 	}
 	stop := make(chan struct{})
 	scanStop = stop
-	scanHost = hostUserID // 等扫码确认后换票时用
+	scanHost = strings.TrimSpace(hostUserID) // 等扫码确认后换票时用
 	scanMu.Unlock()
 
 	devID, err := ensureA50DeviceID()
@@ -185,29 +196,37 @@ func waitScan(uuid string, c *mpay.Client, stop chan struct{}, devID string) {
 			scanMu.Lock()
 			wantHost := scanHost
 			scanMu.Unlock()
-			hostSlot, hostSid, herr := PickHostSlot(wantHost)
-			if herr != nil {
-				// 兜底：账号库里可能一个可用宿主都没有（比如平台凭证被同设备重登顶掉了）。
-				// 有存过密码的号就重登一次补平台凭证，再选一遍。
-				// 验证码登录的号没有密码，补不了——它本来也不该指望当宿主。
-				logf("扫码寄宿：当前没有可用宿主（%v），尝试用存过密码的账号补一份平台凭证", herr)
-				if ensureAnyHostCred() {
-					hostSlot, hostSid, herr = PickHostSlot(wantHost)
-				}
-			}
-			if herr != nil {
-				// 没有可用宿主：匿名换票，号能加进来但不会被记住，
-				// 之后凭证过期就只能重新扫。这条必须让用户看见。
-				logf("扫码寄宿：没有可用宿主（%v），本次按匿名换票，该号过期后需重扫", herr)
-				cur := currentScan()
-				cur.Message = "没有可寄宿的平台账号：本次扫码不写寄宿槽，凭证过期后需要重扫"
-				setScan(cur)
-				hostSid = ""
-			} else if hostSlot.HostedID != "" {
-				logf("扫码寄宿：寄宿到 %s 的槽位（该槽原来记着 %q，会被顶掉）",
-					hostSlot.Name, hostSlot.HostedName)
+			var hostSlot HostSlot
+			var hostSid string
+			var herr error
+			if wantHost == ScanHostNone {
+				// 用户明确选择不寄宿：跳过宿主选择与写槽，按匿名换票，绝不占用或顶掉任何宿主槽位
+				herr = fmt.Errorf("用户选择不寄宿")
+				logf("扫码寄宿：用户选择不寄宿，本次按匿名换票（不占用宿主槽位）")
 			} else {
-				logf("扫码寄宿：寄宿到 %s 的空槽", hostSlot.Name)
+				hostSlot, hostSid, herr = PickHostSlot(wantHost)
+				if herr != nil && wantHost == "" {
+					// 仅在“自动选宿主”且账号库里没有可用宿主时，尝试用存过密码的账号补一份平台凭证；
+					// 用户显式指定了某个宿主却不可用时，绝不擅自换去顶掉别的宿主。
+					logf("扫码寄宿：当前没有可用宿主（%v），尝试用存过密码的账号补一份平台凭证", herr)
+					if ensureAnyHostCred() {
+						hostSlot, hostSid, herr = PickHostSlot(wantHost)
+					}
+				}
+				if herr != nil {
+					// 没有可用宿主：匿名换票，号能加进来但不会被记住，
+					// 之后凭证过期就只能重新扫。这条必须让用户看见。
+					logf("扫码寄宿：未启用寄宿（%v），本次按匿名换票，该号过期后需重扫", herr)
+					cur := currentScan()
+					cur.Message = "本次未写入寄宿槽，凭证过期后需要重扫"
+					setScan(cur)
+					hostSid = ""
+				} else if hostSlot.HostedID != "" {
+					logf("扫码寄宿：寄宿到 %s 的槽位（该槽原来记着 %q，会被顶掉）",
+						hostSlot.Name, hostSlot.HostedName)
+				} else {
+					logf("扫码寄宿：寄宿到 %s 的空槽", hostSlot.Name)
+				}
 			}
 			if t, xerr := launcher.ExchangeTicketWithSid(code, xdev, hostSid); xerr != nil {
 				logf("换票失败（退回原始 code）: %v", xerr)
@@ -372,6 +391,7 @@ func persistNetEase(ticket, devID string) (newTicket, userID string, existed boo
 	gameID := scanGame
 	scanMu.Unlock()
 
+	now := time.Now().Unix()
 	acc := Account{
 		Name:        name,
 		NickName:    name,
@@ -384,7 +404,10 @@ func persistNetEase(ticket, devID string) (newTicket, userID string, existed boo
 		GameID:      gameID,
 		Source:      "qrcode",
 		LoginMethod: "qrcode",
-		UpdatedAt:   time.Now().Unix(),
+		CredState:   "ok",
+		LastError:   "",
+		LastCheck:   now,
+		UpdatedAt:   now,
 	}
 	if serr := saveAccount(acc); serr != nil {
 		logf("账号保存失败: %v", serr)

@@ -3,12 +3,10 @@
  * 网易账号：手机扫码。
  *
  * 和 Go 的交互：
- *   打开 → POST /api/scan/start（Go 去 MPay 建码，返回二维码）
+ *   打开 → GET /api/hosts 查寄宿池 → POST /api/scan/start?host=...（亮码并开始轮询）
+ *   切换寄宿 → POST /api/scan/host（在手机确认前实时生效，无需重刷二维码）
  *   轮询 → `/api/state` 的 scan 字段：waiting → scanned → done
  *   关闭 → POST /api/scan/stop
- *
- * 扫码成功后 Go 会自动：换票 → 存账号（含 token）→ status 变 done。
- * 这里同样停 700ms 显示「完成」再关窗。
  */
 import { computed, ref, watch } from "vue";
 import { api } from "../api/client";
@@ -17,18 +15,36 @@ import ScanDialogShell from "./ScanDialogShell.vue";
 // 没有全局注册 Naive UI：模板里用到 n-select 就必须显式引入
 import { NSelect } from "naive-ui";
 
+interface HostSlotItem {
+  accountId: string;
+  name: string;
+  canHost: boolean;
+  available: boolean;
+  hostedId?: string;
+  hostedName?: string;
+  reason?: string;
+}
+
+const HOST_NONE = "none";
+
 const props = defineProps<{ show: boolean }>();
 const emit = defineEmits<{ (e: "update:show", v: boolean): void }>();
 
 const starting = ref(false);
 const error = ref("");
-const countdown = ref(0);
-let timer: number | undefined;
+const loadingHosts = ref(false);
+const hosts = ref<HostSlotItem[]>([]);
+/** "none" = 不寄宿；"host" = 寄宿到所选宿主槽 */
+const hostMode = ref<"none" | "host">("none");
+/** 选中的宿主 accountId */
+const selectedHostId = ref("");
 
 const scan = computed(() => state.scan);
 /** start 请求返回前不认服务端状态：上一次登录留下的 done 会让弹窗一开就显示"已添加" */
 const ready = ref(false);
 const done = computed(() => ready.value && !starting.value && scan.value.status === "done");
+const scanned = computed(() => ready.value && !starting.value && scan.value.status === "scanned");
+const choiceLocked = computed(() => scanned.value || done.value);
 
 /** 当前在第几步 */
 const step = computed(() => {
@@ -43,51 +59,110 @@ const step = computed(() => {
   }
 });
 
-const tip = computed(() => {
-  if (scan.value.status === "scanned") return "已扫码，请在手机上确认";
-  const base =
-    countdown.value > 0
-      ? `用光遇手游扫码，${countdown.value} 秒后失效`
-      : "用光遇手游或网易大神扫一扫";
-  return hostHint.value ? `${base}｜${hostHint.value}` : base;
+const hasHosts = computed(() => hosts.value.length > 0);
+const freeHosts = computed(() => hosts.value.filter((h) => h.available));
+
+const selectedHost = computed(
+  () => hosts.value.find((h) => h.accountId === selectedHostId.value) ?? null
+);
+
+/** 传给后端的最终 host 参数：不寄宿固定传 "none"，寄宿传宿主 accountId */
+const effectiveHost = computed(() => {
+  if (hostMode.value !== "host" || !selectedHostId.value) return HOST_NONE;
+  return selectedHostId.value;
 });
 
-/**
- * 寄宿提示：这次扫码会把号写进哪个平台账号的槽。
- *
- * 只有平台身份凭证（a50）的号能当宿主，一个宿主只能带一个扫码号。
- * 没有宿主时扫码照样能加号，但不会写槽，凭证过期后只能重扫——必须提前说清。
- *
- * 槽位全满时给出下拉，让用户选"顶掉哪一个"，而不是默默顶掉第一个。
- */
-const hostHint = ref("");
-const hosts = ref<any[]>([]);
-const pickHost = ref("");
-async function loadHostHint() {
+const hostOptions = computed(() =>
+  hosts.value.map((h) => ({
+    label: h.available
+      ? `${h.name} · 空槽（推荐）`
+      : `${h.name} · 已寄宿「${h.hostedName || "其他账号"}」（将替换）`,
+    value: h.accountId,
+  }))
+);
+
+const tip = computed(() => {
+  if (scanned.value) return "已扫码，请在手机上确认";
+  return "用光遇手游或网易大神扫一扫";
+});
+
+/** 当前寄宿选择的效果说明（高亮风险：是否会替换旧寄宿号） */
+const choiceSummary = computed<{ text: string; warn?: boolean }>(() => {
+  if (loadingHosts.value) {
+    return { text: "正在读取可用宿主槽位…" };
+  }
+  if (!hasHosts.value) {
+    return {
+      text: "当前暂无可用宿主，本次将直接以临时凭证登录；先用「账号密码登录」添加一个网易账号即可作为宿主。",
+    };
+  }
+  if (hostMode.value === "none") {
+    return {
+      text: "不占用任何宿主槽位；拿到的是临时凭证，过期后需重新扫码，进游戏可能需要选区。",
+    };
+  }
+  const h = selectedHost.value;
+  if (!h) {
+    return { text: "请选择要寄宿到的宿主账号。" };
+  }
+  if (h.available) {
+    return {
+      text: `将寄宿到「${h.name}」的空槽：凭证过期后可免扫自动续期，进游戏免选区。`,
+    };
+  }
+  return {
+    text: `注意：将替换「${h.name}」槽里原有的「${h.hostedName || "旧账号"}」，原账号之后过期需重新扫码。`,
+    warn: true,
+  };
+});
+
+async function loadHostPool() {
+  loadingHosts.value = true;
   try {
     const r: any = await api.hostPool();
     if (r?.ok === false) return;
     const pool = r?.pool;
-    if (!pool) return;
-    const list: any[] = pool.hosts ?? [];
-    hosts.value = list.filter((h) => h.canHost);
-    if (pool.note) {
-      hostHint.value = pool.note;
-      // 槽满时预选第一个占用者，用户可以直接确认或改选
-      const occupied = hosts.value.filter((h) => !h.available);
-      pickHost.value = occupied[0]?.accountId || "";
-      return;
-    }
-    const free = hosts.value.filter((h) => h.available);
+    const list: HostSlotItem[] = (pool?.hosts ?? []).filter((h: HostSlotItem) => h.canHost);
+    hosts.value = list;
+    const free = list.filter((h) => h.available);
     if (free.length > 0) {
-      hostHint.value = `将寄宿到 ${free[0].name} 的空槽，过期后免扫`;
-    } else if (hosts.value.length > 0) {
-      hostHint.value = "宿主槽位已满，本次会顶掉一个已寄宿的号";
-      pickHost.value = hosts.value[0]?.accountId || "";
+      // 有空槽：默认勾选寄宿并预选第一个空槽（不顶任何旧号），用户可随时切「不寄宿」或换宿主
+      hostMode.value = "host";
+      selectedHostId.value = free[0].accountId;
+    } else {
+      // 无可用宿主或槽位全满：默认选「不寄宿」，避免未经确认直接顶掉已有寄宿号
+      hostMode.value = "none";
+      selectedHostId.value = list[0]?.accountId || "";
     }
   } catch {
-    // 只是提示，取不到不影响扫码
+    hosts.value = [];
+    hostMode.value = "none";
+    selectedHostId.value = "";
+  } finally {
+    loadingHosts.value = false;
   }
+}
+
+function setMode(mode: "none" | "host") {
+  if (choiceLocked.value) return;
+  if (mode === "host" && !hasHosts.value) return;
+  hostMode.value = mode;
+  if (mode === "host" && !selectedHostId.value && hosts.value.length > 0) {
+    selectedHostId.value = freeHosts.value[0]?.accountId || hosts.value[0].accountId;
+  }
+  void syncHostSelection();
+}
+
+function onSelectHost(val: string) {
+  if (choiceLocked.value) return;
+  selectedHostId.value = val;
+  hostMode.value = "host";
+  void syncHostSelection();
+}
+
+async function syncHostSelection() {
+  if (!props.show || choiceLocked.value) return;
+  await api.setScanHost(effectiveHost.value);
 }
 
 /**
@@ -105,40 +180,30 @@ const notice = computed(() => {
   return "";
 });
 
-/** 倒计时（只用于提示，不影响逻辑） */
-function startCountdown() {
-  window.clearInterval(timer);
-  timer = window.setInterval(() => {
-    if (!scan.value.expireAt) {
-      countdown.value = 0;
-      return;
-    }
-    countdown.value = Math.max(0, Math.round((scan.value.expireAt - Date.now()) / 1000));
-  }, 500);
-}
-
 async function start() {
   error.value = "";
   starting.value = true;
   ready.value = false;
-  countdown.value = 0;
   try {
-    // 槽满时把用户选的宿主带下去；没选就交给后端自动挑（优先空槽）
-    const r = await api.startScan(pickHost.value);
+    const r = await api.startScan(effectiveHost.value);
     if (r.ok === false) error.value = r.message || "申请二维码失败";
   } finally {
     starting.value = false;
     ready.value = true;
-    startCountdown();
   }
+}
+
+async function openFlow() {
+  await loadHostPool();
+  if (!props.show) return;
+  await start();
 }
 
 watch(
   () => props.show,
   (open) => {
     if (open) {
-      void loadHostHint();
-      void start();
+      void openFlow();
     }
   }
 );
@@ -156,7 +221,6 @@ watch(done, (v) => {
 
 function close() {
   emit("update:show", false);
-  window.clearInterval(timer);
   void api.stopScan();
 }
 </script>
@@ -164,38 +228,180 @@ function close() {
 <template>
   <ScanDialogShell
     :show="show"
+    :width="444"
     title="网易账号 · 扫码登录"
     :qr="scan.qr"
     :step="step"
     :tip="tip"
     :loading="starting"
     :error="notice"
+    :scanned="scanned"
     :done="done"
+    :expire-at="scan.expireAt"
     @update:show="(v: boolean) => (v ? emit('update:show', true) : close())"
     @retry="start"
   >
-    <!-- 槽位全满时让用户选顶掉哪一个：默认顶掉第一个会踩到别人的号 -->
-    <div v-if="hosts.length > 0 && hosts.every((h) => !h.available) && !done" class="hostpick">
-      <span class="hlabel">替换哪个槽位</span>
-      <n-select
-        v-model:value="pickHost"
-        size="small"
-        :options="hosts.map((h) => ({ label: `${h.name}（${h.hostedName || '空'}）`, value: h.accountId }))"
-      />
+    <div v-if="!done" class="host-box">
+      <div class="host-head">
+        <span class="host-title">寄宿槽位</span>
+        <div class="seg" role="radiogroup" aria-label="是否启用寄宿">
+          <button
+            type="button"
+            class="seg-btn"
+            :class="{ on: hostMode === 'none' }"
+            :disabled="choiceLocked"
+            @click="setMode('none')"
+          >
+            不寄宿
+          </button>
+          <button
+            type="button"
+            class="seg-btn"
+            :class="{ on: hostMode === 'host' }"
+            :disabled="choiceLocked || !hasHosts"
+            :title="hasHosts ? '选择寄宿到某个账号密码登录的网易账号槽位' : '需先用账号密码登录一个网易账号作为宿主'"
+            @click="setMode('host')"
+          >
+            寄宿到宿主槽
+          </button>
+        </div>
+      </div>
+
+      <div v-if="hostMode === 'host' && hasHosts" class="host-pick">
+        <span class="pick-label">选择宿主</span>
+        <n-select
+          :value="selectedHostId"
+          size="small"
+          :disabled="choiceLocked"
+          :options="hostOptions"
+          @update:value="onSelectHost"
+        />
+      </div>
+
+      <p class="host-summary" :class="{ warn: choiceSummary.warn }">
+        {{ choiceSummary.text }}
+      </p>
+
+      <div class="host-guide">
+        <div class="guide-title">什么是寄宿？</div>
+        <ul class="guide-list">
+          <li><b>作用</b>：扫码拿到的是临时凭证，放久了会过期；寄宿后可借用「账号密码登录」网易号的记住槽，过期自动免扫续期，进游戏免选区。</li>
+          <li><b>规则</b>：1 个账密宿主只能带 1 个扫码号（一对一）；选已占槽会替换原号，选「不寄宿」不影响任何已有账号。</li>
+          <li><b>安全</b>：只借用记住槽位，不互通角色数据，也不影响宿主账号正常游玩。</li>
+        </ul>
+      </div>
     </div>
   </ScanDialogShell>
 </template>
 
 <style scoped>
-.hostpick {
+.host-box {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+}
+
+.host-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.host-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text, #f4f2ef);
+}
+
+.seg {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: var(--r-sm, 6px);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.seg-btn {
+  height: 28px;
+  padding: 0 12px;
+  border: 0;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--dim, #a5a29c);
+  font-family: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  transition: background-color 0.15s ease-out, color 0.15s ease-out, opacity 0.15s ease-out;
+}
+
+.seg-btn:hover:not(:disabled):not(.on) {
+  color: var(--text, #f4f2ef);
+}
+
+.seg-btn.on {
+  background: var(--accent, #d8b47c);
+  color: #14120c;
+  font-weight: 600;
+}
+
+.seg-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+.host-pick {
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-top: 10px;
 }
-.hlabel {
+
+.pick-label {
   font-size: 12px;
-  opacity: 0.7;
+  color: var(--dim, #a5a29c);
   white-space: nowrap;
+}
+
+.host-summary {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--dim, #a5a29c);
+}
+
+.host-summary.warn {
+  color: var(--accent, #d8b47c);
+}
+
+.host-guide {
+  padding: 10px 12px;
+  border-radius: var(--r-sm, 6px);
+  border: 1px solid var(--line, rgba(255, 255, 255, 0.08));
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.guide-title {
+  margin-bottom: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text, #f4f2ef);
+}
+
+.guide-list {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--dim, #a5a29c);
+}
+
+.guide-list b {
+  color: var(--text, #f4f2ef);
+  font-weight: 500;
 }
 </style>

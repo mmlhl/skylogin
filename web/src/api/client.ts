@@ -627,13 +627,19 @@ export const api = {
   /** 华为扫码：取消 */
   cancelHuaweiLogin: () => request("/api/login/cancel", { method: "POST" }),
 
-  /** 网易扫码：开始（Go 去 MPay 申请二维码） */
-  /** 网易扫码：开始（Go 去 MPay 申请二维码）。host 非空表示指定寄宿到哪个平台账号的槽 */
+  /** 网易扫码：开始（Go 去 MPay 申请二维码）。host 取值："" 自动挑、"none" 不寄宿、其余为指定宿主 ID */
   startScan: (host = "") =>
     request(
       `/api/scan/start${host ? `?host=${encodeURIComponent(host)}` : ""}`,
       { method: "POST" },
     ),
+
+  /** 网易扫码：在二维码展示期间实时修改寄宿选择（不重刷二维码） */
+  setScanHost: (host: string) =>
+    request("/api/scan/host", {
+      method: "POST",
+      body: JSON.stringify({ host }),
+    }),
 
   /** 网易扫码：停止 */
   stopScan: () => request("/api/scan/stop", { method: "POST" }),

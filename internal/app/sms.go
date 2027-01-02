@@ -110,8 +110,8 @@ func CompleteSMSLogin(mobile, code, targetUserID string) error {
 		return fmt.Errorf("登录成功但没拿到凭证，请重试")
 	}
 
-	// 防串号：刷新某个账号时，登录的必须是同一个账号
-	if targetUserID != "" && targetUserID != userID {
+	// 防串号：刷新某个账号（含副本）时，登录的必须是同一个账号
+	if !matchRefreshTarget(targetUserID, userID) {
 		return fmt.Errorf("这次登录的账号（%s）不是要刷新的那个，已取消保存", userID)
 	}
 

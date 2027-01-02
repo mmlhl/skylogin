@@ -626,3 +626,32 @@ func TestInstallModeAndCleanManagedRoutes(t *testing.T) {
 		t.Fatalf("clean-managed 保护拦截异常: %v", outReject)
 	}
 }
+
+func TestScanHostRoute(t *testing.T) {
+	var gotHost string
+	srv := New(Hooks{
+		ScanSetHost: func(h string) { gotHost = h },
+	})
+
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/scan/host",
+		strings.NewReader(`{"host":"none"}`)))
+	var out map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("/api/scan/host 响应非 JSON: %v", err)
+	}
+	if out["ok"] != true || gotHost != "none" {
+		t.Fatalf("期望 ok=true 且 host=none，实际 out=%v gotHost=%q", out, gotHost)
+	}
+
+	rec2 := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec2, httptest.NewRequest(http.MethodPost, "/api/scan/host",
+		strings.NewReader(`{"host":"host-123"}`)))
+	var out2 map[string]any
+	if err := json.Unmarshal(rec2.Body.Bytes(), &out2); err != nil {
+		t.Fatalf("/api/scan/host 二次响应非 JSON: %v", err)
+	}
+	if out2["ok"] != true || gotHost != "host-123" {
+		t.Fatalf("期望 ok=true 且 host=host-123，实际 out=%v gotHost=%q", out2, gotHost)
+	}
+}

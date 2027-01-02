@@ -83,6 +83,45 @@ func findAccount(list []Account, id string) (Account, bool) {
 	return Account{}, false
 }
 
+// reloadSameAccount 从磁盘重读同一行账号（按 accountKey 精确匹配，保留副本的 CopyKey 与 Region）。
+// 自动重登或后台刷新后必须用它回读，不能用 findAccountByUserID（后者永远返回原始行，会导致副本串区）。
+func reloadSameAccount(acc Account) (Account, bool) {
+	list, err := loadAccounts()
+	if err != nil {
+		return Account{}, false
+	}
+	if key := accountKey(acc); key != "" {
+		if fresh, ok := findAccount(list, key); ok {
+			return fresh, true
+		}
+	}
+	if acc.PlayerID != "" {
+		return findAccount(list, acc.PlayerID)
+	}
+	return Account{}, false
+}
+
+// matchRefreshTarget 校验「刷新凭证」实际登录到的账号（actualUID）是否与用户点击的目标（targetID）一致。
+// targetID 可以是原始行的 PlayerID/UserID，也可以是副本键（如 "PlayerID-2"）或 RowKey。
+func matchRefreshTarget(targetID, actualUID string) bool {
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" || targetID == actualUID {
+		return true
+	}
+	list, err := loadAccounts()
+	if err != nil {
+		return false
+	}
+	acc, ok := findAccount(list, targetID)
+	if !ok {
+		return false
+	}
+	if acc.PlayerID != "" && acc.PlayerID == actualUID {
+		return true
+	}
+	return acc.UserID != "" && acc.UserID != "0" && acc.UserID == actualUID
+}
+
 // loginTarget 返回"这次登录应该覆盖哪一条"的下标：只认原始行
 // （CopyKey 为空），副本永不参与覆盖，否则再登录一次就把副本吃掉了。
 func loginTarget(list []Account, a Account) int {

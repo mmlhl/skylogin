@@ -85,22 +85,26 @@ func clearSavedPassword(target string) error {
 	if err != nil {
 		return err
 	}
-	idx := -1
+	matched := false
+	changed := false
+	now := time.Now().Unix()
 	for i := range list {
-		if list[i].PlayerID == target || list[i].UserID == target || list[i].Name == target {
-			idx = i
-			break
+		if list[i].PlayerID == target || (target != "0" && list[i].UserID == target) || accountKey(list[i]) == target || list[i].Name == target {
+			matched = true
+			if hasSavedPassword(list[i]) {
+				list[i].SavedUser = ""
+				list[i].SavedPass = ""
+				list[i].UpdatedAt = now
+				changed = true
+			}
 		}
 	}
-	if idx < 0 {
+	if !matched {
 		return fmt.Errorf("没找到账号（%s）", target)
 	}
-	if !hasSavedPassword(list[idx]) {
+	if !changed {
 		return nil
 	}
-	list[idx].SavedUser = ""
-	list[idx].SavedPass = ""
-	list[idx].UpdatedAt = time.Now().Unix()
 	return saveList(list)
 }
 

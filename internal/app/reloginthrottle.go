@@ -34,6 +34,16 @@ var (
 	reloginAt = map[string]time.Time{}
 )
 
+// reloginKey 返回自动重登节流用的唯一键。
+// 网易账号的原件与所有副本共享同一份远端通行证会话，必须共用同一把节流锁，
+// 否则多开双副本（如 iOS + 安卓）同时过期时会并发重登、互相顶掉刚拿到的凭证。
+func reloginKey(acc Account) string {
+	if acc.Channel == "netease" && acc.PlayerID != "" {
+		return "netease:" + acc.PlayerID
+	}
+	return accountKey(acc)
+}
+
 // allowRelogin 判断这个账号现在能不能自动重登，并当场记账。
 //
 // 记账放在"允许"这一侧而不是"成功后"，是为了挡住并发：

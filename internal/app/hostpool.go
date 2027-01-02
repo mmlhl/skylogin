@@ -133,9 +133,17 @@ func HostPoolStatus() HostPool {
 			names[a.UserID] = displayName(a)
 		}
 	}
+	// 同一网易账号的多渠道副本共享同一个平台身份（a50）和寄宿槽，按 PlayerID 去重避免重复展示。
+	seenHost := map[string]bool{}
 	for _, a := range list {
-		if a.Channel != "netease" {
+		if a.Channel != "netease" || a.CopyKey != "" {
 			continue
+		}
+		if a.PlayerID != "" {
+			if seenHost[a.PlayerID] {
+				continue
+			}
+			seenHost[a.PlayerID] = true
 		}
 		slot := HostSlot{AccountID: a.PlayerID, Name: displayName(a)}
 		if a.A50Token == "" {
@@ -205,6 +213,9 @@ func PickHostSlot(preferUserID string) (slot HostSlot, sid string, err error) {
 		}
 	}
 	if slot.AccountID == "" {
+		if preferUserID != "" {
+			return slot, "", fmt.Errorf("指定的宿主账号不可用（%s）", preferUserID)
+		}
 		slot = fallback
 	}
 	if slot.AccountID == "" {

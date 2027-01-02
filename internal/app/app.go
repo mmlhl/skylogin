@@ -356,6 +356,7 @@ func RunUI(title string) error {
 			st, err := StartScanLogin(hostUserID)
 			return scanToMap(st), err
 		},
+		ScanSetHost:        SetScanHost,
 		ScanStop:           StopScanLogin,
 		ScanNow:            func() map[string]any { return scanToMap(currentScan()) },
 		ChannelLoginStart:  StartChannelWebLogin,

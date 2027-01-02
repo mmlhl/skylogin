@@ -36,6 +36,8 @@ const props = defineProps<{
   done?: boolean;
   /** 二维码过期时间戳（毫秒，可选；传入时展示倒计时） */
   expireAt?: number;
+  /** 弹窗宽度（px，默认 400） */
+  width?: number;
 }>();
 
 const emit = defineEmits<{
@@ -95,7 +97,7 @@ onBeforeUnmount(() => {
     :show="show"
     preset="card"
     :title="title"
-    style="width: 400px"
+    :style="{ width: `${width || 400}px` }"
     :bordered="false"
     :close-on-esc="false"
     display-directive="if"
@@ -157,6 +159,10 @@ onBeforeUnmount(() => {
       </div>
 
       <ScanSteps :current="done ? 3 : step" />
+
+      <div v-if="$slots.default" class="extra">
+        <slot />
+      </div>
     </div>
   </n-modal>
 </template>
@@ -288,6 +294,10 @@ onBeforeUnmount(() => {
   color: var(--faint);
   font-variant-numeric: tabular-nums;
   text-align: center;
+}
+
+.extra {
+  width: 100%;
 }
 </style>
 

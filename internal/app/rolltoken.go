@@ -215,7 +215,7 @@ func healHostedCred(acc Account) bool {
 	acc.UpdatedAt = time.Now().Unix()
 	acc.CredState = "ok"
 	acc.LastError = ""
-	if serr := saveAccount(acc); serr != nil {
+	if serr := saveAccountKeepCurrent(acc); serr != nil {
 		logf("%s：寄宿续期成功但保存失败（%v）", displayName(acc), serr)
 		return false
 	}
@@ -232,10 +232,18 @@ func rollStaleTokens() {
 	}
 	now := time.Now().Unix()
 	rolled := 0
+	// 原件与副本共享同一份网易通行证会话，本轮按 PlayerID 去重，避免拿旧快照重复滚票
+	seenPID := map[string]bool{}
 	for i := range list {
 		a := list[i]
 		if a.Channel != "netease" || a.MpayToken == "" {
 			continue
+		}
+		if a.PlayerID != "" {
+			if seenPID[a.PlayerID] {
+				continue
+			}
+			seenPID[a.PlayerID] = true
 		}
 		// 已经确认失效的号：被寄宿的话，槽位票能直接换回一条能用的新凭证。
 		// 这一步比等用户重新扫码省事，也顺手把界面上的"凭证过期"清掉。
@@ -269,7 +277,7 @@ func rollStaleTokens() {
 		}
 		a.MpayToken = tok
 		a.UpdatedAt = now
-		if serr := saveAccount(a); serr != nil {
+		if serr := saveAccountKeepCurrent(a); serr != nil {
 			logf("%s：续期成功但保存失败: %v", displayName(a), serr)
 			continue
 		}
@@ -322,7 +330,7 @@ func rollAccountToken(userID string) {
 		}
 		a.MpayToken = tok
 		a.UpdatedAt = time.Now().Unix()
-		if err := saveAccount(a); err == nil {
+		if err := saveAccountKeepCurrent(a); err == nil {
 			logf("%s：会话凭证已续期", displayName(a))
 		}
 		return

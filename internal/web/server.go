@@ -165,9 +165,10 @@ type Hooks struct {
 	ExportData func() (string, error)
 	// ImportData 弹出文件选择对话框并从 .zip 或旧版 .json 备份恢复数据，返回结果统计或取消标记。
 	ImportData func() (map[string]any, error)
-	ScanStart  func(hostUserID string) (map[string]any, error)
-	ScanStop   func()
-	ScanNow    func() map[string]any
+	ScanStart   func(hostUserID string) (map[string]any, error)
+	ScanSetHost func(hostUserID string)
+	ScanStop    func()
+	ScanNow     func() map[string]any
 	// 渠道网页登录（B站 / 4399 / vivo 共用一套，key 区分）
 	ChannelLoginStart  func(key, targetUserID string) error
 	ChannelLoginStatus func(key string) map[string]any
@@ -1669,6 +1670,25 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		writeJSON(w, map[string]any{"ok": true, "scan": st})
+	})
+
+	mux.HandleFunc("/api/scan/host", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			writeJSON(w, map[string]any{"ok": false, "message": "仅支持 POST"})
+			return
+		}
+		var body struct {
+			Host string `json:"host"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 1<<12)).Decode(&body)
+		host := body.Host
+		if host == "" {
+			host = r.URL.Query().Get("host")
+		}
+		if s.hooks.ScanSetHost != nil {
+			s.hooks.ScanSetHost(host)
+		}
+		writeJSON(w, map[string]any{"ok": true, "host": host})
 	})
 
 	mux.HandleFunc("/api/scan/stop", func(w http.ResponseWriter, r *http.Request) {

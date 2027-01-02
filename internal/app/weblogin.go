@@ -139,8 +139,8 @@ func watchWebLogin(cmd *exec.Cmd, outPath, targetUserID, profileDir string) {
 		return
 	}
 
-	// 防串号：给已有账号刷新时，必须还是同一个账号
-	if targetUserID != "" && targetUserID != userID {
+	// 防串号：给已有账号（含副本）刷新时，必须还是同一个账号
+	if !matchRefreshTarget(targetUserID, userID) {
 		// 避免把 B 账号的 Cookie 留在 A 账号的会话目录里
 		_ = os.RemoveAll(profileDir)
 		setState("failed",

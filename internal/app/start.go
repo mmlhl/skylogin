@@ -206,8 +206,9 @@ func launchAccount(acc Account) (msg string, err error) {
 		}
 		ticket, chName = t, ch
 		logf("已拿到票据（channel=%s，网易账号 %s）", ch, acc.Username)
-		// mintTicket 内部可能触发了 autoRelogin 写回新 token/deviceID：重读最新行再记时间，避免旧副本覆盖新凭证。
-		if latest, lok := findAccountByUserID(acc.UserID); lok && accountKey(latest) == accountKey(acc) {
+		// mintTicket 内部可能触发了 autoRelogin 写回新 token/deviceID：按 accountKey 精确重读
+		// 同一行（保留副本的 CopyKey 与 Region），避免旧快照覆盖新凭证。
+		if latest, lok := reloadSameAccount(acc); lok {
 			acc = latest
 		}
 		refreshNetEaseTicketTime(acc)
@@ -343,11 +344,28 @@ func refreshVivoCredential(acc *Account) error {
 	return fmt.Errorf("vivo 静默续期超时，请重新登录该账号")
 }
 
-// refreshNetEaseTicketTime 记一下发票时间（失败不影响启动）。
+// refreshNetEaseTicketTime 仅更新本行的上次发票时间（失败不影响启动）。
+// 只改 LastTicket 一个字段，不整行回写，彻底避免把并发重登产生的新 token/deviceID 覆盖回旧值。
 func refreshNetEaseTicketTime(a Account) {
-	a.LastTicket = time.Now().Unix()
-	if err := saveAccountKeepCurrent(a); err != nil {
-		logf("更新账号时间失败: %v", err)
+	key := accountKey(a)
+	if key == "" {
+		return
+	}
+	accountsMu.Lock()
+	defer accountsMu.Unlock()
+	list, err := loadAccounts()
+	if err != nil {
+		return
+	}
+	for i := range list {
+		if accountKey(list[i]) != key {
+			continue
+		}
+		list[i].LastTicket = time.Now().Unix()
+		if err := saveList(list); err != nil {
+			logf("更新账号时间失败: %v", err)
+		}
+		return
 	}
 }
 
@@ -998,6 +1016,7 @@ var precheckCache = struct {
 func tokenSnapshot(acc Account) string {
 	return strings.Join([]string{
 		acc.MpayToken,
+		acc.DeviceID,
 		acc.A50Token,
 		acc.Channel,
 		acc.GameAuthSign,
@@ -1115,10 +1134,15 @@ func precheckOne(a Account, dev *device.ClientProfile) precheckOutcome {
 		return precheckOutcome{acc: a, ticket: t, channel: ch, keep: true, credState: "ok"}
 	case canUseNetEase(a):
 		t, c, terr := mintOnceFn(a, dev)
-		if terr != nil && !credUnverified(terr) && hasSavedPassword(a) && allowRelogin(accountKey(a)) {
+		if terr != nil && !credUnverified(terr) && hasSavedPassword(a) && allowRelogin(reloginKey(a)) {
 			if _, rerr := autoRelogin(a); rerr == nil {
 				ensureHostCred(a)
-				if fresh, ok := findAccountByUserID(a.UserID); ok {
+				if fresh, ok := reloadSameAccount(a); ok {
+					// 保留本次启动组覆盖的画面与自动进入设置，仅刷新凭证字段
+					fresh.DisplayMode = a.DisplayMode
+					fresh.QualityMode = a.QualityMode
+					fresh.QualityFps = a.QualityFps
+					fresh.AutoEnter = a.AutoEnter
 					a = fresh
 					t, c, terr = mintOnceFn(a, dev)
 				}
@@ -1319,7 +1343,7 @@ func mintTicket(acc Account, dev *device.ClientProfile) (string, string, error) 
 	}
 	// 同一个号在冷却窗口内只重登一次：网络故障被误判成过期时，
 	// 这里曾经是"每轮都重登"，单账号 52 秒重登 5 次（见 reloginthrottle.go）。
-	if !allowRelogin(accountKey(acc)) {
+	if !allowRelogin(reloginKey(acc)) {
 		logf("%s：刚自动重登过，这次不再重试（%v）", displayName(acc), err)
 		return "", "", err
 	}
@@ -1330,7 +1354,7 @@ func mintTicket(acc Account, dev *device.ClientProfile) (string, string, error) 
 	}
 	// 重登只保证 ma75；平台凭证另外补一份，否则这个号当不了宿主、槽位会枯竭
 	ensureHostCred(acc)
-	fresh, ok := findAccountByUserID(acc.UserID)
+	fresh, ok := reloadSameAccount(acc)
 	if !ok {
 		return "", "", err
 	}
